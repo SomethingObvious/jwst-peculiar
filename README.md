@@ -10,7 +10,7 @@ On 148 COSMOS-Web fields (185,811 stamps) it took 2 hours 10 minutes on a laptop
 
 Every test was scored once against goals written down before the run, with the lists labelled blind by one labeller. On a held-out block of 21 COSMOS-Web observations the main top 100 had 27 worth a second look and 5 artefacts. A second block, set aside later from observations development had used, had 57 and none. On 17 fresh fields from the DAWN JWST Archive the main list's top K (100, or 5% of the objects on a small field) was between 23% and 70% worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 on the 11 fields run with its artefact models. Four of the 17 fields met every goal. [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
 
-Those runs used a label model and two artefact models trained on the labels, which aren't shipped with the package, so a fresh install ranks on rarity and on the verdicts you give it.
+Those runs used a label model and two artefact models trained on the labels. They're on [Hugging Face](https://huggingface.co/hoyporti/jwst-peculiar-artefacts), and `init` names them in the config when the mosaics have the F115W, F150W, F277W and F444W they were trained on, so they download the first time they're needed.
 
 ## Install and Run
 
@@ -55,7 +55,7 @@ jwst-peculiar run smacs0723.yaml
 jwst-peculiar view smacs0723.yaml
 ```
 
-On a laptop `cut` took a minute and 3.7 GB of memory, and `embed` took 22 seconds on its GPU or 3.5 minutes on its CPU, after downloading the Zoobot weights the first time. `view` opens the list in your browser.
+On the same laptop `cut` took a minute and 3.1 GB of memory, and `embed` took 26 seconds on its GPU or 4.5 minutes on its CPU, after downloading the Zoobot weights the first time. `view` opens the list in your browser.
 
 ## What It Won't Do
 

@@ -50,10 +50,13 @@ from jwst_peculiar.config import (
     COMPACT_TESTS,
     EMPTY,
     FLAGS,
+    HUB,
+    HUB_REPO,
     OBJECT_TESTS,
     Config,
     Settings,
     current,
+    model_file,
     read_config,
     written,
 )
@@ -88,7 +91,9 @@ from jwst_peculiar.rank import (
     rank_main,
     rarity,
     reference,
+    scores,
 )
+from jwst_peculiar.rank import load as load_objects
 from jwst_peculiar.server import make_handler, open_server
 from jwst_peculiar.verdicts import read_verdicts, save_verdict
 from jwst_peculiar.view import ObjectBundle, add_site_meta, export, lit_span
@@ -160,6 +165,19 @@ def test_snr_tiles_show_how_significant_a_source_is_not_how_bright() -> None:
     # a 30 sigma peak is bright and plain sky stays dark
     assert faint[mid, mid, 0] > 150
     assert np.median(faint[:20, :20, 0]) < 40
+
+
+def test_a_source_on_a_mosaic_edge_draws_as_bright_as_inside_it() -> None:
+    noise = np.random.default_rng(0).normal(0, 1, (200, 200)).astype(np.float32)
+    sky = noise + 3 + gaussian(100, 100, sigma=2.0, amp=5.0)
+    w = band(sky).wcs
+    full = compact.snr_tile([(sky, w, 1.0)] * 4, RA0, DEC0)
+    edge = sky.copy()
+    edge[:, :92] = 0
+    cut = compact.snr_tile([(edge, w, 1.0)] * 4, RA0, DEC0)
+    mid = compact.TILE // 2
+    # counted as sky, the zeros would pull the median down and the spread up
+    assert abs(int(cut[mid, mid, 0]) - int(full[mid, mid, 0])) <= 4
 
 
 def test_spike_flags_follow_the_roll_angle() -> None:
@@ -491,6 +509,79 @@ def test_verdicts_train_the_model_and_lists_open_in_the_viewer(
     assert (png[0] == 0).all()
     with pytest.raises(FileNotFoundError):
         bundle.read("maps/000000.f32")
+
+
+def test_a_configured_label_model_ranks_until_the_run_fits_its_own(
+    tmp_path: Path,
+) -> None:
+    cfg = fake_run(tmp_path / "run", 6)
+    obj = load_objects(cfg)
+    assert scores(cfg, obj)[1] is None
+    # worth a look rises with the first embedding value
+    coef = np.array([[0.0] * 4, [0.0] * 4, [5.0, 0, 0, 0]])
+    model: dict[str, Any] = {
+        "coef": coef,
+        "intercept": np.zeros(3),
+        "classes": np.arange(3),
+    }
+    np.savez(tmp_path / "pooled.npz", **model)
+    pooled = dataclasses.replace(cfg, label_model=tmp_path / "pooled.npz")
+    rar, weighted = scores(pooled, obj)
+    assert np.allclose(weighted, rar * p_worth(model, obj.e))
+    # a model the run fitted itself takes over from the configured one
+    own: dict[str, Any] = {**model, "coef": -coef}
+    np.savez(cfg.out / MODEL, **own)
+    assert np.allclose(scores(pooled, obj)[1], rar * p_worth(own, obj.e))
+    (cfg.out / MODEL).unlink()
+    gone = dataclasses.replace(cfg, label_model=tmp_path / "missing.npz")
+    with pytest.raises(SystemExit, match="names a label model"):
+        scores(gone, obj)
+
+
+def test_hub_in_a_config_downloads_the_published_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "survey.yaml").write_text(
+        f"{BASE}artefacts: hub\nlabel_model: models/pooled.npz\n", encoding="utf-8"
+    )
+    cfg = read_config(tmp_path / "survey.yaml")
+    assert cfg.artefacts == HUB
+    assert cfg.label_model == tmp_path / "models" / "pooled.npz"
+    pooled = tmp_path / "models" / "pooled.npz"
+    assert model_file(pooled, "label_model.npz") == pooled
+    asked = []
+
+    def download(repo: str, name: str) -> str:
+        asked.append((repo, name))
+        return str(tmp_path / name)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    assert model_file(HUB, "artefacts.pt") == tmp_path / "artefacts.pt"
+    assert asked == [(HUB_REPO, "artefacts.pt")]
+
+    def offline(repo: str, name: str) -> str:
+        msg = f"no network for {repo}/{name}"
+        raise OSError(msg)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    with pytest.raises(SystemExit, match=re.escape("Couldn't download artefacts.pt")):
+        model_file(HUB, "artefacts.pt")
+
+
+def test_init_names_the_published_models_only_for_their_bands(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "mosaics"
+    folder.mkdir()
+    for b in ("f115w", "f150w", "f277w", "f444w"):
+        (folder / f"a1_nircam_clear-{b}_i2d.fits").touch()
+    keys = guess(folder)
+    assert (keys["label_model"], keys["artefacts"]) == ("hub", "hub")
+    (folder / "a1_nircam_clear-f090w_i2d.fits").touch()
+    keys = guess(folder)
+    # F090W colours the stamps, so the label model would see other colours
+    assert "label_model" not in keys
+    assert keys["artefacts"] == "hub"
 
 
 def test_one_list_can_mix_stamped_and_compact_objects(tmp_path: Path) -> None:

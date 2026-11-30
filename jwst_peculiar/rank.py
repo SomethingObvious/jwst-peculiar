@@ -17,7 +17,13 @@ import pandas as pd
 from scipy.spatial import cKDTree
 from sklearn.linear_model import LogisticRegression
 
-from jwst_peculiar.config import OBJECT_TESTS, Settings, current, read_config
+from jwst_peculiar.config import (
+    OBJECT_TESTS,
+    Settings,
+    current,
+    model_file,
+    read_config,
+)
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
@@ -193,7 +199,12 @@ def scores(
     rar[pool] = rarity(obj.e[pool], sky, ref=ref)
     path = cfg.out / MODEL
     if not path.exists():
-        return rar, None
+        if cfg.label_model is None:
+            return rar, None
+        path = model_file(cfg.label_model, MODEL)
+        if not path.is_file():
+            msg = f"The config names a label model at {path}, but there's none."
+            raise SystemExit(msg)
     model = dict(np.load(path))
     return rar, np.where(pool, rar * p_worth(model, obj.e), -np.inf)
 

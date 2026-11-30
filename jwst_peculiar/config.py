@@ -54,6 +54,9 @@ COMPACT_TESTS = (
 )  # fmt: skip
 # every one of them, which `skip` can name
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
+# a model key set to this reads the published model of that name
+HUB = Path("hub")
+HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
 NIRCAM_SHARPEST = (("f115w", "f150w", "f277w", "f444w"), (0.88, 0.865, 0.70, 0.61))
 
 
@@ -202,6 +205,8 @@ class Config:
     gaia: bool | Path = True
     # the fine-tuned models that drop artefacts from the compact list
     artefacts: Path | None = None
+    # the label model rank uses until the run fits its own
+    label_model: Path | None = None
     device: str = "auto"
     tile: int = 0
     settings: Settings = field(default_factory=Settings)
@@ -417,9 +422,9 @@ def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
     args = dict(raw)
     args["out"] = rel(raw["out"])
     args["pattern"] = rel(raw["pattern"]).as_posix()
-    for key in ("stars", "gaia", "artefacts"):
+    for key in ("stars", "gaia", "artefacts", "label_model"):
         if isinstance(raw.get(key), str):
-            args[key] = rel(raw[key])
+            args[key] = HUB if raw[key] == str(HUB) else rel(raw[key])
     for key in ("bands", "colour", "fields"):
         if key in raw:
             args[key] = _names(raw[key], keep_case=key == "fields")
@@ -430,6 +435,19 @@ def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
         msg = f"{path}'s colour needs three bands, red to blue, not {args['colour']}."
         raise SystemExit(msg)
     return args
+
+
+def model_file(path: Path, name: str) -> Path:
+    """Return a model's file, downloading the published `name` for `hub`."""
+    if path != HUB:
+        return path
+    from huggingface_hub import hf_hub_download  # noqa: PLC0415 only hub configs need it
+
+    try:
+        return Path(hf_hub_download(HUB_REPO, name))
+    except OSError as err:
+        msg = f"Couldn't download {name} from {HUB_REPO}: {err}"
+        raise SystemExit(msg) from err
 
 
 def read_config(path: Path) -> Config:

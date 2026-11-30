@@ -13,7 +13,8 @@ detect: f277w                 # the band sources are found in
 colour: [f277w, f150w, f115w] # red, green and blue of the stamps
 stars: stars.csv              # optional, ra and dec of known stars
 gaia: true                    # query Gaia DR3 for spikes, or a CSV, or false
-artefacts: artefacts.pt       # optional, models that drop compact artefacts
+artefacts: hub                # optional, models that drop compact artefacts
+label_model: hub              # optional, the label model rank starts from
 device: auto
 ```
 
@@ -48,7 +49,7 @@ A mosaic too big for memory, like a whole JADES or UNCOVER field, can be cut in 
 
 `rank` counts systems, so the stamps of one galaxy take one place between them. `rank --reference other.yaml` counts another run's objects as neighbours too, so a run of one or two fields can be ranked against what a bigger survey says is common, which works best when both use the same colour bands. `like` takes object ids or `RA,DEC` in degrees and lists the objects most like them.
 
-`view` opens any of these lists in the viewer, where `1` to `4` mark an object interesting, an artefact, known or ordinary, saved to `verdicts.csv` in the run folder. Once there are 5 verdicts of each kind, `label` fits a classifier, and from then on `rank` multiplies rarity by its chance that an object is worth a look (`--image-only` turns that off). A known object counts as worth a look and stays off later lists. The list alone doesn't show the model what ordinary looks like, so label a `--sample` batch from places 101 to 2,000 now and then too. A new run can start from another run's `label_model.npz`, copied into its folder, as long as both use the same colour bands. `view --export` writes a list as a static site, and `--site-url` adds its social card and sitemap.
+`view` opens any of these lists in the viewer, where `1` to `4` mark an object interesting, an artefact, known or ordinary, saved to `verdicts.csv` in the run folder. Once there are 5 verdicts of each kind, `label` fits a classifier, and from then on `rank` multiplies rarity by its chance that an object is worth a look (`--image-only` turns that off). A known object counts as worth a look and stays off later lists. The list alone doesn't show the model what ordinary looks like, so label a `--sample` batch from places 101 to 2,000 now and then too. Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub` for the published one, which was fitted on 2,424 labels from 17 surveys and COSMOS-Web and expects stamps coloured F277W, F150W and F115W. `init` names it when the mosaics have those bands. `view --export` writes a list as a static site, and `--site-url` adds its social card and sitemap.
 
 ## Compact
 
@@ -66,7 +67,7 @@ A mosaic too big for memory, like a whole JADES or UNCOVER field, can be cut in 
 - `row`: one of three like dots in an evenly spaced row, which is a source that moved between exposures.
 - `pixel`: a lone one-band peak or a pixel far under the sky near it.
 
-With `artefacts:` in the config, `compact` also runs a pair of fine-tuned Zoobot models over the tiles to drop the artefacts the tests miss. It scores four times as many candidates as `-n` asks for, each drawn both as the sheets show it and by signal to noise, and lists the first `-n` the models let through, with each one's chance of being an artefact in an `artefact` column. The models were trained on the blind tests' labels and aren't shipped with the package.
+With `artefacts:` in the config, `compact` also runs a pair of fine-tuned Zoobot models over the tiles to drop the artefacts the tests miss. It scores four times as many candidates as `-n` asks for, each drawn both as the sheets show it and by signal to noise, and lists the first `-n` the models let through, with each one's chance of being an artefact in an `artefact` column. `artefacts: hub` downloads the published pair from [Hugging Face](https://huggingface.co/hoyporti/jwst-peculiar-artefacts) the first time, and `init` names it when the mosaics have F115W, F150W, F277W and F444W.
 
 It finds most known little red dots, but on the fresh fields run with the models 4 to 41 of its top 100 were artefacts, most of them faint stars.
 

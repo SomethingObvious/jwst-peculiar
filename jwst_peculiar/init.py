@@ -15,7 +15,7 @@ import re
 from astropy.io import fits
 import yaml
 
-from jwst_peculiar.config import BYTES_PER_PIXEL, RGB, Settings, tile_side
+from jwst_peculiar.config import BYTES_PER_PIXEL, HUB, RGB, Settings, tile_side
 
 BAND = re.compile(r"f(\d{3,4})[wmn]2?", re.IGNORECASE)
 COMPACT = Settings().compact_bands
@@ -129,6 +129,11 @@ def guess(folder: Path) -> dict[str, object]:
         # reddest first, as with nothing bluer left the third band is the reddest
         "colour": sorted([detect, green, blue], key=_microns, reverse=True),
     }
+    # the published models were trained on these bands and no others
+    if out["colour"] == ["f277w", "f150w", "f115w"]:
+        out["label_model"] = str(HUB)
+    if all(b in common for b in COMPACT):
+        out["artefacts"] = str(HUB)
     if len(fields) == 1:
         out["fields"] = list(fields)
     one = min(fields)

@@ -24,7 +24,14 @@ from scipy.spatial import cKDTree
 from scipy.special import logsumexp
 from sklearn.mixture import GaussianMixture
 
-from jwst_peculiar.config import COMPACT_TESTS, Settings, current, sky_wcs, to_mjy_sr
+from jwst_peculiar.config import (
+    COMPACT_TESTS,
+    Settings,
+    current,
+    model_file,
+    sky_wcs,
+    to_mjy_sr,
+)
 from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
     DETECTED,
@@ -543,10 +550,13 @@ def tile(
 def _snr_panel(hdu: tuple[Any, Any, float], at: Any) -> Floats:  # noqa: ANN401 astropy has no types
     data, wcs, _ = hdu
     cut = Cutout2D(data, at, CUTOUT * u.arcsec, wcs=wcs, mode="partial", fill_value=0)
-    a = np.nan_to_num(np.asarray(cut.data, np.float32))
-    a -= np.median(a)
-    real = a[a != 0]
-    sig = max(1.4826 * float(np.median(np.abs(real))), 1e-12) if len(real) else 1.0
+    raw = np.asarray(cut.data, np.float32)
+    # uncovered sky and the cutout's own fill are 0 or NaN, and aren't sky to measure
+    real = np.isfinite(raw) & (raw != 0)
+    a = np.nan_to_num(raw)
+    if real.any():
+        a -= np.median(a[real])
+    sig = max(1.4826 * float(np.median(np.abs(a[real]))), 1e-12) if real.any() else 1.0
     # asinh(x / 2) is linear to about 2 sigma, so a 3 sigma peak stays faint
     s = np.clip(np.arcsinh(a / sig / 2) / np.arcsinh(SNR_TOP / 2), 0, 1)
     small = Image.fromarray(s.astype(np.float32))
@@ -669,15 +679,16 @@ def main(cfg: Config, argv: list[str]) -> int:
         need = ", ".join(cfg.settings.compact_bands)
         msg = f"The compact branch needs {need} in the config's bands."
         raise SystemExit(msg)
-    if cfg.artefacts and not cfg.artefacts.is_file():
-        msg = f"The config names artefact models at {cfg.artefacts}, but there's none."
+    models = model_file(cfg.artefacts, "artefacts.pt") if cfg.artefacts else None
+    if models and not models.is_file():
+        msg = f"The config names artefact models at {models}, but there's none."
         raise SystemExit(msg)
     t = load(cfg)
     top = ranked(t, a.n * DEPTH, s=cfg.settings)
     tiles = None
-    if cfg.artefacts:
+    if models:
         top, tiles = drop_artefacts(
-            cfg, top, stamps(cfg, top), models=cfg.artefacts, n=len(top)
+            cfg, top, stamps(cfg, top), models=models, n=len(top)
         )
     keep = one_a_tile(top, a.n)
     top = top.iloc[keep].reset_index(drop=True)

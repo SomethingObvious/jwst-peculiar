@@ -1,6 +1,6 @@
 # Usage
 
-jwst-peculiar finds the sources in each field, cuts a colour stamp of every one big and bright enough, embeds the stamps with Zoobot and ranks them by how unlike every other object they are. Each step is a subcommand of `jwst-peculiar` and takes `--help`. [objects-plan.md](objects-plan.md) has how it was built, how well it does and the measurements behind each setting.
+jwst-peculiar finds the sources in each field, cuts a colour stamp of every one big and bright enough, embeds the stamps with Zoobot and ranks them by how unlike every other object they are. Each step is a subcommand of `jwst-peculiar` and takes `--help`. [results.md](results.md) has how well it does.
 
 A YAML file says where a survey's mosaics are, with paths relative to the file. `init mosaics survey.yaml` writes one for a folder of mosaics, reading the field and filter out of names like MAST's `jw02736-o001_t001_nircam_clear-f090w_i2d.fits`, DJA's `egs-grizli-v7.2-f115w-clear_drc_sci.fits` or COSMOS-Web DR1's `mosaic_nircam_f277w_COSMOS-Web_60mas_A1_v1.0_i2d.fits`. It keeps the bands every field has, finds sources in the one nearest F277W, and colours the stamps with that, the one nearest F150W and the bluest. Gzipped mosaics work as they are but read slowly, and `unzip mosaics` expands them in place.
 
@@ -61,14 +61,14 @@ A mosaic too big for memory, like a whole JADES or UNCOVER field, can be cut in 
 - `one_pair`: seen in only one of NIRCam's two exposure pairs.
 - `dark_middle`: a band under S/N 1 between two at S/N 3.
 - `listed_star` and `gaia`: a known star, or a Gaia star's spikes or halo.
-- `blue`: seen in F115W at S/N 3, brighter in F150W than F277W, and no more than 0.3 magnitudes brighter in F444W than F277W. This takes the faint stars Gaia doesn't reach and every other small blue source with them, between a third and three fifths of the candidates on the surveys measured, so name it under `skip:` if those are what you're after.
+- `blue`: seen in F115W at S/N 3, brighter in F150W than F277W, and no more than 0.3 magnitudes brighter in F444W than F277W. This takes the faint stars Gaia doesn't reach and every other small blue source with them, about a third to three fifths of the candidates on the surveys measured, so name it under `skip:` if those are what you're after.
 - `piece`: a deblended piece of a stamped object, inside its stamp.
 - `row`: one of three like dots in an evenly spaced row, which is a source that moved between exposures.
 - `pixel`: a lone one-band peak or a pixel far under the sky near it.
 
-With `artefacts:` in the config, `compact` also runs a pair of fine-tuned Zoobot models over the tiles to drop the artefacts the tests miss. It scores four times as many candidates as `-n` asks for, each drawn both as the sheets show it and by signal to noise, and lists the first `-n` the models let through, with each one's chance of being an artefact in an `artefact` column. The models were trained on the labels behind [objects-plan.md](objects-plan.md#an-artefact-model-for-the-compact-list) and aren't shipped with the package yet. On four CPU cores, scoring 2,000 candidates took about 18 minutes.
+With `artefacts:` in the config, `compact` also runs a pair of fine-tuned Zoobot models over the tiles to drop the artefacts the tests miss. It scores four times as many candidates as `-n` asks for, each drawn both as the sheets show it and by signal to noise, and lists the first `-n` the models let through, with each one's chance of being an artefact in an `artefact` column. The models were trained on the blind tests' labels and aren't shipped with the package.
 
-It finds known little red dots well, but on surveys it hadn't seen 29 to 62 of the top 100 were artefacts or stars, most on fields with short-wave striping, and it misses its goal of 40 at most on four of six.
+It finds most known little red dots, but on the fresh fields run with the models 4 to 41 of its top 100 were artefacts, most of them faint stars.
 
 ## Settings
 

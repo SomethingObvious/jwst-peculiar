@@ -4,15 +4,13 @@
 
 jwst-peculiar looks for odd objects in JWST NIRCam mosaics, like mergers, rings, little red dots and the strange things nobody has a name for. It finds every source in a field, drops the ones that are instrument artefacts, embeds a colour stamp of each with Zoobot and ranks them by how unlike every other object they look. Verdicts you give in its viewer train a small classifier that pushes big ordinary galaxies down the list. Sources too small for a stamp get a second list, ranked on their colours. The [demo](https://somethingobvious.github.io/jwst-peculiar/) is its top 100 in Webb's First Deep Field.
 
-On 148 COSMOS-Web fields (185,811 stamps) it took 2 hours 10 minutes on a laptop CPU to cut and 27 minutes on an RTX 4070 laptop GPU to embed, or about 6 hours on the CPU alone.
+On 148 COSMOS-Web fields (185,811 stamps) it took 2 hours 10 minutes on a laptop CPU to cut and 27 minutes on an RTX 4070 laptop GPU to embed.
 
 ## How Well It Works
 
-It was judged once on 21 COSMOS-Web observations it had never seen, against goals written down before the run, with the top 100 labelled blind by a single labeller. That top 100 had 57 worth a second look and no artefacts, and it found 0.41 of the known odd objects in its top 1% of systems and 0.59 in its top 5%, short of the 0.70 goal, as it finds mergers and rings well and lenses badly.
+Every test was scored once against goals committed before the run, with the lists labelled blind by one labeller. On a held-out block of 21 COSMOS-Web observations the main top 100 had 27 worth a second look and 5 artefacts. A second block, set aside later from observations development had used, had 57 and none. On 17 fresh fields from the DAWN JWST Archive the main list's top K (100, or 5% of the objects on a small field) was between 23% and 70% worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 on the 11 fields run with its artefact models. Four of the 17 fields met every goal. [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
 
-After that it was run once each on 14 surveys it had never seen, from UNCOVER and JADES to six lensing clusters, every time with the goals and the blind labelling fixed in writing before the run. The finish line was two fresh surveys in a row meeting every goal, and Sunrise and then J1235 met it. On J1235 the main top 100 had 59 worth a look and 1 artefact, and the compact top 100 had 9 artefacts. With every main list labelled to [one rubric](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/labelling.md), its top 100 (or top 5% of objects on a small field) is between 28% and 47% worth a look, with no more than 5% artefacts on most surveys. The last four clusters, El Gordo, Abell S1063, Abell 1689 and Sunrise, met the main goal of a third. The compact list puts most known little red dots in its top 5%, but faint stars and compact blue cluster members crowded its top 100 on busy fields, with 10 artefacts there on El Gordo, 28 on MRG0138 and Abell S1063 and 41 on Abell 1689, against a goal of 20. A test that drops every point brightest in the short bands followed, and Sunrise had 12 under it. That test also drops a third to three fifths of each survey's compact candidates, so the compact list is now a list of sources with extra light in the long bands.
-
-Those runs used a label model pooled over every survey's labels and two artefact models fine-tuned on labelled compact tiles, which aren't shipped with the package yet, so a fresh install ranks on rarity and on the verdicts you give it. [objects-plan.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/objects-plan.md) has every goal and result.
+Those runs used a label model and two artefact models trained on the labels, which aren't shipped with the package, so a fresh install ranks on rarity and on the verdicts you give it.
 
 ## Install and Run
 
@@ -22,7 +20,7 @@ python -m venv .venv
 pip install -e .
 ```
 
-It needs Python 3.11 or newer, and `pip install git+https://github.com/SomethingObvious/jwst-peculiar` installs it without a clone. On Windows pip installs the CPU build of PyTorch even when there is an NVIDIA GPU, so install the CUDA builds of torch and torchvision from [pytorch.org](https://pytorch.org/get-started/locally/) first if you have one. `embed` ran 9 times faster on a laptop GPU than on its CPU. `jwst-peculiar check` says which device it will use.
+It needs Python 3.11 or newer, and `pip install git+https://github.com/SomethingObvious/jwst-peculiar` installs it without a clone. On Windows pip installs the CPU build of PyTorch even when there is an NVIDIA GPU, so install the CUDA builds of torch and torchvision from [pytorch.org](https://pytorch.org/get-started/locally/) first if you have one. `jwst-peculiar check` says which device it will use.
 
 A YAML file says where a survey's mosaics are, and `init` writes one from the file names in a folder of them.
 

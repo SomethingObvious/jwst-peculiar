@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 import pytest
+from scipy.ndimage import maximum_filter
 from sklearn.linear_model import LogisticRegression
 import torch
 import yaml
@@ -37,6 +38,7 @@ from jwst_peculiar.compact import (
     listed_star,
     near_edge,
     on_line,
+    one_a_tile,
     one_band,
     one_pair,
     piece,
@@ -45,10 +47,13 @@ from jwst_peculiar.compact import (
 from jwst_peculiar.compact import main as compact_main
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
+    COMPACT_TESTS,
     EMPTY,
     FLAGS,
+    OBJECT_TESTS,
     Config,
     Settings,
+    current,
     read_config,
     written,
 )
@@ -68,7 +73,7 @@ from jwst_peculiar.cut import (
 from jwst_peculiar.cut import main as cut_main
 from jwst_peculiar.embed import classifier, embed, load_encoder, resolve_device
 from jwst_peculiar.embed import main as embed_main
-from jwst_peculiar.flags import blobs, merged, mid_sky, on_spikes
+from jwst_peculiar.flags import blobs, box_max, faint_piece, merged, mid_sky, on_spikes
 from jwst_peculiar.init import guess, split_name
 from jwst_peculiar.init import main as init_main
 from jwst_peculiar.rank import (
@@ -226,6 +231,10 @@ def test_pieces_of_one_galaxy_merge_into_the_brightest() -> None:
     assert merged(t, none).tolist() == [False, True, False, False]
     # A flagged piece can't be the one the others merge into.
     assert merged(t, np.array([True, False, False, False])).tolist() == [False] * 4
+    # though a piece far fainter than it is still its piece, where a partner isn't
+    assert faint_piece(t).tolist() == [False, True, False, False]
+    t["segment_flux"] = [100.0, 30.0, 10.0, 1.0]
+    assert faint_piece(t).tolist() == [False] * 4
 
 
 def test_render_keeps_colour_and_removes_the_background() -> None:
@@ -280,10 +289,31 @@ def test_objects_apart_north_to_south_dont_share_sky() -> None:
         assert sky.unique(np.arange(3), 3) == [0, 1, 2]
 
 
-def test_a_field_cut_without_a_test_is_not_read_as_flagged() -> None:
-    old, new = pd.DataFrame({"flag_edge": [False]}), pd.DataFrame({"flag_row": [False]})
-    with pytest.raises(SystemExit, match="cut without flag_edge, flag_row"):
-        Settings().flagged(pd.concat([old, new], ignore_index=True))
+def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
+    tmp_path: Path,
+) -> None:
+    now = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
+    before = {k: v for k, v in now.items() if k != "flag_blue"} | {
+        "flag_blue_star": False
+    }
+    new = pd.DataFrame({"field": ["c"], **now})
+    old = pd.DataFrame({"field": ["a", "b"], **before})
+    current(new, COMPACT_TESTS, tmp_path)
+    # a run that's old all through has no gaps to give it away, only the test's name
+    for t in (old, pd.concat([old, new], ignore_index=True)):
+        with pytest.raises(
+            SystemExit, match=r"^a, b in .* \(flag_blue_star, flag_blue\)"
+        ):
+            current(t, COMPACT_TESTS, tmp_path)
+    # and one cut before a test was added lacks its column
+    with pytest.raises(SystemExit, match=r"^c in .* \(flag_row\)"):
+        current(new.drop(columns="flag_row"), COMPACT_TESTS, tmp_path)
+    cfg = fake_run(tmp_path / "run", 3)
+    objects = cfg.out / "fields" / "a" / "objects.csv"
+    t = pd.read_csv(objects).rename(columns={"flag_blob": "flag_lone"})
+    t.to_csv(objects, index=False)
+    with pytest.raises(SystemExit, match=r"^a in .* \(flag_lone, flag_blob\)"):
+        rank_main(cfg, [])
 
 
 def test_a_reference_run_supplies_neighbours_from_elsewhere() -> None:
@@ -375,6 +405,7 @@ BASE = "name: t\nout: run\npattern: d/{field}_{band}.fits\n"
         (f"{BASE}settings:\n  compact_snr: 5\n", "Did you mean 'compact_sn'?"),
         (f"{BASE}settings:\n  compact_sn: lots\n", "can't be 'lots'"),
         (f"{BASE}settings:\n  skip: [rows]\n", "Did you mean 'row'?"),
+        (f"{BASE}settings:\n  skip: [blue_star]\n", "is blue in this version"),
         (f"{BASE}settings:\n  compact_bands: [f150w]\n", "needs psf_sharpest"),
         (f"{BASE}settings:\n  psf_sharpest: [1]\n", "need four each"),
     ],
@@ -422,7 +453,8 @@ def fake_run(out: Path, n: int) -> Config:
     folder = out / "fields" / "a"
     folder.mkdir(parents=True)
     t = offsets(list(np.arange(n) * 100.0), [0.0] * n)
-    t = t.assign(label=range(1, n + 1), field="a", sn=50.0, a_arcsec=0.2, flag_x=False)
+    t = t.assign(label=range(1, n + 1), field="a", sn=50.0, a_arcsec=0.2)
+    t = t.assign(**dict.fromkeys((f"flag_{n}" for n in OBJECT_TESTS), False))
     t.to_csv(folder / "objects.csv", index=False)
     rng = np.random.default_rng(1)
     e = rng.normal(size=(n, 4))
@@ -583,6 +615,12 @@ def test_photometry_drops_cover_where_a_band_has_no_pixels() -> None:
     t["cover"] = True
     away = blank + 0.01
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=away)
+    assert t.cover.tolist() == [False, False]
+    assert t.e_f444w_10.isna().all()
+    # and one blank aperture has no scatter, which isn't the same as no noise
+    t["cover"] = True
+    one = np.vstack([blank[4:5], away])
+    photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=one)
     assert t.cover.tolist() == [False, False]
     assert t.e_f444w_10.isna().all()
 
@@ -818,7 +856,29 @@ def test_a_wrong_hdu_is_said_and_not_a_crash(tmp_path: Path) -> None:
         tile=512,
     )
     assert cfg.field_names() == ["a"]
-    assert [p for p in report(cfg) if "Is hdu: 1 right?" in p]
+    # the files are whole, so the one problem is the config's and not a stopped download
+    (said,) = report(cfg)
+    assert "Is hdu: 1 right?" in said
+
+
+def test_cut_says_a_wrong_hdu_for_each_field_and_does_not_crash(tmp_path: Path) -> None:
+    for f in "ab":
+        for b in BANDS:
+            path = tmp_path / f"{f}_{b}.fits"
+            fits.PrimaryHDU(np.ones((40, 40), np.float32)).writeto(path)
+    for tile in (512, 0):
+        cfg = Config(
+            name="t",
+            out=tmp_path / "run",
+            pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+            device="cpu",
+            tile=tile,
+        )
+        assert fitting_workers(cfg, ["a", "b"]) >= 1
+        with pytest.raises(
+            SystemExit, match=r"(?s)a: .* has no HDU 1.*b: .* has no HDU 1"
+        ):
+            cut_main(cfg, ["--workers", "1"])
 
 
 def test_init_sizes_tiles_for_a_long_mosaic_by_what_a_tile_holds(
@@ -847,6 +907,40 @@ def test_check_says_what_tile_size_would_fit_in_memory(
             " so add tile: 1000 to the config to cut it in pieces"
         )
     ]
+
+
+def test_check_sizes_a_long_mosaics_tiles_by_what_a_tile_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = band(np.zeros((1000, 12000), np.float32)).wcs
+    for b in BANDS:
+        strip = fits.ImageHDU(np.zeros((1000, 12000), np.uint8), w.to_header())
+        fits.HDUList([fits.PrimaryHDU(), strip]).writeto(tmp_path / f"a_{b}.fits")
+    monkeypatch.setattr("jwst_peculiar.check.BYTES_PER_PIXEL", 1.0)
+    # memory for half the biggest field, of which cut may use half, so a quarter fits:
+    # 3,000 columns of the whole strip, or 2,000 of a tile 8,000 wide
+    for tile, fits_ in ((0, 3000), (8000, 2000)):
+        cfg = Config(
+            name="t",
+            out=tmp_path / "run",
+            pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+            device="cpu",
+            tile=tile,
+        )
+        half = max(cfg.pixels(n) for n in cfg.field_names()) / 2
+        monkeypatch.setattr("jwst_peculiar.check.memory_size", lambda half=half: half)
+        (said,) = [p for p in report(cfg) if "tile:" in p]
+        assert f"add tile: {fits_} to the config" in said
+
+
+def test_the_brightest_pixel_near_a_position_is_the_filtered_images() -> None:
+    rng = np.random.default_rng(0)
+    sky = rng.normal(size=(90, 70)).astype(np.float32)
+    sky[5:9, 5:9] = np.nan
+    iy, ix = (v.ravel() for v in np.mgrid[:90, :70])
+    # 0.1" at this scale is 4 pixels either way, edges and gaps included
+    whole = maximum_filter(np.nan_to_num(sky, nan=-np.inf), size=9)
+    assert np.array_equal(box_max(band(sky), ix, iy), whole[iy, ix])
 
 
 def test_one_source_repeated_in_an_even_row_is_flagged() -> None:
@@ -976,6 +1070,7 @@ def test_a_blue_source_is_flagged_and_a_red_or_green_one_is_not() -> None:
         "faint flat star": [12.0, 20.0, 10.0, 11.0],
         "under zero in F444W": [40.0, 50.0, 12.0, -1.0],
         "under zero in F277W and F444W": [40.0, 50.0, -1.0, -2.0],
+        "about as far under zero in both": [40.0, 50.0, -1.8, -2.0],
         "brown dwarf": [10.0, 20.0, 15.0, 90.0],
         "little red dot": [5.0, 6.0, 12.0, 60.0],
         "green point": [10.0, 10.0, 30.0, 8.0],
@@ -992,6 +1087,7 @@ def test_a_blue_source_is_flagged_and_a_red_or_green_one_is_not() -> None:
         "faint flat star": True,
         "under zero in F444W": True,
         "under zero in F277W and F444W": True,
+        "about as far under zero in both": True,
         "brown dwarf": False,
         "little red dot": False,
         "green point": False,
@@ -1302,6 +1398,12 @@ def half_blank(tmp_path: Path) -> Config:
         gaia=False,
         tile=500,
     )
+
+
+def test_a_second_entry_in_a_tile_is_left_out() -> None:
+    top = offsets([0.0, 0.3, 5.0, 5.9], [0.0, 0.0, 0.0, 0.9]).assign(half=1.2)
+    assert one_a_tile(top, 4) == [0, 2, 3]
+    assert one_a_tile(top, 2) == [0, 2]
 
 
 def drops_what_artefact_models_reject(cfg: Config, models: Path) -> None:

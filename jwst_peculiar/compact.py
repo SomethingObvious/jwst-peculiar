@@ -24,7 +24,7 @@ from scipy.spatial import cKDTree
 from scipy.special import logsumexp
 from sklearn.mixture import GaussianMixture
 
-from jwst_peculiar.config import Settings, sky_wcs, to_mjy_sr
+from jwst_peculiar.config import COMPACT_TESTS, Settings, current, sky_wcs, to_mjy_sr
 from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
     DETECTED,
@@ -34,6 +34,7 @@ from jwst_peculiar.flags import (
     on_spikes,
     sky_xy,
 )
+from jwst_peculiar.rank import Sky
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -110,7 +111,7 @@ def blue(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     b = s.compact_bands
     f150, f277, f444 = (t[f"f_{band}_10"].to_numpy(float) for band in b[1:])
     # compared by multiplying, as a band that scattered under zero is still the fainter
-    falls = (f150 > np.maximum(f277, 0)) & (f277 > BLUE_RISE * f444)
+    falls = (f150 > np.maximum(f277, 0)) & ((f277 > BLUE_RISE * f444) | (f444 <= 0))
     return np.asarray(falls & (_snr(t, b[0]) >= BLUE_SEEN), bool)
 
 
@@ -583,6 +584,7 @@ def load(cfg: Config) -> pd.DataFrame:
         msg = "No field has any compact candidates."
         raise SystemExit(msg)
     t = pd.concat(cats, ignore_index=True)
+    current(t, COMPACT_TESTS, cfg.out)
     t["id"] = t.field + ":" + t.label.astype(str)
     return t
 
@@ -633,6 +635,11 @@ def ranked(t: pd.DataFrame, n: int, *, s: Settings = DEFAULT) -> pd.DataFrame:
     )
 
 
+def one_a_tile(top: pd.DataFrame, n: int) -> list[int]:
+    """Return the first `n` rows of `top` that aren't in a higher kept row's tile."""
+    return Sky(top).unique(np.arange(len(top)), n)
+
+
 def drop_artefacts(
     cfg: Config,
     top: pd.DataFrame,
@@ -666,10 +673,16 @@ def main(cfg: Config, argv: list[str]) -> int:
         msg = f"The config names artefact models at {cfg.artefacts}, but there's none."
         raise SystemExit(msg)
     t = load(cfg)
-    top = ranked(t, a.n * DEPTH if cfg.artefacts else a.n, s=cfg.settings)
-    tiles = stamps(cfg, top)
+    top = ranked(t, a.n * DEPTH, s=cfg.settings)
+    tiles = None
     if cfg.artefacts:
-        top, tiles = drop_artefacts(cfg, top, tiles, models=cfg.artefacts, n=a.n)
+        top, tiles = drop_artefacts(
+            cfg, top, stamps(cfg, top), models=cfg.artefacts, n=len(top)
+        )
+    keep = one_a_tile(top, a.n)
+    top = top.iloc[keep].reset_index(drop=True)
+    top = top.assign(rank=range(1, len(top) + 1), tile=range(len(top)))
+    tiles = stamps(cfg, top) if tiles is None else tiles[keep]
     np.save(cfg.out / STAMPS, tiles)
     top.to_csv(cfg.out / LIST, index=False)
     print(f"{len(t)} compact candidates, list in {cfg.out / LIST}")

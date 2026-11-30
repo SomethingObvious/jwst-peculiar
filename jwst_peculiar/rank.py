@@ -17,7 +17,7 @@ import pandas as pd
 from scipy.spatial import cKDTree
 from sklearn.linear_model import LogisticRegression
 
-from jwst_peculiar.config import Settings, read_config
+from jwst_peculiar.config import OBJECT_TESTS, Settings, current, read_config
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
@@ -80,6 +80,7 @@ def load(cfg: Config, encoder: str = "nano") -> Objects:
         msg = "No field has any objects."
         raise SystemExit(msg)
     t = pd.concat(cats, ignore_index=True)
+    current(t, OBJECT_TESTS, cfg.out)
     t["id"] = t.field + ":" + t.label.astype(str)
     return Objects(t, np.concatenate(embs).astype(np.float32), cfg.settings.skip)
 

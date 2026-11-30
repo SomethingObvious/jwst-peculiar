@@ -161,6 +161,9 @@ def _read(path: Path, hdu: int | str, box: Box | None) -> tuple[Any, Any]:
     except (TypeError, ValueError, OSError, EOFError) as err:
         msg = f"Couldn't read {path} ({err}). A short file is a stopped download."
         raise SystemExit(msg) from err
+    except (KeyError, IndexError) as err:
+        msg = f"{path} has no HDU {hdu!r}. Is hdu: {hdu} right in the config?"
+        raise SystemExit(msg) from err
     # moving the reference pixel puts the WCS, distortion included, on the box
     header["CRPIX1"] -= x0
     header["CRPIX2"] -= y0
@@ -283,7 +286,8 @@ def noise_factor(band: Band, blank: Floats, r: float) -> float:
     # drizzled pixels are correlated, so the map alone understates aperture noise
     flux, noise, bad = _sums(band, blank, r)
     ok = ~bad & (noise > 0)
-    if not ok.any():
+    # the scatter of one aperture is nothing, which would make every error zero
+    if ok.sum() <= 1:
         return float("nan")
     spread = 1.4826 * np.median(np.abs(flux[ok] - np.median(flux[ok])))
     return float(spread / np.median(noise[ok]))
@@ -462,9 +466,18 @@ def _own(
     return (core[0] <= x) & (x < core[1]) & (core[2] <= y) & (y < core[3])
 
 
+def _boxes(cfg: Config, name: str) -> dict[str, Box]:
+    try:
+        return cfg.boxes(name) or {}
+    except (KeyError, IndexError) as err:
+        path = cfg.band_path(name, cfg.detect)
+        msg = f"{path} has no HDU {cfg.hdu!r}. Is hdu: {cfg.hdu} right in the config?"
+        raise SystemExit(msg) from err
+
+
 def measure(cfg: Config, name: str) -> Measured:
     """Detect every segment in a field or tile and measure it in every band."""
-    boxes = cfg.boxes(name) or {}
+    boxes = _boxes(cfg, name)
     bands = {
         b: read_band(cfg.band_path(name, b), cfg.hdu, boxes.get(b)) for b in cfg.bands
     }
@@ -591,11 +604,19 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
     return f"{said}, {len(small)} compact, {_unflagged(small, cfg.settings)} unflagged"
 
 
+def _pixels(cfg: Config, name: str) -> int:
+    # a mosaic that can't be read fails as its own field once it's cut
+    try:
+        return cfg.pixels(name)
+    except (OSError, KeyError, IndexError):
+        return 0
+
+
 def fitting_workers(cfg: Config, names: list[str]) -> int:
     """Return how many fields to cut at once, a core in four and half the memory."""
     if len(names) <= 1:
         return 1
-    need = BYTES_PER_PIXEL * max(cfg.pixels(n) for n in names)
+    need = BYTES_PER_PIXEL * max(1, *(_pixels(cfg, n) for n in names))
     fit = int(memory_size() / 2 // need)
     return max(1, min(len(names), (os.cpu_count() or 1) // 4, fit))
 

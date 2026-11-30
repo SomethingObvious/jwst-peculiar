@@ -25,6 +25,9 @@ BRIGHT, SELF_R, DETECTED, MIN_BANDS = 0.1, 0.3, 3.0, 2
 STAR_PROB = 0.5  # Gaia's own threshold on its star probability
 # Measured on 1,921 Gaia star visits in COSMOS-Web, in F277W.
 SPIKE_L0, SPIKE_SLOPE, SPIKE_WIDTH = 4.70, 0.215, 0.15
+# a partner in a major merger is within 4 to 1 of the larger galaxy, and anything
+# fainter in its stamp is taken as a piece of it
+FAINTER = 4.0
 # half the 5-pixel box a star's brightness is read in
 HALF_BOX = 2
 HALO_R0, HALO_SLOPE = 2.30, 0.073
@@ -95,7 +98,8 @@ def _peaks(band: Band) -> tuple[Floats, Floats, Floats]:
     return x[keep], y[keep], exc[keep]
 
 
-def _box_max(band: Band, ix: npt.NDArray[np.int_], iy: npt.NDArray[np.int_]) -> Floats:
+def box_max(band: Band, ix: npt.NDArray[np.int_], iy: npt.NDArray[np.int_]) -> Floats:
+    """Return the brightest pixel within 0.1" of each pixel position, gaps left out."""
     # read around each position, as filtering the whole band took most of blobs' time
     ny, nx = band.data.shape
     d = np.arange(-(h := int(np.ceil(BOX / band.scale))), h + 1)
@@ -115,7 +119,7 @@ def _rises(band: Band, ra: Floats, dec: Floats) -> tuple[Floats, Floats]:
     rise, rms = np.full(len(x), np.inf), np.ones(len(x))
     k = np.flatnonzero(ok)
     if len(k):
-        rise[k] = _box_max(band, ix[k], iy[k]) - _ring_median(band, x[k], y[k])
+        rise[k] = box_max(band, ix[k], iy[k]) - _ring_median(band, x[k], y[k])
         rms[k] = band.rms[iy[k], ix[k]]
     return rise, rms
 
@@ -255,6 +259,19 @@ def merged(t: pd.DataFrame, bad: Bools) -> Bools:
     return out
 
 
+def faint_piece(t: pd.DataFrame) -> Bools:
+    """Say which pieces sit in the stamp of a far brighter piece of their parent."""
+    # merged picks its brightest from the unflagged, so a flagged galaxy's pieces pass
+    out = np.zeros(len(t), bool)
+    x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
+    flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
+    for idx in t.groupby("parent").indices.values():
+        top = idx[int(np.argmax(flux[idx]))]
+        inside = np.maximum(abs(x[idx] - x[top]), abs(y[idx] - y[top])) < half[top]
+        out[idx[inside & (flux[top] >= FAINTER * flux[idx])]] = True
+    return out
+
+
 def known_stars(cfg: Config) -> pd.DataFrame:
     """Return the configured star list, ra and dec in degrees, or an empty one."""
     if cfg.stars is None:
@@ -310,3 +327,4 @@ def flags(
     t["flag_spike"] = on_spikes(t, gaia, roll=det.roll)
     t["flag_edge"] = box.uncovered(colour)
     t["flag_merged"] = merged(t, t.filter(like="flag_").to_numpy().any(axis=1))
+    t["flag_piece"] = faint_piece(t)

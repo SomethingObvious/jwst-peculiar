@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import shutil
 from typing import TYPE_CHECKING, cast
 import warnings
@@ -33,11 +32,10 @@ def _fits_memory(cfg: Config, biggest: str, need: float) -> list[str]:
     if not ram or need <= ram:
         return []
     h = fits.getheader(cfg.band_path(biggest, cfg.detect), cfg.hdu)
-    share = ram / 2 / need
-    side = tile_side(int(h["NAXIS1"]), int(h["NAXIS2"]), share)
+    nx, ny = int(h["NAXIS1"]), int(h["NAXIS2"])
     if cfg.tile:
-        side = cfg.tile * math.sqrt(share)
-    tile = max(1000, int(side) // 1000 * 1000)
+        nx, ny = min(nx, cfg.tile), min(ny, cfg.tile)
+    tile = max(1000, int(tile_side(nx, ny, ram / 2 / need)) // 1000 * 1000)
     said = (
         f"cut needs about {need / 1e9:.0f} GB for {biggest} and this machine has"
         f" {ram / 1e9:.0f} GB, so add tile: {tile} to the config to cut it in pieces"
@@ -68,8 +66,12 @@ def _short(path: Path, hdu: int | str) -> bool:
     try:
         with warnings.catch_warnings(), fits.open(path, memmap=True) as h:
             warnings.simplefilter("ignore")
-            info = cast("dict[str, int] | None", h.fileinfo(h.index_of(hdu)))
-    except (OSError, KeyError, IndexError):
+            try:
+                info = cast("dict[str, int] | None", h.fileinfo(h.index_of(hdu)))
+            except (KeyError, IndexError):
+                # a whole file without this HDU has the config's hdu wrong instead
+                info = cast("dict[str, int] | None", h.fileinfo(len(h) - 1))
+    except OSError:
         return True
     end = 0 if info is None else info["datLoc"] + info["datSpan"]
     # a gzipped file is smaller than its data, and cut finds one that's broken

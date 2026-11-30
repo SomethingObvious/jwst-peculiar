@@ -40,7 +40,7 @@ jwst-peculiar view survey.yaml --export site/ --site-url https://example.org/dem
 
 ## Cut
 
-`cut` writes each field's objects to `fields/FIELD/objects.csv` with their aperture photometry in nJy and a `flag_*` column for every artefact test. A flagged object is left out of the ranking, though `flag_outshone` (a brighter neighbour in the stamp) only keeps it off the list. Each field is read into memory whole, about 31 bytes per pixel over all its bands. `cut` runs several fields at once, one for every four cores and no more than fit in half the machine's memory, and `--workers N` sets that number.
+`cut` writes each field's objects to `fields/FIELD/objects.csv` with their aperture photometry in nJy and a `flag_*` column for every artefact test. A flagged object is left out of the ranking, though `flag_outshone` (a brighter neighbour in the stamp) only keeps it off the list. `flag_merged` and `flag_piece` are for a galaxy cut into several segments, the first for a segment in the stamp of the brightest unflagged one and the second for one at least four times fainter than the brightest of all. Each field is read into memory whole, about 31 bytes per pixel over all its bands. `cut` runs several fields at once, one for every four cores and no more than fit in half the machine's memory, and `--workers N` sets that number.
 
 A mosaic too big for memory, like a whole JADES or UNCOVER field, can be cut in squares with `tile: 4000`, counted in detection-band pixels. Each square is its own field named `FIELD~ROW-COL`, read with a 12" margin so an object on a border comes out whole, and it keeps only the objects centred in it. `init` sets `tile` when a mosaic would need more than about 8 GB, and `check` suggests a size that fits. Tiled runs match the whole-mosaic run for all but 1% or so of objects, mostly faint ones, as the sky is fitted per tile.
 
@@ -52,7 +52,7 @@ A mosaic too big for memory, like a whole JADES or UNCOVER field, can be cut in 
 
 ## Compact
 
-`compact` ranks the sources too small for a stamp, which is where little red dots and brown dwarfs end up. When the config has F115W, F150W, F277W and F444W, `cut` writes each field's candidates to `fields/FIELD/compact.csv`: segments at S/N 10 or more with a semimajor axis of 0.12" or less or an area under 60 pixels, found in F277W or, where F277W has nothing, in F444W. Each gets these `flag_*` tests, and `compact` ranks the ones that pass every test on how rare their colours and concentrations are, averaged over three mixture fits, then writes a four-panel tile of each for `view`.
+`compact` ranks the sources too small for a stamp, which is where little red dots and brown dwarfs end up. When the config has F115W, F150W, F277W and F444W, `cut` writes each field's candidates to `fields/FIELD/compact.csv`: segments at S/N 10 or more with a semimajor axis of 0.12" or less or an area under 60 pixels, found in F277W or, where F277W has nothing, in F444W. Each gets these `flag_*` tests, and `compact` ranks the ones that pass every test on how rare their colours and concentrations are, averaged over three mixture fits, then writes a four-panel tile of each for `view`. A candidate within 1.2 arcsec of a higher one is left off the list, as that one's tile already shows it.
 
 - `uncovered` and `edge`: uncovered sky in an aperture, or within 1" in any band.
 - `line`: a thin straight line through it, which is a trail, a stripe or a spike.

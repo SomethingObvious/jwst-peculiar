@@ -43,12 +43,17 @@ Box = tuple[int, int, int, int]
 FitsHDUList: TypeAlias = Any
 SkyWcs: TypeAlias = Any
 SkyCoords: TypeAlias = Any
-# every test cut writes, as `flag_NAME`, which `skip` can name
-FLAGS = (
-    "one_band", "target_star", "blob", "star", "spike", "edge", "merged", "outshone",
-    "uncovered", "line", "blue", "sharp", "one_pair", "dark_middle",
-    "listed_star", "gaia", "piece", "pixel", "row",
+# the tests cut writes as `flag_NAME`, for objects and for compact candidates
+OBJECT_TESTS = (
+    "one_band", "target_star", "blob", "star", "spike", "edge", "merged", "piece",
+    "outshone",
 )  # fmt: skip
+COMPACT_TESTS = (
+    "uncovered", "edge", "line", "one_band", "blue", "sharp", "one_pair",
+    "dark_middle", "listed_star", "gaia", "piece", "pixel", "row",
+)  # fmt: skip
+# every one of them, which `skip` can name
+FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
 NIRCAM_SHARPEST = (("f115w", "f150w", "f277w", "f444w"), (0.88, 0.865, 0.70, 0.61))
 
 
@@ -127,6 +132,30 @@ def _box(header: Any, ra: Any, dec: Any) -> Box:  # noqa: ANN401 astropy has no 
     )
 
 
+# how many stale fields are named before the rest are counted
+NAMED = 5
+
+
+def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
+    """Stop if a field of `run` was cut by a version that wrote other tests."""
+    # an old field's flags would be read as they are, or its gaps as flagged
+    want = [f"flag_{n}" for n in tests]
+    gone = [c for c in t.columns if c.startswith("flag_") and c not in want]
+    old = t[gone].notna().any(axis=1) | t.reindex(columns=want).isna().any(axis=1)
+    if not old.any():
+        return
+    names = sorted(set(t.loc[old, "field"]))
+    who = ", ".join(names[:NAMED])
+    if len(names) > NAMED:
+        who += f" and {len(names) - NAMED} more"
+    lacks = [c for c in want if c not in t.columns or t[c].isna().any()]
+    msg = (
+        f"{who} in {run} were cut by a version with other tests"
+        f" ({', '.join([*gone, *lacks])}). Cut that run again with --redo."
+    )
+    raise SystemExit(msg)
+
+
 @dataclass(frozen=True)
 class Settings:
     """What a survey can change about detection and the tests, under `settings:`."""
@@ -154,13 +183,7 @@ class Settings:
         cols = [
             c for c in t.columns if c.startswith("flag_") and c[5:] not in self.skip
         ]
-        flags = t[cols]
-        # fields cut by a version with other tests leave gaps, which would read as True
-        if flags.isna().to_numpy().any():
-            gaps = ", ".join(c for c in cols if flags[c].isna().any())
-            msg = f"Some fields were cut without {gaps}. Cut them again with --redo."
-            raise SystemExit(msg)
-        return np.asarray(flags.to_numpy(bool).any(axis=1), bool)
+        return np.asarray(t[cols].to_numpy(bool).any(axis=1), bool)
 
 
 @dataclass(frozen=True)
@@ -366,6 +389,9 @@ def _settings(path: Path, raw: object) -> Settings:
         raise SystemExit(msg)
     if len(out.compact_bands) != 4 or len(out.psf_sharpest) != 4:  # noqa: PLR2004 the tests read four bands
         msg = f"{path}'s compact_bands and psf_sharpest need four each, shortest first."
+        raise SystemExit(msg)
+    if "blue_star" in out.skip:
+        msg = f"{path} skips blue_star, a test that is blue in this version."
         raise SystemExit(msg)
     _unknown(path, dict.fromkeys(out.skip), set(FLAGS), what="flag in skip")
     return out

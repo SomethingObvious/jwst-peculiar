@@ -1,6 +1,6 @@
 # Results
 
-Each test below was scored once, with its goals committed to this repository before the run. The main and compact lists were pooled, shuffled and labelled blind from contact sheets with [labelling.md](labelling.md) (written from the eighth test on) before the key was opened. Worth a look and artefact counts are one labeller's unless a second is given. The full record of every goal and result is in the git history of `docs/objects-plan.md`.
+Each test below was scored once, with its goals written down before the run. The main and compact lists were pooled, shuffled and labelled blind from contact sheets with [labelling.md](labelling.md) (written from the eighth test on) before the key was opened. Worth a look and artefact counts are one labeller's unless a second is given.
 
 ## COSMOS-Web Held-Out Blocks
 

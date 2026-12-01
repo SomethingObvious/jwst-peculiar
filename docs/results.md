@@ -9,7 +9,7 @@ Two blocks of 21 COSMOS-Web observations were each scored once. The first was se
 | Block | Main top 100 | Recall, top 1% and 5% | Compact top 100 |
 |---|---|---|---|
 | First | 27 worth a look, 5 artefacts | 0.280, 0.602 | not built yet |
-| Second | 57 worth a look (14 of them known odd objects labelled ordinary), 0 artefacts | 0.407, 0.593 | 48 artefacts, against a goal of 10 |
+| Second | 43 worth a look as labelled, or 57 counting 14 known odd objects labelled ordinary, 0 artefacts | 0.407, 0.593 | 48 artefacts, against a goal of 10 |
 
 ## Fresh Surveys
 
@@ -41,12 +41,12 @@ Tests 3 to 7 also needed 70% of the published little red dots inside the field i
 | 14 | Sunrise | 33 of 81, 3 (second labeller 42, 1) | 12 (second labeller 12) | met |
 | 15 | J1235 | 59 of 100, 1 (second labeller 53, 2) | 9 (second labeller 7) | met |
 | 16 | RJ0018+1626 | 30 of 56, 0 (second labeller 26, 1) | 12 (second labeller 9) | missed |
-| 17 | Sunburst | 18 of 37, 2 (second labeller 11, 3) | 18 of 97 (second labeller 14) | missed |
+| 17 | Sunburst | 18 of 37, 2 (second labeller 11, 3) | 18 of the 97 that passed the tests (second labeller 14) | missed |
 | 18 | RXJ2129 | 14 of 28, 2 (second labeller 16, 2) | 20 (second labeller 14) | missed |
 
 From the eighth test the compact list used two fine-tuned artefact models, and from the fourteenth the `blue` test. From the ninth the main list used a label model pooled over the surveys labelled so far.
 
-Of Kocevski et al.'s (2025) little red dots, the compact list put 16 of 23 in its top 5% on UNCOVER, 26 of 34 on JADES, 83 of 117 on PRIMER-UDS, 45 of 57 on CEERS and 6 of 10 on NGDEEP.
+Of the little red dots in a published catalogue of them ([arXiv:2404.03576](https://arxiv.org/abs/2404.03576)), the compact list put 16 of 23 in its top 5% on UNCOVER, 26 of 34 on JADES, 83 of 117 on PRIMER-UDS, 45 of 57 on CEERS and 6 of 10 on NGDEEP.
 
 ## Label Model
 
@@ -61,6 +61,7 @@ The refitted model is the one in use. Both models were fitted on labels by the l
 
 ## Limits
 
-- Most counts rest on one labeller, and artefact counts are small (0 to 6 in most main lists), so a difference of two or three is within labelling noise.
+- Most counts rest on one labeller, and no label has been checked by an astronomer. Two passes by one labeller over the same entries disagreed on up to a fifth of main verdicts and a third of compact artefacts, so a gap of 20% between two lists can't be told from labelling noise.
+- There's no blind base rate. Before the tests, 200 development systems drawn at random from places 101 to 2,000 of 141,672 had 31 worth a look, and 200 more drawn the same way from a later ranking had 51.
 - The goals differ between tests, as the table above shows.
 - Faint stars that F115W doesn't detect remain the compact list's main artefact on cluster fields.

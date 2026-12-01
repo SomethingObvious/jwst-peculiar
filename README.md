@@ -8,7 +8,7 @@ On 148 COSMOS-Web fields (185,811 stamps) it took 2 hours 10 minutes on a laptop
 
 ## How Well It Works
 
-Every test was scored once against goals written down before the run, with the lists labelled blind by one labeller. On a held-out block of 21 COSMOS-Web observations the main top 100 had 27 worth a second look and 5 artefacts. A second block, set aside later from observations development had used, had 57 and none. On 17 fresh fields from the DAWN JWST Archive the main list's top K (100, or 5% of the objects on a small field) was between 23% and 70% worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 on the 11 fields run with its artefact models. Four of the 17 fields met every goal. [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
+Every test was scored once against goals written down before the run, with the lists labelled blind by one labeller. On a held-out block of 21 COSMOS-Web observations the main top 100 had 27 worth a second look and 5 artefacts. A second block, set aside later from observations that development had already used, had 43 worth a look as labelled (57 counting 14 known odd objects the labeller called ordinary) and no artefacts. On 17 fresh fields from the DAWN JWST Archive the main list's top K (100, or 5% of the objects on a small field) was between 23% and 70% worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 on the 11 fields run with its artefact models. Four of the 17 fields met every goal. [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
 
 Those runs used a label model and two artefact models trained on the labels. They're on [Hugging Face](https://huggingface.co/hoyporti/jwst-peculiar-artefacts), and `init` names them in the config when the mosaics have the F115W, F150W, F277W and F444W they were trained on, so they download the first time they're needed.
 
@@ -59,7 +59,7 @@ On the same laptop `cut` took a minute and 3.1 GB of memory, and `embed` took 26
 
 ## What It Won't Do
 
-By default a stamp needs S/N over 40 and a semimajor axis over 0.12", so anything smaller only reaches the compact list, which needs four bands. Those and the other thresholds can be changed under `settings:` in the config, as [the usage guide](docs/usage.md#settings) shows, though they were tuned on COSMOS-Web's F115W, F150W, F277W and F444W. Rarity is relative to the fields you give it, so whatever is common there counts as ordinary, though `rank --reference` can add a bigger survey's objects to compare against. Nothing it lists is a discovery until someone has looked at the data.
+By default a stamp needs S/N over 40 and a semimajor axis over 0.12", so anything smaller only reaches the compact list, which needs four bands. Those and the other thresholds can be changed under `settings:` in the config, as [the usage guide](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/usage.md#settings) shows, though they were tuned on COSMOS-Web's F115W, F150W, F277W and F444W. Rarity is relative to the fields you give it, so whatever is common there counts as ordinary, though `rank --reference` can add a bigger survey's objects to compare against. Nothing it lists is a discovery until someone has looked at the data.
 
 ## Tests
 

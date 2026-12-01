@@ -8,7 +8,7 @@ Each entry gets one verdict, with a detail after a dash where one fits: I (worth
 
 A main entry is one colour stamp of a whole system, drawn in the config's `colour` bands, which in every blind test were F277W as red, F150W as green and F115W as blue.
 
-A compact entry is a four-panel tile 2.4" across, with the candidate at the centre of each panel. Top left is F277W, top right F444W, bottom left the same three-colour view, bottom right F115W, and each panel is stretched to its own centre.
+A compact entry is a four-panel tile 2.4" across, with the candidate at the centre of each panel. Top left is F277W, top right F444W, bottom left a colour view of F444W as red, F277W as green and F150W as blue, bottom right F115W, and each panel is stretched to its own centre.
 
 ## Artefacts
 

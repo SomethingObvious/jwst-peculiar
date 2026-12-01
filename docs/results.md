@@ -31,8 +31,8 @@ Tests 3 to 7 also needed 70% of the published little red dots inside the field i
 | 4 | GOODS-N | 51 of 100, 1 | 38 | missed on recall (3 of 6 little red dots) |
 | 5 | PRIMER-UDS | 64 of 100, 0 | 62 | missed |
 | 6 | CEERS | 53 of 100, 4 | 49 | missed |
-| 7 | NGDEEP | 47 of 100, 2 | 43 | missed |
-| 8 | NEP-TDF | 31 of 100, 5 | 4 | missed |
+| 7 | NGDEEP | 47 of 100, 2 (second labeller 48 of 99, 0) | 43 (second labeller 48) | missed |
+| 8 | NEP-TDF | 31 of 100, 5 (second labeller 37, 2) | 4 (second labeller 12) | missed |
 | 9 | MACS0647 | 23 of 100, 3 | 17 | missed |
 | 10 | MRG0138 | 10 of 24, 2 | 28 | missed |
 | 11 | El Gordo | 33 of 77, 3 | 10 | met |

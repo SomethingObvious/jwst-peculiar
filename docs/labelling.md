@@ -1,36 +1,35 @@
 # Labelling the Blind Pools
 
-Every test in [results.md](results.md) is scored by labelling a shuffled pool of entries from numbered contact sheets, before any key or catalogue is opened. This is the rubric for those labels, so a second labeller can judge with this page alone.
+Each test in [results.md](results.md) is scored by labelling a shuffled pool from numbered contact sheets before any key or catalogue is opened. This page is meant to be enough for a second labeller on its own.
 
-Each entry gets one verdict, with a detail after a dash where one fits: I (worth a look), O (ordinary) or A (artefact). If an entry fits more than one, the first that applies in the order below wins.
+Each entry gets I (worth a look), O (ordinary) or A (artefact), with a detail after a dash where one fits. If several fit, the first in the order below wins.
 
-## The Two Kinds of Entry
+## Entries
 
-A main entry is one colour stamp of a whole system, drawn in the config's `colour` bands, which in every blind test were F277W as red, F150W as green and F115W as blue.
+A main entry is a colour stamp of a whole system, which in every blind test had F277W as red, F150W as green and F115W as blue.
 
-A compact entry is a four-panel tile 2.4" across, with the candidate at the centre of each panel. Top left is F277W, top right F444W, bottom left a colour view of F444W as red, F277W as green and F150W as blue, bottom right F115W, and each panel is stretched to its own centre.
+A compact entry is a four-panel tile 2.4" across, centred on the candidate. F277W is top left, F444W top right, a colour view of F444W, F277W and F150W as red, green and blue bottom left, and F115W bottom right, each stretched to its own centre.
 
 ## Artefacts
 
-An entry is an artefact when what sits at the centre isn't a source on the sky, or is a star.
+An entry is an artefact when its centre isn't a source on the sky, or is a star.
 
-- A-stripe: a straight band of striping, or a satellite trail, crosses the centre or makes up the candidate. A real source with a stripe across it counts here only if the stripe passes through its centre.
-- A-spike: a diffraction spike or halo of a bright star.
-- A-piece: a clump of a larger galaxy, or light at the edge of a bright galaxy's halo, rather than a source of its own.
+- A-stripe: striping or a satellite trail through the centre.
+- A-spike: a bright star's diffraction spike or halo.
+- A-piece: a clump of a larger galaxy, or the edge of a bright galaxy's halo.
 - A-pixel: a dot one pixel sharp in one or two bands, a hot pixel or cosmic ray.
-- A-move: two or three like dots in a short line, each in different bands or different colours, from something moving between exposures. NIRCam never exposes two short-wave filters at once, or two long-wave ones, so a source that moved sits in different places in F115W and F150W, and in F277W and F444W. Check the F115W panel against the blue of the colour view, and the two top panels against each other. Dots that show at the same places in both bands of a pair are a close pair or a clumpy galaxy however different their colours, which is ordinary unless something else about it is worth a look.
-- A-edge: the edge of the image, a gap or a ghost.
-- A-noise: nothing at the centre stands out from the noise around it in the bands where it should show.
-- A-star: a point source bright in F115W and F150W and fading to F444W, blue or white in the colour view. A point brown dwarf, faint in F150W and bright in F444W, is not a star for this. A point between cyan and green is hard to call by eye, so the middle 5 by 5 pixels of the colour view decide it. It's a star if their blue (F150W) is higher than their green (F277W) and a green point if not.
+- A-move: two or three like dots in a short line, each in different bands, from something moving between exposures. NIRCam takes F115W and F150W at different times, and F277W and F444W too, so compare the F115W panel with the colour view's blue and the two top panels with each other. Dots at the same places in both bands of a pair are a close pair or a clumpy galaxy, whatever their colours.
+- A-edge: the image edge, a gap or a ghost.
+- A-noise: nothing at the centre stands out from the noise in the bands where it should show.
+- A-star: a point bright in F115W and F150W and fading to F444W, blue or white in the colour view. A point brown dwarf, faint in F150W and bright in F444W, isn't a star. For a point between cyan and green, it's a star if the middle 5 by 5 pixels of the colour view are more blue (F150W) than green (F277W).
 
 ## Worth a Look
 
-An entry is worth a look when an astronomer going through a survey would stop and want to know more.
+An entry is worth a look when an astronomer going through a survey would stop at it.
 
-- A main stamp is worth a look for tidal tails, bridges or shapes disturbed by an interaction, a ring, an arc or anything lensed, a one-sided tail (a tadpole), a point nucleus much brighter than its host, or colours that change sharply across the object, such as clumps of very different colour.
-- In a main stamp, colour alone isn't enough. A red spiral, a red edge-on disc or a red elliptical with nothing else odd about it is ordinary, as dusty or distant galaxies are common at these depths.
-- A compact tile is worth a look for a point or near point that is red (much brighter in F444W than F150W), green (bright in F277W alone, a strong line), or seen in the long-wave bands with nothing in F115W (a dropout), and any brown dwarf.
+- A main stamp with tidal tails, bridges or a shape disturbed by an interaction, a ring, an arc or anything lensed, a one-sided tail, a point nucleus much brighter than its host, or colours that change sharply across it. Colour alone isn't enough, so a red spiral, edge-on disc or elliptical with nothing else odd is ordinary.
+- A compact point or near point that's red (much brighter in F444W than F150W), green (bright in F277W alone), or missing in F115W (a dropout), and any brown dwarf.
 
 ## Ordinary
 
-Everything else is ordinary, such as a normal galaxy of any shape, a close pair without signs of interacting, a small source with ordinary colours (white or yellow in the colour view), or a faint point whose colour can't be told.
+Everything else is ordinary, such as a normal galaxy, a close pair with no sign of interacting, a small source of ordinary colour, or a faint point whose colour can't be told.

@@ -26,6 +26,7 @@ from PIL import Image
 import pyvo
 import requests
 from scipy.ndimage import map_coordinates, maximum_filter
+from scipy.spatial import cKDTree
 from typing_extensions import override
 
 from jwst_peculiar import compact
@@ -69,6 +70,8 @@ STRETCH = 8.0
 # a stamp more than 5% blank is dropped, and a centre under 0.6 of the brightest
 # pixel is outshone
 MAX_ZEROS, OUTSHONE = 0.05, 0.6
+# a red point this close to the centre of a detection-band segment is that segment
+RED_APART = 0.5
 # aperture radii in arcsec
 RADII = (0.05, 0.1, 0.25)
 NJY_PER_MJY_SR_ARCSEC2 = 2.350443e-11 * 1e15
@@ -451,6 +454,8 @@ class Measured:
     bands: dict[str, Band]
     noise: list[str]
     strong: npt.NDArray[np.bool_]
+    # pixel centres of the strong segments
+    centres: Floats
     core: Box | None = None
     origin: tuple[int, int] = (0, 0)
 
@@ -475,6 +480,18 @@ def _boxes(cfg: Config, name: str) -> dict[str, Box]:
         raise SystemExit(msg) from err
 
 
+def strong_segments(
+    seg: pd.DataFrame, segmap: npt.NDArray[np.int32], det: Band, *, s: Settings
+) -> tuple[Bools, Floats]:
+    """Return which labels reach S/N 10 and those segments' pixel centres."""
+    # by label, before a tile drops what isn't its own, as a neighbour may own one
+    strong = np.zeros(int(np.max(segmap)) + 1, dtype=np.bool_)
+    bright = seg.sn.to_numpy(float) >= s.compact_sn
+    strong[seg.label.to_numpy(int)[bright]] = True
+    ra, dec = seg.ra.to_numpy(float)[bright], seg.dec.to_numpy(float)[bright]
+    return strong, np.column_stack(det.pixels(ra, dec))
+
+
 def measure(cfg: Config, name: str) -> Measured:
     """Detect every segment in a field or tile and measure it in every band."""
     boxes = _boxes(cfg, name)
@@ -482,10 +499,7 @@ def measure(cfg: Config, name: str) -> Measured:
         b: read_band(cfg.band_path(name, b), cfg.hdu, boxes.get(b)) for b in cfg.bands
     }
     seg, segmap = detect(bands[cfg.detect], s=cfg.settings)
-    # by label, before a tile drops what isn't its own, as a neighbour may own one
-    strong = np.zeros(int(np.max(segmap)) + 1, dtype=np.bool_)
-    bright = seg.sn.to_numpy(float) >= cfg.settings.compact_sn
-    strong[seg.label.to_numpy(int)[bright]] = True
+    strong, centres = strong_segments(seg, segmap, bands[cfg.detect], s=cfg.settings)
     core = cfg.core(name)
     origin = (boxes[cfg.detect][0], boxes[cfg.detect][2]) if boxes else (0, 0)
     own = _own(seg, bands[cfg.detect], core=core, origin=origin)
@@ -497,21 +511,33 @@ def measure(cfg: Config, name: str) -> Measured:
     seg["cover"] = True
     seg["field"] = name
     noise = [photometry(seg, bands[b], name=b, blank=blank) for b in cfg.bands]
-    return Measured(seg, segmap, bands, noise, strong, core, origin)
+    return Measured(seg, segmap, bands, noise, strong, centres, core, origin)
 
 
-def red_only(cfg: Config, name: str, m: Measured) -> pd.DataFrame:
-    """Return F444W's segments not centred on a detection-band segment of S/N 10."""
-    red = m.bands[cfg.settings.compact_bands[-1]]
-    t, redmap = detect(red, s=cfg.settings)
-    x, y = m.bands[cfg.detect].pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
+def _on_strong(t: pd.DataFrame, det: Band, m: Measured) -> tuple[Bools, Bools]:
+    # whether each source is on a strong segment, and clear of all their centres
+    x, y = det.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
     ny, nx = m.segmap.shape
     ix = np.clip(np.rint(x).astype(int), 0, nx - 1)
     iy = np.clip(np.rint(y).astype(int), 0, ny - 1)
-    keep = ~m.strong[m.segmap[iy, ix]] & _own(
-        t, m.bands[cfg.detect], core=m.core, origin=m.origin
-    )
+    apart = np.asarray(cKDTree(m.centres).query(np.c_[x, y])[0] * det.scale > RED_APART)
+    return m.strong[m.segmap[iy, ix]], apart
+
+
+def red_only(cfg: Config, name: str, m: Measured) -> pd.DataFrame:
+    """Return F444W's segments that the detection band hasn't found already.
+
+    One on a detection-band segment of S/N 10 counts as found, unless it's a point well
+    clear of every such segment's centre, as a star in a bright galaxy's outskirts is
+    merged into the galaxy's segment.
+    """
+    red = m.bands[cfg.settings.compact_bands[-1]]
+    t, redmap = detect(red, s=cfg.settings)
+    det = m.bands[cfg.detect]
+    on, apart = _on_strong(t, det, m)
+    keep = (~on | apart) & _own(t, det, core=m.core, origin=m.origin)
     t = pd.DataFrame(t.loc[keep].reset_index(drop=True))
+    on = on[keep]
     t["label"] += compact.OFFSET
     t["parent"] += compact.OFFSET
     t["cover"] = True
@@ -519,7 +545,9 @@ def red_only(cfg: Config, name: str, m: Measured) -> pd.DataFrame:
     blank = np.column_stack(blank_sky(redmap, red))
     for b in cfg.bands:
         photometry(t, m.bands[b], name=b, blank=blank)
-    return t
+    return pd.DataFrame(
+        t.loc[~on | compact.red_point(t, s=cfg.settings)].reset_index(drop=True)
+    )
 
 
 def cut_objects(

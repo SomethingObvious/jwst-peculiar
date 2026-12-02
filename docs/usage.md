@@ -58,7 +58,7 @@ Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub
 
 ## Compact
 
-`compact` ranks the sources too small for a stamp, which is where little red dots and brown dwarfs end up. With F115W, F150W, F277W and F444W, `cut` writes each field's candidates to `fields/FIELD/compact.csv`. These are segments at S/N 10 or more with a semimajor axis of at most 0.12" or an area under 60 pixels, found in F277W or, where F277W has nothing, F444W. `compact` ranks the ones passing every test below on how rare their colours and concentrations are, averaged over three mixture fits, and draws a four-panel tile of each. A candidate within 1.2" of a higher one is left off, as that tile already shows it.
+`compact` ranks the sources too small for a stamp, which is where little red dots and brown dwarfs end up. With F115W, F150W, F277W and F444W, `cut` writes each field's candidates to `fields/FIELD/compact.csv`. These are segments at S/N 10 or more with a semimajor axis of at most 0.12" or an area under 60 pixels, found in F277W or, where F277W has nothing, F444W. F444W also adds any point as concentrated as a star, however big its wings make it look, even inside a bright F277W galaxy as long as it's at least 0.5" from that galaxy's centre. `compact` ranks the ones passing every test below on how rare their colours and concentrations are, averaged over three mixture fits, and draws a four-panel tile of each. A candidate within 1.2" of a higher one is left off, as that tile already shows it.
 
 - `uncovered` and `edge`: uncovered sky in an aperture, or within 1" in any band.
 - `line`: a thin straight line through it, a trail, stripe or spike.
@@ -70,7 +70,7 @@ Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub
 - `blue`: S/N 3 in F115W, brighter in F150W than F277W, and no more than 0.3 magnitudes brighter in F444W than F277W. This takes the faint stars Gaia misses along with every small blue source, a third to three fifths of the candidates, so put it under `skip:` if those are what you want.
 - `piece`: a deblended piece inside a stamped object's stamp.
 - `row`: one of three like dots evenly spaced in a row, a mover.
-- `pixel`: a lone one-band peak, or a pixel far below the sky near it.
+- `pixel`: a lone one-band peak over 5% of the candidate's own, as fainter ones are its PSF's ring, or a pixel far below the sky near it.
 
 With `artefacts:` set, two fine-tuned Zoobot models also drop the artefacts the tests miss. `compact` scores four times as many candidates as `-n`, each drawn as the sheets show it and by signal to noise, and lists the first `-n` the models keep, with each one's chance of being an artefact in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with them, 4 to 41 of the top 100 were artefacts, mostly faint stars.
 

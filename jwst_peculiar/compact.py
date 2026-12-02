@@ -36,6 +36,7 @@ from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
     DETECTED,
     MIN_BANDS,
+    box_max,
     known_stars,
     mid_sky,
     on_spikes,
@@ -76,7 +77,12 @@ DARK_SEEN, DARK = 3.0, 1.0
 POINT, HALO_REACH, HALO_RATIO = 0.3, 2.0, 20.0
 # a segment concentrated like a star, as 97% of COSMOS-Web's bright listed stars are
 POINT_SN, POINT_F150W, POINT_F277W = 100.0, 0.75, (0.5, 0.8)
+# a red point, as 95% of PRIMER-COSMOS's 1,020 point sources are in the reddest band
+RED_POINT = 0.55
 NEG_SIG, APERTURE, BLOCK = 5.0, 0.25, 1.5
+# a lone peak under this share of a candidate's own is its PSF's ring, which in F444W
+# is about 1% of the peak and shows in no other band of a red point
+RING = 0.05
 # the aperture every band has
 INNER = 0.1
 # line, where a median of n pixels has 1.2533 times the noise of their mean
@@ -105,7 +111,19 @@ def is_candidate(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which segments are small and bright enough to be compact candidates."""
     a, area = t.a_arcsec.to_numpy(float), t.area.to_numpy(float)
     small = (a <= s.compact_a) | (area < s.compact_area)
+    # the reddest band's own finds never get a stamp, and a bright point's wings make it
+    # look big, so being a point is enough for those
+    red = t.label.to_numpy(int) >= OFFSET
+    small |= red & red_point(t, s=s)
     return small & (t.sn.to_numpy(float) >= s.compact_sn)
+
+
+def red_point(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
+    """Return which segments are as concentrated as a star in the reddest band."""
+    b = s.compact_bands[-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        c = t[f"f_{b}_10"].to_numpy(float) / t[f"f_{b}_25"].to_numpy(float)
+    return np.asarray((c >= RED_POINT) & (c <= 1), bool)
 
 
 def _snr(t: pd.DataFrame, band: str) -> Floats:
@@ -252,10 +270,17 @@ def piece(t: pd.DataFrame, objects: pd.DataFrame) -> Bools:
     return out
 
 
-def _within(
-    t: pd.DataFrame, ra: Floats, dec: Floats, *, r: float, past: float = -1.0
+def _within(  # noqa: PLR0913 the floor is optional and keyword only
+    t: pd.DataFrame,
+    ra: Floats,
+    dec: Floats,
+    *,
+    r: float,
+    past: float = -1.0,
+    floor: tuple[Floats, Floats] | None = None,
 ) -> Bools:
-    # whether any of the points lies further than `past` and within `r` of each row
+    # whether any of the points lies further than `past` and within `r` of each row,
+    # and with `floor` as each point's value and each row's least, reaches that
     out = np.zeros(len(t), bool)
     if not len(ra) or not len(t):
         return out
@@ -263,7 +288,10 @@ def _within(
     pts, rows = sky_xy(ra, dec, mid), sky_xy(t.ra, t.dec, mid)
     for i, near in enumerate(cKDTree(pts).query_ball_point(rows, r)):
         if near:
-            out[i] = bool((np.hypot(*(pts[near] - rows[i]).T) > past).any())
+            ok = np.hypot(*(pts[near] - rows[i]).T) > past
+            if floor is not None:
+                ok &= floor[0][near] >= floor[1][i]
+            out[i] = bool(ok.any())
     return out
 
 
@@ -286,14 +314,25 @@ def bad_pixel(
         sky = band.wcs.pixel_to_world(xx, yy)
         ra, dec = np.asarray(sky.ra.deg, float), np.asarray(sky.dec.deg, float)
         out |= _within(t, ra, dec, r=near)
-        mine = lone.loc[lone.band == b]
-        ra, dec = mine.ra.to_numpy(float), mine.dec.to_numpy(float)
-        hit = _within(t, ra, dec, r=reach)
+        hit = _lone_near(t, band, lone.loc[lone.band == b], reach=reach)
         if i == 3:  # noqa: PLR2004 the reddest band
             # a faint red source's own peak shows in the reddest band alone
-            hit &= ~red | _within(t, ra, dec, r=reach, past=INNER)
+            hit &= ~red | _lone_near(
+                t, band, lone.loc[lone.band == b], reach=reach, past=INNER
+            )
         out |= hit
     return out
+
+
+def _lone_near(
+    t: pd.DataFrame, band: Band, lone: pd.DataFrame, *, reach: float, past: float = -1.0
+) -> Bools:
+    # whether a lone peak brighter than the row's own PSF ring is within `reach`
+    x, y = band.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
+    own = box_max(band, np.rint(x).astype(int), np.rint(y).astype(int))
+    ra, dec = lone.ra.to_numpy(float), lone.dec.to_numpy(float)
+    floor = (lone.peak.to_numpy(float), RING * own)
+    return _within(t, ra, dec, r=reach, past=past, floor=floor)
 
 
 def near_edge(

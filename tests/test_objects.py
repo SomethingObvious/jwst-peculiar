@@ -799,6 +799,46 @@ def test_detection_splits_a_blend_and_remembers_its_parent() -> None:
     assert seg.parent.tolist()[0] == seg.parent.tolist()[1]
 
 
+def galaxy_with_red_points() -> dict[str, Band]:
+    # a nucleus at a galaxy's centre and a point 1.8" out, seen only in F444W
+    y, x = np.mgrid[:400, :400]
+
+    def blob(x0: float, sigma: float, amp: float) -> npt.NDArray[np.float32]:
+        r2 = (x - x0) ** 2 + (y - 200) ** 2
+        return np.asarray(amp * np.exp(-r2 / (2 * sigma**2)), np.float32)
+
+    galaxy = blob(200, 25, 50)
+    red = galaxy + blob(200, 2, 400) + blob(260, 2, 400)
+    rng = np.random.default_rng(3)
+    return {
+        b: band(
+            (red if b == "f444w" else galaxy)
+            + rng.normal(0, 1, galaxy.shape).astype(np.float32)
+        )
+        for b in BANDS
+    }
+
+
+def test_a_red_point_in_a_galaxys_outskirts_is_kept_and_its_nucleus_is_not(
+    tmp_path: Path,
+) -> None:
+    bands = galaxy_with_red_points()
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits", device="cpu")
+    seg, segmap = detect(bands[cfg.detect])
+    strong, centres = cut.strong_segments(
+        seg, segmap, bands[cfg.detect], s=cfg.settings
+    )
+    found = cut.red_only(
+        cfg, "t", cut.Measured(seg, segmap, bands, [], strong, centres)
+    )
+    x, _ = bands["f444w"].pixels(found.ra.to_numpy(), found.dec.to_numpy())
+    assert np.round(x).tolist() == [260]
+    # a bright point's wings make it look big, which only a red find is let off
+    big = found.assign(a_arcsec=0.3, area=700.0)
+    assert compact.is_candidate(big).tolist() == [True]
+    assert compact.is_candidate(big.assign(label=1)).tolist() == [False]
+
+
 def test_a_failed_check_stops_run_before_anything_is_cut(tmp_path: Path) -> None:
     (tmp_path / "a_f277w.fits").touch()
     cfg = Config(
@@ -1137,6 +1177,11 @@ def test_a_faint_red_candidate_is_not_flagged_for_its_own_f444w_peak() -> None:
         "red dot, peak at its centre": ([0.5, 0.7, 3.0, 15.0], 4.0, 0.03),
         "red dot, peak 0.2 arcsec off": ([0.5, 0.7, 3.0, 15.0], 8.0, 0.2),
         "blue galaxy, peak at its centre": ([15.0, 10.0, 5.0, 3.0], 12.0, 0.03),
+        "bright red point, its ring 0.26 arcsec off": (
+            [0.5, 0.7, 3.0, 15.0],
+            -6.0,
+            0.26,
+        ),
     }
     t = offsets([v[1] for v in rows.values()], [0.0] * len(rows))
     for i, b in enumerate(BANDS):
@@ -1144,12 +1189,15 @@ def test_a_faint_red_candidate_is_not_flagged_for_its_own_f444w_peak() -> None:
         t[f"f_{b}_25"] = t[f"f_{b}_10"] * 2
         t[f"e_{b}_10"] = 1.0
     peaks = offsets([v[1] + v[2] for v in rows.values()], [0.0] * len(rows))
-    lone = peaks.assign(band="f444w")
+    lone = peaks.assign(band="f444w", peak=1.0)
     bands = {b: band(np.zeros((800, 800), np.float32)) for b in BANDS}
+    x, y = bands["f444w"].pixels(t.ra.to_numpy()[-1:], t.dec.to_numpy()[-1:])
+    bands["f444w"].data[round(float(y[0])), round(float(x[0]))] = 100.0
     assert dict(zip(rows, bad_pixel(t, bands, lone).tolist(), strict=True)) == {
         "red dot, peak at its centre": False,
         "red dot, peak 0.2 arcsec off": True,
         "blue galaxy, peak at its centre": True,
+        "bright red point, its ring 0.26 arcsec off": False,
     }
 
 

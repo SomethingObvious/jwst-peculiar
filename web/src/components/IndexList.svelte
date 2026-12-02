@@ -26,7 +26,7 @@
     onselect: (index: number) => void;
   } = $props();
 
-  // Rows are positioned in script, so the touch height can't live in CSS alone.
+  // Rows are positioned in script, so the touch height cannot be set in CSS alone.
   const ROW = matchMedia('(pointer: coarse)').matches ? 44 : 40;
   let scroller: HTMLDivElement | undefined = $state();
   let scrollTop = $state(0);
@@ -67,7 +67,8 @@
     }),
   );
   const mosaicNames = $derived(Object.keys(bundle.mosaics));
-  // Keeps the current row in view without animating, so stepping never waits on a scroll.
+  // This keeps the current row in view without animating, so stepping never waits
+  // on a scroll.
   $effect(() => {
     if (!scroller || pos < 0) {
       return;
@@ -115,8 +116,9 @@
     <div class="counts">
       <span><b class="num">{order.length.toLocaleString('en-CA')}</b> shown</span>
       <span><b class="num">{reviewed.toLocaleString('en-CA')}</b> reviewed</span>
-      <span><b class="num">{bundle.tiles.length.toLocaleString('en-CA')}</b> total</span
-      >
+      <span>
+        <b class="num">{bundle.tiles.length.toLocaleString('en-CA')}</b> total
+      </span>
     </div>
   </div>
 
@@ -142,8 +144,10 @@
               text: '',
               verdict: 'all',
               mosaic: '',
-            })}>Show Every Object</button
+            })}
         >
+          Show Every Object
+        </button>
       </div>
     {/if}
     <div class="spacer" style:height="{order.length * ROW}px">
@@ -163,29 +167,29 @@
           }}
         >
           <span class="rank num">{t.rank}</span>
-          <span class="mark"
-            ><Glyph verdict={v?.verdict ?? null} />{#if v?.verdict}<span class="sr"
-                >{VERDICTS.find((d) => d.id === v.verdict)?.label}</span
-              >{/if}</span
-          >
-          <span class="mark"
-            >{#if v?.star}<Glyph verdict="star" size={11} /><span class="sr"
-                >Starred</span
-              >{/if}</span
-          >
-          <span class="bar" aria-hidden="true"
-            ><i
+          <span class="mark">
+            <Glyph verdict={v?.verdict ?? null} />{#if v?.verdict}<span class="sr">
+                {VERDICTS.find((d) => d.id === v.verdict)?.label}
+              </span>{/if}
+          </span>
+          <span class="mark">
+            {#if v?.star}<Glyph verdict="star" size={11} /><span class="sr">
+                Starred
+              </span>{/if}
+          </span>
+          <span class="bar" aria-hidden="true">
+            <i
               style:width="{t.score === null
                 ? 0
                 : Math.max(
                     2,
                     ((t.score - scoreRange[0]) / (scoreRange[1] - scoreRange[0])) * 100,
                   )}%"
-            ></i></span
-          >
-          <span class="score num"
-            >{t.score === null ? 'unscored' : t.score.toFixed(4)}</span
-          >
+            ></i>
+          </span>
+          <span class="score num">
+            {t.score === null ? 'unscored' : t.score.toFixed(4)}
+          </span>
           <span class="line2">
             <span class="mname name">{shortMosaic(t.mosaic)}</span>
             <span class="coord num">{raHms(t.ra, 1)} {decDms(t.dec, 0)}</span>
@@ -248,7 +252,7 @@
     position: relative;
     min-height: 0;
   }
-  /* Inside the edge, as the column clips anything outside it. */
+  /* The outline sits inside the edge because the column clips anything outside it. */
   .list:focus-visible {
     outline-offset: -1px;
   }

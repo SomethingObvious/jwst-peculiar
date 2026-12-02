@@ -14,7 +14,8 @@
   };
 </script>
 
-<!-- The countdown sits outside the live region, or a reader would hear it every second. -->
+<!-- The countdown sits outside the live region, or a reader would hear it every
+second. -->
 <span class="save">
   <span class="save" role="status">
     {#if save.kind === 'saved'}
@@ -31,10 +32,10 @@
       <i class="led bad"></i>This browser won't store verdicts. Export them before you
       close the tab.
     {:else if save.kind === 'local'}
-      <i class="led ok"></i><span
-        ><span class="num">{save.count}</span>
-        {save.count === 1 ? 'verdict' : 'verdicts'} in this browser</span
-      >
+      <i class="led ok"></i><span>
+        <span class="num">{save.count}</span>
+        {save.count === 1 ? 'verdict' : 'verdicts'} in this browser
+      </span>
     {:else}
       <i class="led ok"></i>Every verdict saved
     {/if}
@@ -45,8 +46,10 @@
       class="ctl mini"
       onclick={() => {
         verdicts.retryNow();
-      }}>Retry Now</button
+      }}
     >
+      Retry Now
+    </button>
   {/if}
 </span>
 

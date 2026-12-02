@@ -14,7 +14,7 @@ export default defineConfig(
     languageOptions: {
       globals: { ...globals.browser },
       parserOptions: {
-        // Tests and the Vite config live in tsconfig.node.json, which the
+        // Tests and the Vite config are in tsconfig.node.json, which the
         // service would not find on its own.
         projectService: {
           allowDefaultProject: ['vite.config.ts', 'test/*.ts'],
@@ -33,20 +33,20 @@ export default defineConfig(
   },
   {
     rules: {
-      // Prettier owns layout and the import order is left as written.
+      // Prettier handles layout, and the import order is left as written.
       'sort-imports': 'off',
       'sort-keys': 'off',
-      // Image and sky maths is full of plain constants that read better inline.
+      // Image and sky math is full of plain constants that read better inline.
       'no-magic-numbers': 'off',
       // x, y and i are the clearest names in pixel loops.
       'id-length': 'off',
-      // It asks for combined declarations, which fights one per line.
+      // This rule asks for combined declarations, which fights keeping one per line.
       'one-var': 'off',
       // A ternary is the plain way to pick a value or a class name.
       'no-ternary': 'off',
       // i++ in a for loop is what everyone expects to read.
       'no-plusplus': 'off',
-      // Short notes often start with a lower case identifier.
+      // Short notes often start with a lowercase identifier.
       'capitalized-comments': 'off',
       // The defaults of 10 statements and 50 lines fit nothing that draws a frame.
       'max-statements': ['error', 60],
@@ -58,7 +58,7 @@ export default defineConfig(
       // void marks a promise that is left to run on purpose, which
       // no-floating-promises asks for.
       'no-void': ['error', { allowAsStatement: true }],
-      // Small helpers are arrows and bigger ones are declarations.
+      // Small helpers are arrows, and bigger ones are declarations.
       'func-style': 'off',
       // undefined is how Svelte and the DOM say a value is missing.
       'no-undefined': 'off',

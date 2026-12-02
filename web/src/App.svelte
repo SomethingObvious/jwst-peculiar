@@ -467,14 +467,16 @@
       <div class="demo">
         <span class="label">Demo List</span>
         <span class="name">{bundle.run.name}</span>
-        <span class="dim"
-          >Verdicts stay in this browser. Export them from the Verdict block.</span
-        >
+        <span class="dim">
+          Verdicts stay in this browser. Export them from the Verdict block.
+        </span>
         <a
           href="https://github.com/SomethingObvious/jwst-peculiar"
           target="_blank"
-          rel="noopener noreferrer">jwst-peculiar on GitHub</a
+          rel="noopener noreferrer"
         >
+          jwst-peculiar on GitHub
+        </a>
       </div>
     {/if}
 
@@ -482,9 +484,9 @@
       <nav class="tabs" aria-label="Panels">
         {#each ['Index', 'Plate', 'Readout'] as const as label (label)}
           {@const t = label.toLowerCase() as typeof tab}
-          <button class="ctl" aria-pressed={tab === t} onclick={() => (tab = t)}
-            >{label}</button
-          >
+          <button class="ctl" aria-pressed={tab === t} onclick={() => (tab = t)}>
+            {label}
+          </button>
         {/each}
       </nav>
     {/if}
@@ -547,14 +549,14 @@
             jump();
           }}
         >
-          <label
-            ><span class="label">Go to Rank</span><input
+          <label>
+            <span class="label">Go to Rank</span><input
               class="ctl num"
               bind:this={gotoEl}
               bind:value={goto}
               inputmode="numeric"
-            /></label
-          >
+            />
+          </label>
           <button class="ctl" type="submit">Go</button>
           {#if gotoMsg}<span class="dim">{gotoMsg}</span>{/if}
         </form>
@@ -565,9 +567,9 @@
           <span><kbd>s</kbd> Star</span>
           <span><kbd>n</kbd> Note</span>
           <span><kbd>g</kbd> Rank</span>
-          <button class="keys" onclick={() => sheet?.showModal()}
-            ><kbd>?</kbd> All Keys</button
-          >
+          <button class="keys" onclick={() => sheet?.showModal()}>
+            <kbd>?</kbd> All Keys
+          </button>
         </span>
       {/if}
       {#if narrow}
@@ -577,23 +579,27 @@
             disabled={pos === 0}
             onclick={() => {
               step(-1);
-            }}>Prev</button
+            }}
           >
+            Prev
+          </button>
           <button
             class="ctl"
             disabled={pos === order.length - 1}
             onclick={() => {
               step(1);
-            }}>Next</button
+            }}
           >
+            Next
+          </button>
         </span>
       {/if}
       <span class="where" aria-live="polite" aria-atomic="true">
         <span>Rank <b class="num">{tile.rank}</b></span>
-        <span class="dim"
-          >{#if pos >= 0}<span class="num">{pos + 1}</span> of
-            <span class="num">{order.length}</span> shown{:else}not in the filtered list{/if}</span
-        >
+        <span class="dim">
+          {#if pos >= 0}<span class="num">{pos + 1}</span> of
+            <span class="num">{order.length}</span> shown{:else}not in the filtered list{/if}
+        </span>
       </span>
       <SaveStatus {bundle} {verdicts} />
       <span class="themes" role="group" aria-label="Theme">
@@ -602,8 +608,10 @@
           <button
             class="ctl mini"
             aria-pressed={theme === t}
-            onclick={() => (theme = t)}>{label}</button
+            onclick={() => (theme = t)}
           >
+            {label}
+          </button>
         {/each}
       </span>
     </footer>

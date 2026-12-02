@@ -577,12 +577,13 @@ def tile(
     mid = slice(TILE // 2 - TILE // 12, TILE // 2 + TILE // 12)
     peak = [max(float(np.max(v[mid, mid])), 1e-6) for v in img]
     rgb = _stretch(np.stack([img[3], img[2], img[1]], -1), max(peak[1:]))
+    return _arrange([_stretch(v, p) for v, p in zip(img, peak, strict=True)], rgb)
 
-    def grey(i: int) -> Floats:
-        return np.repeat(_stretch(img[i], peak[i])[..., None], 3, -1)
 
-    below = np.hstack([grey(2), grey(3)])
-    out = np.vstack([below, np.hstack([rgb, grey(0)])])
+def _arrange(img: list[Floats], rgb: Floats) -> npt.NDArray[np.uint8]:
+    """Lay out the bands as colour and the bluest band above, the two reddest below."""
+    grey = [np.repeat(v[..., None], 3, -1) for v in img]
+    out = np.vstack([np.hstack([grey[2], grey[3]]), np.hstack([rgb, grey[0]])])
     return np.asarray(np.rint(255 * out), np.uint8)
 
 
@@ -608,13 +609,7 @@ def snr_tile(
     """Cut a tile laid out like `tile`, each panel drawn by its signal to noise."""
     at = SkyCoord(ra * u.deg, dec * u.deg)
     img = [_snr_panel(h, at) for h in hdus]
-
-    def grey(i: int) -> Floats:
-        return np.repeat(img[i][..., None], 3, -1)
-
-    rgb = np.stack([img[3], img[2], img[1]], -1)
-    out = np.vstack([np.hstack([grey(2), grey(3)]), np.hstack([rgb, grey(0)])])
-    return np.asarray(np.rint(255 * out), np.uint8)
+    return _arrange(img, np.stack([img[3], img[2], img[1]], -1))
 
 
 def load(cfg: Config) -> pd.DataFrame:

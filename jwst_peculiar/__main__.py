@@ -1,4 +1,4 @@
-"""Lets `python -m jwst_peculiar` run the command line."""
+"""Allow `python -m jwst_peculiar` to run the command line."""
 
 from __future__ import annotations
 

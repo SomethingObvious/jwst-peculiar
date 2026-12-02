@@ -1,10 +1,10 @@
 # Results
 
-Each test was scored once against goals set before the run. Both lists were pooled, shuffled and labelled blind from contact sheets, with [labelling.md](labelling.md) from the eighth test on. Counts are one labeller's unless a second is given.
+Each test was scored once against goals that were set before the run. Both lists were pooled, shuffled, and labelled blind from contact sheets, using [labelling.md](labelling.md) from the eighth test onwards. Counts come from a single labeller unless a second labeller is listed.
 
 ## COSMOS-Web Held-Out Blocks
 
-There were two blocks of 21 observations. The first was set aside before development and the second afterwards, from observations development had used. The goals were at least 50 worth a look and at most 5 artefacts in the main top 100, and recall of known odd objects (published rings, mergers, arcs, dusty edge-on discs and little red dots) of 0.35 in the top 1% and 0.70 in the top 5%.
+There were two blocks of 21 observations. The first block was set aside before development began, and the second was drawn afterwards from observations that development had used. The goals were at least 50 worth a look and at most 5 artefacts in the main top 100, along with recall of known odd objects (published rings, mergers, arcs, dusty edge-on discs, and little red dots) of 0.35 in the top 1% and 0.70 in the top 5%.
 
 | Block | Main top 100 | Recall, top 1% and 5% | Compact top 100 |
 |---|---|---|---|
@@ -13,7 +13,7 @@ There were two blocks of 21 observations. The first was set aside before develop
 
 ## Fresh Surveys
 
-Every field is from the DAWN JWST Archive in F115W, F150W, F277W and F444W, and nothing was tuned on it before its test. K is 100, or 5% of the unflagged objects if that's fewer (from the tenth test on).
+Every field comes from the DAWN JWST Archive in F115W, F150W, F277W, and F444W, and nothing was tuned on a field before its test. From the tenth test onwards, K is 100, or 5% of the unflagged objects if that is fewer.
 
 | Tests | Main list needs | Compact top 100 allows |
 |---|---|---|
@@ -22,7 +22,7 @@ Every field is from the DAWN JWST Archive in F115W, F150W, F277W and F444W, and 
 | 10 to 15 | a third of K worth a look, at most 5% of K artefacts | 20 |
 | 16 to 18 | half of K worth a look, at most 5% of K artefacts | 10 |
 
-Tests 3 to 7 also needed 70% of the field's published little red dots in the compact catalogue and 60% in its top 5%.
+Tests 3 to 7 also required 70% of the field's published little red dots in the compact catalogue and 60% in its top 5%.
 
 | Test | Field | Main list | Compact top 100, artefacts | Goals |
 |---|---|---|---|---|
@@ -44,13 +44,26 @@ Tests 3 to 7 also needed 70% of the field's published little red dots in the com
 | 17 | Sunburst | 18 of 37, 2 (second labeller 11, 3) | 18 of the 97 that passed the tests (second labeller 14) | missed |
 | 18 | RXJ2129 | 14 of 28, 2 (second labeller 16, 2) | 20 (second labeller 14) | missed |
 
-The compact list used two artefact models from the eighth test and the `blue` test from the fourteenth. The main list used a label model pooled over the surveys labelled so far from the ninth.
+The compact list used two artefact models starting from the eighth test, and added the `blue` test from the fourteenth. From the ninth test onwards, the main list used a label model pooled across the surveys that had been labelled up to that point.
 
-Of the little red dots in a published catalogue ([arXiv:2404.03576](https://arxiv.org/abs/2404.03576)), the compact list put 16 of 23 in its top 5% on UNCOVER, 26 of 34 on JADES, 83 of 117 on PRIMER-UDS, 45 of 57 on CEERS and 6 of 10 on NGDEEP.
+Among the little red dots in a published catalogue ([arXiv:2404.03576](https://arxiv.org/abs/2404.03576)), the compact list placed 16 of 23 in its top 5% on UNCOVER, 26 of 34 on JADES, 83 of 117 on PRIMER-UDS, 45 of 57 on CEERS, and 6 of 10 on NGDEEP.
+
+## PRIMER-COSMOS Recovery
+
+This was not a scored test. Both PRIMER-COSMOS mosaics from the DAWN JWST Archive (v7.4, east and west) were run with the published models, taking the main list to 500 and the compact list to 500, and were checked against published objects only afterwards.
+
+| Published object | List and place |
+|---|---|
+| Shabgard, a cool brown dwarf ([arXiv:2610.07861](https://arxiv.org/abs/2610.07861)) | compact, west 3 |
+| CAPERS-LRD-z9, a little red dot at z 9.288 ([arXiv:2505.04609](https://arxiv.org/abs/2505.04609)) | compact, east 21 |
+| CW-LRD-z10, a little red dot candidate at z 10 or more ([arXiv:2508.00057](https://arxiv.org/abs/2508.00057)) | compact, west 233 |
+| A galaxy at z 10.27 ([arXiv:2507.08245](https://arxiv.org/abs/2507.08245)) | compact, east 215 |
+| A galaxy at z 9.30 ([arXiv:2606.30787](https://arxiv.org/abs/2606.30787)) | compact, west 41 |
+| The Cosmic Owl, colliding ring galaxies at z 1.14 ([arXiv:2506.10058](https://arxiv.org/abs/2506.10058)) | main, west 44 |
 
 ## Label Model
 
-A label model refitted on all 2,424 labels (sha256 starting c7734931) was compared with the pooled model before it (81c533fc) on three clusters. Both were fitted on labels by the labeller who judged them, and the refitted one is in use.
+A label model refitted on all 2,424 labels (sha256 starting `c7734931`) was compared against the earlier pooled model (`81c533fc`) on three clusters. Both models were fitted on labels from the same labeller who judged them, and the refitted model is the one now in use.
 
 | Field | Counted | Earlier model | Refitted model |
 |---|---|---|---|
@@ -59,7 +72,7 @@ A label model refitted on all 2,424 labels (sha256 starting c7734931) was compar
 
 ## Limits
 
-- Most counts rest on one labeller. Two passes over the same entries disagreed on up to a fifth of main verdicts and a third of compact artefacts, so a gap under 20% is within labelling noise.
-- There's no blind base rate. Before the tests, 200 development systems drawn at random from places 101 to 2,000 of 141,672 had 31 worth a look, and 200 more from a later ranking had 51.
+- Most counts rely on one labeller. Two passes over the same entries disagreed on up to a fifth of main verdicts and a third of compact artefacts, so a difference under 20% falls within labelling noise.
+- There is no blind base rate. Before the tests, 200 development systems drawn at random from places 101 to 2,000 of 141,672 contained 31 worth a look, and 200 more from a later ranking contained 51.
 - The goals differ between tests.
-- Faint stars that F115W doesn't detect are still the compact list's main artefact on cluster fields.
+- Faint stars that F115W does not detect remain the compact list's main artefact on cluster fields.

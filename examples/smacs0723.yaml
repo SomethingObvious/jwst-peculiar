@@ -1,5 +1,5 @@
-# Webb's First Deep Field, the public NIRCam mosaics of SMACS 0723 (programme 2736).
-# The README's Try It section downloads them into mosaics/ beside this file.
+# Webb's First Deep Field: public NIRCam mosaics of SMACS 0723 (programme 2736).
+# The README Try It section downloads them into mosaics/ beside this file.
 name: Webb's First Deep Field
 out: runs/smacs0723
 pattern: mosaics/{field}_nircam_clear-{band}_i2d.fits

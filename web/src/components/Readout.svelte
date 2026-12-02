@@ -247,17 +247,17 @@
       <dt>Score</dt>
       <dd class="num">
         {#if tile.score === null}<b>unscored</b>
-          <span class="dim">nothing was left to compare it with</span>{:else}<b
-            >{tile.score.toFixed(4)}</b
-          >{/if}
+          <span class="dim">nothing was left to compare it with</span>{:else}<b>
+            {tile.score.toFixed(4)}
+          </b>{/if}
       </dd>
       <dt>Field</dt>
       <dd class="name mosaic" title={tile.mosaic}>{tile.mosaic}</dd>
       <dt>Centre</dt>
       <dd class="num">
-        <b>{raHms(tile.ra)}</b> <b>{decDms(tile.dec)}</b><span class="sub"
-          >{tile.ra.toFixed(5)}&deg; {signed(tile.dec, 5)}&deg;</span
-        >
+        <b>{raHms(tile.ra)}</b> <b>{decDms(tile.dec)}</b><span class="sub">
+          {tile.ra.toFixed(5)}&deg; {signed(tile.dec, 5)}&deg;
+        </span>
       </dd>
       <dt>Size</dt>
       <dd class="num">
@@ -324,20 +324,20 @@
         placeholder="What you see here, for whoever follows it up"></textarea>
     </label>
     <div class="saverow">
-      <label class="check"
-        ><input type="checkbox" bind:checked={advance} /> Next object after a verdict</label
-      >
+      <label class="check">
+        <input type="checkbox" bind:checked={advance} /> Next object after a verdict
+      </label>
     </div>
     {#if !bundle.writable}
       <div class="io">
         <button class="ctl" onclick={exportCsv}>Export CSV</button>
-        <label class="ctl file"
-          >Import<input
+        <label class="ctl file">
+          Import<input
             type="file"
             accept=".csv,.json,text/csv,application/json"
             onchange={importFile}
-          /></label
-        >
+          />
+        </label>
       </div>
       {#if importMsg}<p class="quiet">{importMsg}</p>{/if}
     {/if}
@@ -355,14 +355,14 @@
         <li>
           <a href={l.href} target="_blank" rel="noopener noreferrer">
             {l.label}
-            <svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"
-              ><path
+            <svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true">
+              <path
                 d="M3 1.5 H7.5 V6 M7.5 1.5 L1.5 7.5"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="1.1"
-              /></svg
-            >
+              />
+            </svg>
           </a>
         </li>
       {/each}
@@ -371,19 +371,22 @@
       <button
         class="ctl"
         onclick={() => copy(`${tile.ra.toFixed(6)} ${tile.dec.toFixed(6)}`, 'deg')}
-        >{copied === 'deg' ? 'Copied' : 'Copy Degrees'}</button
       >
+        {copied === 'deg' ? 'Copied' : 'Copy Degrees'}
+      </button>
       <button
         class="ctl"
         onclick={() =>
           copy(
             `${raHms(tile.ra)} ${tile.dec < 0 ? '-' : '+'}${decDms(Math.abs(tile.dec)).slice(1)}`,
             'sexa',
-          )}>{copied === 'sexa' ? 'Copied' : 'Copy Sexagesimal'}</button
+          )}
       >
-      {#if copied === 'blocked'}<span class="dim small"
-          >The browser blocked the clipboard.</span
-        >{/if}
+        {copied === 'sexa' ? 'Copied' : 'Copy Sexagesimal'}
+      </button>
+      {#if copied === 'blocked'}<span class="dim small">
+          The browser blocked the clipboard.
+        </span>{/if}
     </div>
   </section>
 

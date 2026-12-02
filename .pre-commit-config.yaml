@@ -53,7 +53,7 @@ repos:
         types: [python]
       - id: noqa-needs-a-reason
         name: noqa names its rule and says why
-        # A bare noqa hides every rule on the line, and one with no reason can't be
+        # A bare noqa hides every rule on the line, and one with no reason cannot be
         # reviewed later.
         entry: '#\s*noqa(?!: [A-Z]+[0-9]+(, ?[A-Z]+[0-9]+)* \S)'
         language: pygrep

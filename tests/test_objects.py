@@ -180,6 +180,32 @@ def test_a_source_on_a_mosaic_edge_draws_as_bright_as_inside_it() -> None:
     assert abs(int(cut[mid, mid, 0]) - int(full[mid, mid, 0])) <= 4
 
 
+def test_each_band_draws_in_its_own_panel() -> None:
+    noise = np.random.default_rng(0).normal(0, 1, (200, 200)).astype(np.float32)
+    w = band(noise).wcs
+    lit = noise + gaussian(100, 100, sigma=2.0, amp=30.0)
+    t, mid = compact.TILE, compact.TILE // 2
+
+    def centres(i: int) -> list[int]:
+        bands = [(lit if j == i else noise, w, 1.0) for j in range(4)]
+        out = compact.snr_tile(bands, RA0, DEC0).astype(int)
+        # the first row is the lowest: band 2 and band 3 below, colour and band 0 above
+        return [
+            out[mid, mid].max(),
+            out[mid, t + mid].max(),
+            out[t + mid, mid].max(),
+            out[t + mid, t + mid, 0],
+        ]
+
+    low_left, low_right, colour, top_right = centres(0)
+    assert top_right > 150
+    assert max(low_left, low_right, colour) < 80
+    low_left, low_right, colour, top_right = centres(3)
+    assert low_right > 150
+    assert colour > 150
+    assert max(low_left, top_right) < 80
+
+
 def test_spike_flags_follow_the_roll_angle() -> None:
     star = gaia_star(RA0, DEC0, 18.0, p=0.9)
     # 4" out is past the halo (2.3") and inside the spikes' reach (4.7") at G 18.

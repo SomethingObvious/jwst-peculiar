@@ -25,7 +25,8 @@
   font-display: swap;
 }
 
-/* Atlas: the chart ground, chalk data, amber annotation, red only for the ring. */
+/* Atlas uses the chart ground, chalk data, amber annotation, and red only for the
+   ring. */
 :root,
 :root[data-theme='atlas'] {
   color-scheme: dark;
@@ -62,7 +63,8 @@
   --label-track: 0.14em;
 }
 
-/* Plate: a negative on clear glass, ink notation, verdicts circled in ink. */
+/* Plate is a negative on clear glass, with ink notation and verdicts circled in
+   ink. */
 :root[data-theme='plate'] {
   color-scheme: light;
   --ground: #e9e7e1;
@@ -98,7 +100,7 @@
   --label-track: 0.1em;
 }
 
-/* Classic: the neutral grey instrument panel astronomers already know. */
+/* Classic is the neutral grey instrument panel that astronomers already know. */
 :root[data-theme='classic'] {
   color-scheme: dark;
   --ground: #2a2c30;
@@ -199,7 +201,7 @@ textarea {
   font-weight: 500;
 }
 
-/* Controls share one vocabulary: hairline box, 2px corners, amber when on. */
+/* Controls share one vocabulary of a hairline box, 2 px corners, and amber when on. */
 .ctl {
   appearance: none;
   background: transparent;
@@ -294,7 +296,8 @@ input[type='range']::-moz-range-thumb {
   transform: rotate(45deg);
 }
 
-/* A fingertip needs 44 px, a mouse doesn't, so only touch screens get the bigger targets. */
+/* A fingertip needs 44 px and a mouse does not, so only touch screens get the bigger
+   targets. */
 @media (pointer: coarse) {
   .ctl {
     min-height: 44px;

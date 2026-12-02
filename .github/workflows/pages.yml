@@ -1,7 +1,7 @@
 name: Pages
 
-# The demo is 74 MB of run data, so it lives as site.zip on the "demo" release
-# instead of in git. Upload a new zip there, then run this by hand.
+# The demo is 74 MB of run data, so it is stored as site.zip on the "demo"
+# release instead of in git. Upload a new zip there and run this workflow by hand.
 on:
   workflow_dispatch:
 

@@ -7,7 +7,7 @@ export interface TileData {
   bitmap: ImageBitmap;
 }
 
-/** Fetches and decodes one stamp. */
+/** This fetches and decodes one stamp. */
 export async function loadTile(
   base: string,
   index: number,

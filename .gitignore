@@ -21,7 +21,7 @@ env/
 .vscode/
 .DS_Store
 
-# Data, weights and run outputs, which are big and differ by machine
+# Data, weights, and run outputs are large and differ by machine.
 datasets*/
 rawfits*/
 models/

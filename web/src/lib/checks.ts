@@ -1,15 +1,17 @@
 import type { Filters, VerdictRecord } from './types';
 
-/** A rank typed into Go to Rank, or null when it isn't a whole number. */
+/**
+ * This returns a rank typed into Go to Rank, or null when it is not a whole number.
+ */
 export function parseRank(text: string): number | null {
   const t = text.trim();
   return /^\d+$/u.test(t) ? Number(t) : null;
 }
 
 /**
- * The run folder ?run= names, with a trailing slash, or null when it is on another
- * site. Runs come from this site or from a server on this computer, as a page on
- * another site could hand the viewer files made to mislead.
+ * This returns the run folder that ?run= names, with a trailing slash, or null when
+ * it is on another site. Runs come from this site or from a server on this computer
+ * because a page on another site could hand the viewer files made to mislead.
  */
 export function runBase(raw: string | null, here: string): string | null {
   const b = raw ?? './run/';
@@ -28,7 +30,10 @@ export function runBase(raw: string | null, here: string): string | null {
   return b.endsWith('/') ? b : `${b}/`;
 }
 
-/** Whether a tile passes the verdict filter and `q`, found in its key, mosaic or note. */
+/**
+ * This checks whether a tile passes the verdict filter and matches `q` in its key,
+ * mosaic, or note.
+ */
 export function passesReview(
   f: Filters,
   q: string,

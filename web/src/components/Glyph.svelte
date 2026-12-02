@@ -7,7 +7,7 @@
   }: { verdict: Verdict | null | 'star' | 'star-off'; size?: number } = $props();
 </script>
 
-<!-- Shape carries the verdict, colour only repeats it. -->
+<!-- Shape carries the verdict, and colour only repeats it. -->
 <svg
   class="glyph {verdict ?? 'none'}"
   width={size}

@@ -47,7 +47,7 @@ describe('Tan', () => {
 
 describe('TileFrame', () => {
   const tile = { x0: 100, y0: 200, size: 10 } as TileInfo;
-  const f = new TileFrame(tile, {} as MosaicInfo, {} as Tan, 10, 10);
+  const f = new TileFrame(tile, {} as MosaicInfo, new Tan({}), 10, 10);
 
   it("maps the top image row to the tile's highest mosaic row", () => {
     expect(f.toMosaic(0.5, 0.5)).toEqual([100, 209]);

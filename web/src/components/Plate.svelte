@@ -216,26 +216,29 @@
 
 {#snippet part(p: { v: string; u: string }, lastPart: boolean)}
   {@const sup = p.u === 'h' || p.u === 'm' || p.u === 's'}
-  <tspan>{p.v}</tspan><tspan class="u" dy={sup ? '-0.45em' : undefined}>{p.u}</tspan
-  >{#if sup || !lastPart}<tspan dy={sup ? '0.45em' : undefined}
-      >{lastPart ? '' : ' '}</tspan
-    >{/if}
+  <tspan>{p.v}</tspan><tspan class="u" dy={sup ? '-0.45em' : undefined}>
+    {p.u}
+  </tspan>{#if sup || !lastPart}<tspan dy={sup ? '0.45em' : undefined}>
+      {lastPart ? '' : ' '}
+    </tspan>{/if}
 {/snippet}
 
 <section class="plate" aria-label="Plate">
   <div class="toolbar">
     <div class="group">
-      <button class="ctl" onclick={fit} title="Fit the stamp to the view (f)"
-        >Fit</button
-      >
+      <button class="ctl" onclick={fit} title="Fit the stamp to the view (f)">
+        Fit
+      </button>
       <button
         class="ctl"
         onclick={oneToOne}
-        title="One image pixel per screen pixel (0)">1:1</button
+        title="One image pixel per screen pixel (0)"
       >
-      <span class="zoom num" title="Screen pixels per image pixel"
-        >{zoom.toFixed(2)}<span class="u">&times;</span></span
-      >
+        1:1
+      </button>
+      <span class="zoom num" title="Screen pixels per image pixel">
+        {zoom.toFixed(2)}<span class="u">&times;</span>
+      </span>
     </div>
   </div>
 

@@ -8,7 +8,7 @@ On 148 COSMOS-Web fields (185,811 stamps) it took 2 hours 10 minutes to cut on a
 
 ## How Well It Works
 
-Each test was scored once against goals set before the run, on lists labelled blind. On 21 held-out COSMOS-Web observations the main top 100 had 27 worth a look and 5 artefacts. On 17 fresh fields from the DAWN JWST Archive, 23% to 70% of the main list's top 100 (or top 5% on small fields) was worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 once its artefact models were added. Four of the 17 fields met every goal, and [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
+Each test was scored once against goals set before the run, on lists labelled blind. On 21 held-out COSMOS-Web observations the main top 100 had 27 worth a look and 5 artefacts. On 17 fresh fields from the DAWN JWST Archive, 23% to 70% of the main list's top 100 (or top 5% on small fields) was worth a look. The compact list finds most published little red dots, but faint stars still crowd it on cluster fields, with 4 to 41 artefacts in its top 100 once its artefact models were added. Four of the 17 fields met every goal. Run on PRIMER-COSMOS and checked only afterwards, its lists had six published objects in their first 233 places, from a cool brown dwarf to a pair of colliding ring galaxies. [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md) has each test.
 
 The label and artefact models are on [Hugging Face](https://huggingface.co/hoyporti/jwst-peculiar-artefacts). `init` names them in the config when the mosaics have F115W, F150W, F277W and F444W, and they download on first use.
 

@@ -48,6 +48,19 @@ The compact list used two artefact models from the eighth test and the `blue` te
 
 Of the little red dots in a published catalogue ([arXiv:2404.03576](https://arxiv.org/abs/2404.03576)), the compact list put 16 of 23 in its top 5% on UNCOVER, 26 of 34 on JADES, 83 of 117 on PRIMER-UDS, 45 of 57 on CEERS and 6 of 10 on NGDEEP.
 
+## PRIMER-COSMOS Recovery
+
+This wasn't a scored test. Both PRIMER-COSMOS mosaics from the DAWN JWST Archive (v7.4, east and west) were run with the published models, the main list to 500 and the compact list to 500, and only then checked against published objects.
+
+| Published object | List and place |
+|---|---|
+| Shabgard, a cool brown dwarf ([arXiv:2610.07861](https://arxiv.org/abs/2610.07861)) | compact, west 3 |
+| CAPERS-LRD-z9, a little red dot at z 9.288 ([arXiv:2505.04609](https://arxiv.org/abs/2505.04609)) | compact, east 21 |
+| CW-LRD-z10, a little red dot candidate at z 10 or more ([arXiv:2508.00057](https://arxiv.org/abs/2508.00057)) | compact, west 233 |
+| A galaxy at z 10.27 ([arXiv:2507.08245](https://arxiv.org/abs/2507.08245)) | compact, east 215 |
+| A galaxy at z 9.30 ([arXiv:2606.30787](https://arxiv.org/abs/2606.30787)) | compact, west 41 |
+| The Cosmic Owl, colliding ring galaxies at z 1.14 ([arXiv:2506.10058](https://arxiv.org/abs/2506.10058)) | main, west 44 |
+
 ## Label Model
 
 A label model refitted on all 2,424 labels (sha256 starting c7734931) was compared with the pooled model before it (81c533fc) on three clusters. Both were fitted on labels by the labeller who judged them, and the refitted one is in use.

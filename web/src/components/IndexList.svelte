@@ -115,8 +115,9 @@
     <div class="counts">
       <span><b class="num">{order.length.toLocaleString('en-CA')}</b> shown</span>
       <span><b class="num">{reviewed.toLocaleString('en-CA')}</b> reviewed</span>
-      <span><b class="num">{bundle.tiles.length.toLocaleString('en-CA')}</b> total</span
-      >
+      <span>
+        <b class="num">{bundle.tiles.length.toLocaleString('en-CA')}</b> total
+      </span>
     </div>
   </div>
 
@@ -142,8 +143,10 @@
               text: '',
               verdict: 'all',
               mosaic: '',
-            })}>Show Every Object</button
+            })}
         >
+          Show Every Object
+        </button>
       </div>
     {/if}
     <div class="spacer" style:height="{order.length * ROW}px">
@@ -163,29 +166,29 @@
           }}
         >
           <span class="rank num">{t.rank}</span>
-          <span class="mark"
-            ><Glyph verdict={v?.verdict ?? null} />{#if v?.verdict}<span class="sr"
-                >{VERDICTS.find((d) => d.id === v.verdict)?.label}</span
-              >{/if}</span
-          >
-          <span class="mark"
-            >{#if v?.star}<Glyph verdict="star" size={11} /><span class="sr"
-                >Starred</span
-              >{/if}</span
-          >
-          <span class="bar" aria-hidden="true"
-            ><i
+          <span class="mark">
+            <Glyph verdict={v?.verdict ?? null} />{#if v?.verdict}<span class="sr">
+                {VERDICTS.find((d) => d.id === v.verdict)?.label}
+              </span>{/if}
+          </span>
+          <span class="mark">
+            {#if v?.star}<Glyph verdict="star" size={11} /><span class="sr">
+                Starred
+              </span>{/if}
+          </span>
+          <span class="bar" aria-hidden="true">
+            <i
               style:width="{t.score === null
                 ? 0
                 : Math.max(
                     2,
                     ((t.score - scoreRange[0]) / (scoreRange[1] - scoreRange[0])) * 100,
                   )}%"
-            ></i></span
-          >
-          <span class="score num"
-            >{t.score === null ? 'unscored' : t.score.toFixed(4)}</span
-          >
+            ></i>
+          </span>
+          <span class="score num">
+            {t.score === null ? 'unscored' : t.score.toFixed(4)}
+          </span>
           <span class="line2">
             <span class="mname name">{shortMosaic(t.mosaic)}</span>
             <span class="coord num">{raHms(t.ra, 1)} {decDms(t.dec, 0)}</span>

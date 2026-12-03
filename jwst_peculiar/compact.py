@@ -31,6 +31,7 @@ from jwst_peculiar.config import (
     model_file,
     sky_wcs,
     to_mjy_sr,
+    written,
 )
 from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
@@ -67,6 +68,10 @@ RED_SEEN, RED_CENTRED = 2.0, 0.3
 # far brighter in the fourth, and a dropout isn't seen in the first.
 BLUE_RISE, BLUE_SEEN = 10**-0.12, 3.0
 SHARP_SIG, SHARP_FLOOR = 3.0, 5.0
+# the star limits come from bright Gaia stars, and fainter point sources on the same
+# mosaic run up to about 0.03 sharper, so without this scatter in the error every point
+# source past S/N 300 reads as sharper than any star
+SHARP_SCATTER = 0.015
 # sharp also: 0.05" over 0.1" flux in both long bands, where stars and little red dots
 # keep to 0.22 to 0.50, a pixel-sharp dot has 0.67 or more and a point between a moving
 # source's dots under 0.15
@@ -164,8 +169,9 @@ def one_band(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     return np.asarray((seen < MIN_BANDS) | peak, bool)
 
 
-def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Bools]:
-    # sigma the 0.1" over 0.25" flux ratio is over a star's, and where that counts
+def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Floats, Bools]:
+    # how far the 0.1" over 0.25" flux ratio is over a star's, its measured error,
+    # and where that counts
     f1, f2 = t[f"f_{b}_10"].to_numpy(float), t[f"f_{b}_25"].to_numpy(float)
     e1, e2 = t[f"e_{b}_10"].to_numpy(float), t[f"e_{b}_25"].to_numpy(float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -173,16 +179,22 @@ def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Bools]:
         ring, e_ring = f2 - f1, np.sqrt(np.maximum(e2**2 - e1**2, 0))
         err = np.sqrt(ring**2 * e1**2 + f1**2 * e_ring**2) / f2**2
         ok = (f1 / e1 >= SHARP_FLOOR) & (f2 > 0) & (err > 0)
-        return np.where(ok, (f1 / f2 - top) / err, 0.0), ok
+        return np.where(ok, f1 / f2 - top, 0.0), np.where(ok, err, 0.0), ok
+
+
+def _combined(over: Floats, err: Floats, ok: Bools) -> Floats:
+    # the scatter is one offset shared by every band, so it doesn't average down
+    spread = np.hypot(np.sqrt((err**2).sum(axis=0)), ok.sum(axis=0) * SHARP_SCATTER)
+    return np.asarray(over.sum(axis=0) / np.maximum(spread, SHARP_SCATTER), float)
 
 
 def sharp(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which candidates have their light gathered unlike any star's."""
     pairs = zip(s.compact_bands, s.psf_sharpest, strict=True)
     got = [_sharpness(t, b, top) for b, top in pairs]
-    z = np.array([g[0] for g in got])
-    n = np.array([g[1] for g in got]).sum(axis=0)
-    combined = z.sum(axis=0) / np.sqrt(np.maximum(n, 1))
+    over, err = np.array([g[0] for g in got]), np.array([g[1] for g in got])
+    z = over / np.hypot(err, SHARP_SCATTER)
+    combined = _combined(over, err, np.array([g[2] for g in got]))
     high, low = np.ones(len(t), bool), np.ones(len(t), bool)
     for b in s.compact_bands[2:]:
         f05, f10 = t[f"f_{b}_05"].to_numpy(float), t[f"f_{b}_10"].to_numpy(float)
@@ -728,7 +740,9 @@ def main(cfg: Config, argv: list[str]) -> int:
     top = top.iloc[keep].reset_index(drop=True)
     top = top.assign(rank=range(1, len(top) + 1), tile=range(len(top)))
     tiles = stamps(cfg, top) if tiles is None else tiles[keep]
-    np.save(cfg.out / STAMPS, tiles)
-    top.to_csv(cfg.out / LIST, index=False)
+    # both land together, or a list could index the last run's tiles
+    with written(cfg.out / STAMPS) as tiles_to, written(cfg.out / LIST) as list_to:
+        np.save(tiles_to, tiles)
+        top.to_csv(list_to, index=False)
     print(f"{len(t)} compact candidates, list in {cfg.out / LIST}")
     return 0

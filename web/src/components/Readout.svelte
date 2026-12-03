@@ -198,6 +198,13 @@
 {/snippet}
 
 <aside class="readout" aria-label="Readout">
+  {#if tile.description}
+    <section class="block">
+      {@render head('Description')}
+      <p class="about">{tile.description}</p>
+    </section>
+  {/if}
+
   <section class="block">
     {@render head(
       probe?.live ? 'Cursor' : 'Centre',
@@ -442,6 +449,11 @@
   .bh .aside {
     color: var(--chalk-3);
     font-size: 10px;
+  }
+  .about {
+    margin: 0;
+    color: var(--chalk);
+    line-height: 1.5;
   }
   .facts {
     display: grid;

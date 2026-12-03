@@ -18,6 +18,7 @@ from scipy.spatial import cKDTree
 from sklearn.linear_model import LogisticRegression
 
 from jwst_peculiar.config import (
+    NIRCAM_SHARPEST,
     OBJECT_TESTS,
     Settings,
     current,
@@ -45,6 +46,14 @@ MIN_VERDICTS = 5
 # An object a brighter neighbour outshines is still a real galaxy, so it stays a
 # neighbour for rarity and is only kept off the list.
 HIDE_ONLY = ("outshone",)
+# Unsaturated stars hold 0.67 to 0.74 of their 0.25" flux within 0.1" in F277W, against
+# a star limit of 0.70, so the colour list keeps what's below 0.6 of the limit's scale
+# and leaves points to the compact list. Saturated stars run lower and a few get in,
+# but cutting lower loses more compact galaxies than it does stars.
+RESOLVED = 0.6 / NIRCAM_SHARPEST[1][2]
+# A colour is only odd if both long bands measure it, and at 10 sigma its error is
+# about 0.1 mag. Below that the list fills with spikes and noise.
+COLOUR_SN = 10.0
 
 
 @dataclass
@@ -67,13 +76,13 @@ class Objects:
         return ~Settings(skip=(*self.skip, *HIDE_ONLY)).flagged(self.t)
 
 
-def load(cfg: Config, encoder: str = "nano") -> Objects:
-    """Read every field's objects and embeddings."""
+def load(cfg: Config, encoder: str = "nano", *, embedded: bool = True) -> Objects:
+    """Read every field's objects, and their embeddings unless `embedded` is False."""
     name = "embeddings.npy" if encoder == "nano" else f"embeddings_{encoder}.npy"
     cats, embs = [], []
     for field in cfg.cut_fields():
         folder = cfg.out / "fields" / field
-        if not (folder / name).exists():
+        if embedded and not (folder / name).exists():
             msg = f"{field} has no {name}. Run jwst-peculiar embed first."
             raise SystemExit(msg)
         cat = pd.read_csv(folder / "objects.csv", dtype={"field": str})
@@ -81,7 +90,7 @@ def load(cfg: Config, encoder: str = "nano") -> Objects:
         # into Python objects
         if len(cat):
             cats.append(cat)
-            embs.append(np.load(folder / name))
+            embs.append(np.load(folder / name) if embedded else np.zeros((len(cat), 0)))
     if not cats:
         msg = "No field has any objects."
         raise SystemExit(msg)
@@ -209,6 +218,36 @@ def scores(
     return rar, np.where(pool, rar * p_worth(model, obj.e), -np.inf)
 
 
+def colour_rarity(t: pd.DataFrame, use: npt.NDArray[np.bool_], s: Settings) -> Floats:
+    """Return how far each resolved object sits from the rest of `use` in colour.
+
+    It ranks by the compact list's mixture of three colours and two long-wave
+    concentrations, as the encoder barely sees colour, and faint dropouts and very red
+    galaxies differ from the rest mostly in colour.
+    """
+    from jwst_peculiar import compact  # noqa: PLC0415 compact imports this module
+
+    x, xe = compact.features(t, s=s)
+    # an object off one band's footprint has no colour to rank
+    use = use & np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
+    out = np.full(len(t), -np.inf)
+    if use.sum() < 2:  # noqa: PLR2004 the two a mixture needs
+        return out
+    fits_ = [
+        compact.rarity(compact.fit(x[use], seed), x[use], xe[use])
+        for seed in range(compact.FITS)
+    ]
+    out[use] = np.mean(fits_, axis=0)
+    b = s.compact_bands[2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = t[f"f_{b}_10"].to_numpy(float) / t[f"f_{b}_25"].to_numpy(float)
+        sn = np.min(
+            [t[f"f_{c}_10"] / t[f"e_{c}_10"] for c in s.compact_bands[2:]], axis=0
+        )
+    resolved = ratio < RESOLVED * s.psf_sharpest[2]
+    return np.where(resolved & (sn >= COLOUR_SN), out, -np.inf)
+
+
 def ranked(cfg: Config, obj: Objects, score: Floats, *, n: int) -> list[int]:
     """Return the top `n` systems by `score`, leaving out flagged and known objects."""
     lab = read_labels(cfg)
@@ -219,12 +258,14 @@ def ranked(cfg: Config, obj: Objects, score: Floats, *, n: int) -> list[int]:
     ]
 
 
-def write_list(cfg: Config, obj: Objects, score: Floats, *, n: int) -> Path:
-    """Write the top `n` systems by `score` to rank.csv."""
+def write_list(
+    cfg: Config, obj: Objects, score: Floats, *, n: int, name: str = "rank.csv"
+) -> Path:
+    """Write the top `n` systems by `score` to `name` in the run folder."""
     top = ranked(cfg, obj, score, n=n)
     cols = ["id", "field", "ra", "dec", "half", "sn", "a_arcsec"]
     out = obj.t.iloc[top][cols].assign(rank=range(1, len(top) + 1), score=score[top])
-    path = cfg.out / "rank.csv"
+    path = cfg.out / name
     out.to_csv(path, index=False)
     return path
 
@@ -249,8 +290,20 @@ def write_sample(cfg: Config, obj: Objects, score: Floats, *, n: int) -> Path:
     return path
 
 
+def write_colour(cfg: Config, *, n: int) -> Path:
+    """Write the top `n` resolved systems by colour rarity to colour.csv."""
+    from jwst_peculiar import compact  # noqa: PLC0415 compact imports this module
+
+    if not compact.has_bands(cfg):
+        msg = f"The colour list needs {', '.join(cfg.settings.compact_bands)}."
+        raise SystemExit(msg)
+    obj = load(cfg, embedded=False)
+    score = colour_rarity(obj.t, ~obj.flagged, cfg.settings)
+    return write_list(cfg, obj, score, n=n, name="colour.csv")
+
+
 def rank_main(cfg: Config, argv: list[str]) -> int:
-    """Write the rarity list, or a random sample to label."""
+    """Write the rarity list, a random sample to label, or the colour list."""
     p = argparse.ArgumentParser(prog="jwst-peculiar rank CONFIG")
     p.add_argument("-n", type=int, default=500, help="how many systems to list")
     p.add_argument(
@@ -262,11 +315,21 @@ def rank_main(cfg: Config, argv: list[str]) -> int:
         help="write n systems from places 101 to 2,000 at random to sample.csv",
     )
     p.add_argument(
+        "--colour",
+        action="store_true",
+        help="rank resolved objects by how odd their colours are, to colour.csv",
+    )
+    p.add_argument(
         "--reference",
         type=Path,
         help="another run's config whose objects count as neighbours too",
     )
     a = p.parse_args(argv)
+    if a.colour and (a.sample or a.reference or a.image_only):
+        p.error("--colour takes no --sample, --reference or --image-only")
+    if a.colour:
+        print(f"list in {write_colour(cfg, n=a.n)}")
+        return 0
     obj = load(cfg)
     ref = None
     if a.reference:
@@ -289,7 +352,11 @@ def find(obj: Objects, sky: Sky, seed: str) -> int:
         if len(hit):
             return int(hit[0])
     else:
-        ra, dec = (float(v) for v in seed.split(","))
+        try:
+            ra, dec = (float(v) for v in seed.split(","))
+        except ValueError:
+            msg = f"A seed is FIELD:LABEL or RA,DEC in degrees, not {seed}."
+            raise SystemExit(msg) from None
         d, j = sky.tree.query(on_sphere([ra], [dec])[0])
         if d < 1.0:
             return int(j)

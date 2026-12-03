@@ -27,7 +27,9 @@ An entry is an artefact when its centre isn't a source on the sky, or is a star.
 
 An entry is worth a look when an astronomer going through a survey would stop at it.
 
-- A main stamp with tidal tails, bridges or a shape disturbed by an interaction, a ring, an arc or anything lensed, a one-sided tail, a point nucleus much brighter than its host, or colours that change sharply across it. Colour alone isn't enough, so a red spiral, edge-on disc or elliptical with nothing else odd is ordinary.
+- A main stamp with tidal tails or bridges (I-tidal), a shape disturbed by an interaction (I-merger, I-interaction or I-disturbed), a ring (I-ring), an arc or anything lensed (I-arc), a one-sided tail (I-tadpole or I-tail), or a point nucleus much brighter than its host (I-nucleus).
+- A main stamp with clumps of a clearly different colour from their host, such as blue or green knots in a red disc (I-clumps). A clumpy galaxy whose clumps share its colour is ordinary.
+- A main stamp whose source is vivid green (bright in F277W alone) or deep red in the colour view (I-colour). A red spiral, edge-on disc or elliptical with nothing else odd is ordinary, as dusty and distant galaxies are common at these depths.
 - A compact point or near point that's red (much brighter in F444W than F150W), green (bright in F277W alone), or missing in F115W (a dropout), and any brown dwarf.
 
 ## Ordinary

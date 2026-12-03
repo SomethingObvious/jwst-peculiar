@@ -33,6 +33,7 @@ from jwst_peculiar import compact
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
     EMPTY,
+    FLAGS_VERSION,
     MESH,
     Settings,
     arcsec_per_pixel,
@@ -567,6 +568,7 @@ def cut_objects(
     gaia = gaia_stars(cfg, name, t if len(t) else seg)
     flags(t, bands, cfg=cfg, gaia=gaia, lone=lone)
     t["flag_outshone"] = outshone(cut)
+    t["flags_version"] = FLAGS_VERSION
     out = cfg.out / "fields" / name
     seg.to_csv(out / "segments.csv", index=False)
     t.to_csv(out / "objects.csv", index=False)
@@ -596,6 +598,7 @@ def cut_compact(
     compact.compact_flags(
         small, m.bands, cfg=cfg, objects=objects, segments=m.seg, gaia=gaia, lone=lone
     )
+    small["flags_version"] = FLAGS_VERSION
     with written(cfg.out / "fields" / name / compact.LIST) as tmp:
         small.to_csv(tmp, index=False)
     return small
@@ -619,6 +622,8 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
         (out / EMPTY).touch()
         return f"{name}: left out at the mosaic's edge. {err}"
     out.mkdir(parents=True, exist_ok=True)
+    # a square left out on an earlier cut counts again once it measures
+    (out / EMPTY).unlink(missing_ok=True)
     lone = blobs(m.bands, cfg.bands)
     if redo or not (out / "stamps.npy").exists():
         t = cut_objects(cfg, name, m, lone=lone)

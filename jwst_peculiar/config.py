@@ -54,6 +54,8 @@ COMPACT_TESTS = (
 )  # fmt: skip
 # every one of them, which `skip` can name
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
+# raise it whenever a test flags differently, so runs cut before are cut again
+FLAGS_VERSION = 2
 # a model key set to this reads the published model of that name
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
@@ -145,6 +147,8 @@ def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
     want = [f"flag_{n}" for n in tests]
     gone = [c for c in t.columns if c.startswith("flag_") and c not in want]
     old = t[gone].notna().any(axis=1) | t.reindex(columns=want).isna().any(axis=1)
+    stale = t.reindex(columns=["flags_version"]).iloc[:, 0].ne(FLAGS_VERSION)
+    old |= stale
     if not old.any():
         return
     names = sorted(set(t.loc[old, "field"]))
@@ -152,6 +156,8 @@ def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
     if len(names) > NAMED:
         who += f" and {len(names) - NAMED} more"
     lacks = [c for c in want if c not in t.columns or t[c].isna().any()]
+    if stale.any():
+        lacks.append("tests that flag differently now")
     msg = (
         f"{who} in {run} were cut by a version with other tests"
         f" ({', '.join([*gone, *lacks])}). Cut that run again with --redo."
@@ -365,6 +371,16 @@ def _names(value: str | list[object], *, keep_case: bool) -> tuple[str, ...]:
     return tuple(names if keep_case else (n.lower() for n in names))
 
 
+def _check_sizes(path: Path, s: Settings) -> None:
+    # a segment on both lists would share one id, and so one verdict
+    if s.compact_a > s.stamp_a or s.compact_area > s.stamp_area:
+        msg = (
+            f"{path}'s compact_a and compact_area can't pass stamp_a and stamp_area, "
+            "or a segment could be on both lists."
+        )
+        raise SystemExit(msg)
+
+
 def _settings(path: Path, raw: object) -> Settings:
     if not isinstance(raw, dict):
         msg = f"{path}'s settings should be keys like compact_sn: 10, not {raw!r}."
@@ -395,6 +411,7 @@ def _settings(path: Path, raw: object) -> Settings:
     if len(out.compact_bands) != 4 or len(out.psf_sharpest) != 4:  # noqa: PLR2004 the tests read four bands
         msg = f"{path}'s compact_bands and psf_sharpest need four each, shortest first."
         raise SystemExit(msg)
+    _check_sizes(path, out)
     if "blue_star" in out.skip:
         msg = f"{path} skips blue_star, a test that is blue in this version."
         raise SystemExit(msg)

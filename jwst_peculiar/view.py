@@ -1,7 +1,7 @@
 """`view`: open a list of objects in the web viewer, to judge and label them.
 
 A row with a `tile` takes its picture from the compact list's tiles, so one list can
-mix both kinds.
+mix both kinds, and a `description` column shows in the viewer beside each object.
 """
 
 from __future__ import annotations
@@ -50,10 +50,15 @@ def _entry(rank: int, row: pd.Series[Any], meta: dict[str, Any]) -> dict[str, An
     x, y = WCS(meta["wcs"]).all_world2pix(row.ra, row.dec, 0)
     h = float(row.half) / float(meta["pixel_scale_arcsec"])
     score = row.get("score", row.get("similarity"))
+    about = row.get("description")
     return {
+        **({"description": about} if isinstance(about, str) and about else {}),
         "key": row.id,
         "rank": rank,
-        "score": None if score is None else float(score),
+        # JSON has no NaN, so a blank score goes out as null
+        "score": None
+        if score is None or not np.isfinite(float(score))
+        else float(score),
         "mosaic": row.field,
         "x0": round(float(x) - h, 2),
         "y0": round(float(y) - h, 2),
@@ -71,6 +76,10 @@ class ObjectBundle:
         self.run_dir = cfg.out
         self.root = cfg.out / "fields"
         shown = pd.read_csv(listing, dtype={"field": str})
+        for col in ("id", "field", "ra", "dec", "half"):
+            if col not in shown or shown[col].isna().any():
+                msg = f"Every row of {listing.name} needs {col}."
+                raise SystemExit(msg)
         tile = shown.get("tile", pd.Series(np.nan, index=shown.index))
         small = tile.notna().to_numpy()
         self._compact = (
@@ -89,8 +98,8 @@ class ObjectBundle:
             for k, f, n, s in zip(shown.id, shown.field, tile, small, strict=True)
         ]
         entries = [
-            _entry(i + 1, r, mosaics[r.field])
-            for i, (_, r) in enumerate(shown.iterrows())
+            _entry(i + 1, shown.iloc[i], mosaics[shown.field.iloc[i]])
+            for i in range(len(shown))
         ]
         self._stamps: dict[str, Any] = {}
         self.index: dict[str, Any] = {
@@ -313,7 +322,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     p.add_argument(
         "--list",
         default="rank.csv",
-        help="a list in the run folder, rank.csv by default, or compact.csv",
+        help="a list in the run folder, rank.csv by default, or compact.csv, "
+        "colour.csv, sample.csv or like.csv",
     )
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", dest="browser", action="store_false")

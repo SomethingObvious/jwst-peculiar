@@ -27,6 +27,8 @@ export interface TileInfo {
   size: number;
   ra: number;
   dec: number;
+  /** From the list's description column, when it has one. */
+  description?: string;
 }
 
 export interface Bundle {

@@ -5,8 +5,10 @@ import csv
 import dataclasses
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+import importlib
 import io
 import json
+import os
 import pathlib
 import re
 import socket
@@ -50,6 +52,7 @@ from jwst_peculiar.config import (
     COMPACT_TESTS,
     EMPTY,
     FLAGS,
+    FLAGS_VERSION,
     HUB,
     HUB_REPO,
     OBJECT_TESTS,
@@ -84,6 +87,7 @@ from jwst_peculiar.rank import (
     MODEL,
     Objects,
     Sky,
+    colour_rarity,
     find,
     label_main,
     like_main,
@@ -244,6 +248,54 @@ def test_compact_rules_drop_artefacts_and_keep_a_red_point_source(s: Settings) -
     assert sharp(t, s=s).tolist() == [False, True, False, False, False, True, True]
 
 
+def test_colour_rarity_puts_a_dropout_first_and_leaves_out_points() -> None:
+    s = Settings()
+    rng = np.random.default_rng(0)
+    n = 400
+    # flat galaxies with 0.1" holding 0.4 of the 0.25" flux, then a resolved F150W
+    # dropout and a point source with nothing in the long bands
+    f10 = np.full((n, 4), 1000.0) * rng.normal(1, 0.05, (n, 4))
+    f10[1, :2] = 0.0
+    f10[2, 2:] = 0.0
+    ratio = np.full(n, 0.4)
+    ratio[2] = 0.7
+    cols: dict[str, npt.NDArray[np.float64]] = {}
+    for i, b in enumerate(s.compact_bands):
+        cols[f"f_{b}_10"] = f10[:, i]
+        cols[f"f_{b}_25"] = f10[:, i] / ratio
+        cols[f"e_{b}_10"] = np.full(n, 10.0)
+        cols[f"e_{b}_25"] = np.full(n, 20.0)
+    # a galaxy measured at only 1 sigma in F444W
+    cols[f"e_{s.compact_bands[3]}_10"][3] = f10[3, 3]
+    # and one off the F115W footprint
+    cols[f"f_{s.compact_bands[0]}_10"][4] = np.nan
+    t = pd.DataFrame(cols)
+    score = colour_rarity(t, np.ones(n, bool), s)
+    # with spare components a lone outlier takes one of its own, so it lands near the
+    # top here and not first, unlike a real run's pool of thousands
+    assert (score > score[1]).sum() < n // 50
+    assert score[2] == score[3] == score[4] == -np.inf
+    assert np.isneginf(colour_rarity(t, np.zeros(n, bool), s)).all()
+
+
+def test_sharp_keeps_a_bright_star_and_catches_a_hot_pixel() -> None:
+    s = Settings()
+    # S/N about 500, 0.1" over 0.25" flux 0.02 over the limit in the long bands, as a
+    # faint star's is on PRIMER-COSMOS, a hot pixel at the same S/N, and a star 0.025
+    # over in all four bands, which only the shared scatter keeps from adding up
+    cols: dict[str, list[float]] = {}
+    for i, (b, top) in enumerate(zip(s.compact_bands, s.psf_sharpest, strict=True)):
+        f10 = 10000 * (top + 0.02 * (i >= 2))
+        every = 10000 * (top + 0.025)
+        long = i >= 2
+        cols[f"f_{b}_05"] = [0.4 * f10, 9500 if long else 0, 0.4 * every]
+        cols[f"f_{b}_10"] = [f10, 9800 if long else 0, every]
+        cols[f"f_{b}_25"] = [10000, 10000 if long else 0, 10000]
+        for ap in ("05", "10", "25"):
+            cols[f"e_{b}_{ap}"] = [1.0, 1.0, 1.0]
+    assert sharp(pd.DataFrame(cols), s=s).tolist() == [False, True, False]
+
+
 def test_settings_change_the_bands_and_skip_tests(tmp_path: Path) -> None:
     (tmp_path / "survey.yaml").write_text(
         f"{BASE}bands: [F150W, F200W, F356W, F444W]\ndetect: f356w\n"
@@ -336,7 +388,8 @@ def test_objects_apart_north_to_south_dont_share_sky() -> None:
 def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
     tmp_path: Path,
 ) -> None:
-    now = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
+    now: dict[str, object] = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
+    now["flags_version"] = FLAGS_VERSION
     before = {k: v for k, v in now.items() if k != "flag_blue"} | {
         "flag_blue_star": False
     }
@@ -352,6 +405,9 @@ def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
     # and one cut before a test was added lacks its column
     with pytest.raises(SystemExit, match=r"^c in .* \(flag_row\)"):
         current(new.drop(columns="flag_row"), COMPACT_TESTS, tmp_path)
+    # and one cut when a test still flagged differently has an older version
+    with pytest.raises(SystemExit, match="flag differently now"):
+        current(new.assign(flags_version=FLAGS_VERSION - 1), COMPACT_TESTS, tmp_path)
     cfg = fake_run(tmp_path / "run", 3)
     objects = cfg.out / "fields" / "a" / "objects.csv"
     t = pd.read_csv(objects).rename(columns={"flag_blob": "flag_lone"})
@@ -452,6 +508,7 @@ BASE = "name: t\nout: run\npattern: d/{field}_{band}.fits\n"
         (f"{BASE}settings:\n  skip: [blue_star]\n", "is blue in this version"),
         (f"{BASE}settings:\n  compact_bands: [f150w]\n", "needs psf_sharpest"),
         (f"{BASE}settings:\n  psf_sharpest: [1]\n", "need four each"),
+        (f"{BASE}settings:\n  compact_a: 0.2\n", "on both lists"),
     ],
 )
 def test_a_bad_config_says_what_is_wrong(tmp_path: Path, text: str, said: str) -> None:
@@ -499,6 +556,7 @@ def fake_run(out: Path, n: int) -> Config:
     t = offsets(list(np.arange(n) * 100.0), [0.0] * n)
     t = t.assign(label=range(1, n + 1), field="a", sn=50.0, a_arcsec=0.2)
     t = t.assign(**dict.fromkeys((f"flag_{n}" for n in OBJECT_TESTS), False))
+    t = t.assign(flags_version=FLAGS_VERSION)
     t.to_csv(folder / "objects.csv", index=False)
     rng = np.random.default_rng(1)
     e = rng.normal(size=(n, 4))
@@ -616,7 +674,10 @@ def test_one_list_can_mix_stamped_and_compact_objects(tmp_path: Path) -> None:
     tiles[1] = 77
     np.save(tmp_path / "compact_stamps.npy", tiles)
     listed = offsets([0.0, 50.0], [0.0, 0.0]).assign(
-        id=["a:1", "a:1000001"], field="a", tile=[np.nan, 1.0]
+        id=["a:1", "a:1000001"],
+        field="a",
+        tile=[np.nan, 1.0],
+        description=["A pair of galaxies.", np.nan],
     )
     listed.to_csv(tmp_path / "blind.csv", index=False)
     bundle = ObjectBundle(cfg, tmp_path / "blind.csv", writable=True)
@@ -626,6 +687,8 @@ def test_one_list_can_mix_stamped_and_compact_objects(tmp_path: Path) -> None:
     )
     assert (stamped[-1] == 255).all()
     assert (small == 77).all()
+    shown = [t.get("description") for t in bundle.index["tiles"]]
+    assert shown == ["A pair of galaxies.", None]
 
 
 def test_gaia_falls_back_to_a_copy_and_says_the_way_round_if_both_are_down(
@@ -875,6 +938,23 @@ def test_a_failed_check_stops_run_before_anything_is_cut(tmp_path: Path) -> None
     )
     assert run(cfg, []) == 1
     assert not (tmp_path / "run" / "fields").exists()
+
+
+def test_run_writes_the_colour_list_when_the_bands_allow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[tuple[str, list[str]]] = []
+    for name in ("check", "cut", "embed", "rank", "compact"):
+        module = importlib.import_module(f"jwst_peculiar.{name}")
+
+        def step(_cfg: Config, argv: list[str], name: str = name) -> int:
+            called.append((name, argv))
+            return 0
+
+        monkeypatch.setattr(module, "main", step)
+    run(Config(name="t", out=tmp_path, pattern="{field}_{band}.fits"), [])
+    assert ("rank", ["rank", "--colour"]) in called
+    assert called[-1][0] == "compact"
 
 
 def test_check_spots_a_mosaic_whose_download_stopped_early(tmp_path: Path) -> None:
@@ -1685,6 +1765,17 @@ def test_like_takes_seeds_by_id_or_position(tmp_path: Path) -> None:
     assert np.isfinite(like.similarity).all()
     with pytest.raises(SystemExit, match="No object in the run matches"):
         like_main(cfg, ["a:999"])
+    with pytest.raises(SystemExit, match="RA,DEC in degrees"):
+        like_main(cfg, ["150.1"])
+
+
+def test_a_lock_left_by_a_dead_viewer_does_not_block_a_save(tmp_path: Path) -> None:
+    lock = tmp_path / "verdicts.csv.lock"
+    lock.touch()
+    os.utime(lock, (0, 0))
+    save_verdict(tmp_path, "a:1", "interesting")
+    assert read_verdicts(tmp_path)["a:1"]["verdict"] == "interesting"
+    assert not lock.exists()
 
 
 def test_a_sample_skips_the_top_and_whatever_has_a_verdict(tmp_path: Path) -> None:

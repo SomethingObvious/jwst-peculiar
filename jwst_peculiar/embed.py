@@ -119,16 +119,19 @@ def artefact_chances(
 ) -> tuple[npt.NDArray[np.float32], float]:
     """Return each tile's mean chance of being an artefact, and the cut saved with them.
 
-    `tiles` holds the same candidates drawn each way the file has a model for.
+    `tiles` holds the same candidates drawn each way the file has a model for. A
+    file can hold several models for one drawing, as `peak`, `peak.1` and so on,
+    trained alike from different seeds, and they're averaged.
     """
     saved = torch.load(path, map_location="cpu", weights_only=True)
     out = []
     for which, drawn in tiles.items():
-        net = classifier()
-        net.load_state_dict(saved[which])
-        net.eval().to(device)
-        chance = torch.nn.Sequential(net, torch.nn.Sigmoid())
-        out.append(_over_views(drawn, chance, device=device)[:, 0])
+        for key in (k for k in saved if k.split(".")[0] == which):
+            net = classifier()
+            net.load_state_dict(saved[key])
+            net.eval().to(device)
+            chance = torch.nn.Sequential(net, torch.nn.Sigmoid())
+            out.append(_over_views(drawn, chance, device=device)[:, 0])
     return torch.stack(out).mean(0).numpy(), float(saved["cut"])
 
 

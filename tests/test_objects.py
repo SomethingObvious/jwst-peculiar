@@ -1673,6 +1673,12 @@ def drops_what_artefact_models_reject(cfg: Config, models: Path) -> None:
         assert len(listed) == kept
         assert np.allclose(listed.artefact, 0.5)
         assert len(np.load(cfg.out / "compact_stamps.npy")) == kept
+    # both drawn ways at 0.88 with a second seed at 0.12, so only the average keeps them
+    high, low = halves["peak"], halves["snr"]
+    seeds = {"peak": high, "peak.1": low, "snr": high, "snr.1": low, "cut": 0.6}
+    torch.save(seeds, models)
+    assert compact_main(dataclasses.replace(cfg, artefacts=models), ["-n", "2"]) == 0
+    assert np.allclose(pd.read_csv(cfg.out / "compact.csv").artefact, 0.5)
 
 
 def test_a_tile_off_the_mosaic_is_left_out_of_every_step(

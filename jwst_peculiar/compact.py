@@ -770,7 +770,7 @@ def main(cfg: Config, argv: list[str]) -> int:
         msg = f"The compact branch needs {need} in the config's bands."
         raise SystemExit(msg)
     # a new name for each retrain, as older versions download the hub file by name
-    models = model_file(cfg.artefacts, "artefacts-0.18.pt") if cfg.artefacts else None
+    models = model_file(cfg.artefacts, "artefacts-0.20.pt") if cfg.artefacts else None
     if models and not models.is_file():
         msg = f"The config names artefact models at {models}, but there's none."
         raise SystemExit(msg)

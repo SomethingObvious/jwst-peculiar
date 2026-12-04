@@ -26,6 +26,7 @@ from sklearn.mixture import GaussianMixture
 
 from jwst_peculiar.config import (
     COMPACT_TESTS,
+    COMPACT_VERSION,
     Settings,
     current,
     model_file,
@@ -683,7 +684,7 @@ def load(cfg: Config) -> pd.DataFrame:
         msg = "No field has any compact candidates."
         raise SystemExit(msg)
     t = pd.concat(cats, ignore_index=True)
-    current(t, COMPACT_TESTS, cfg.out)
+    current(t, COMPACT_TESTS, cfg.out, version=COMPACT_VERSION)
     t["id"] = t.field + ":" + t.label.astype(str)
     return t
 

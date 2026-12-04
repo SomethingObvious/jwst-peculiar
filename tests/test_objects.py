@@ -51,12 +51,13 @@ from jwst_peculiar.compact import main as compact_main
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
     COMPACT_TESTS,
+    COMPACT_VERSION,
     EMPTY,
     FLAGS,
-    FLAGS_VERSION,
     HUB,
     HUB_REPO,
     OBJECT_TESTS,
+    OBJECT_VERSION,
     Config,
     Settings,
     current,
@@ -410,25 +411,35 @@ def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
     tmp_path: Path,
 ) -> None:
     now: dict[str, object] = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
-    now["flags_version"] = FLAGS_VERSION
+    now["flags_version"] = COMPACT_VERSION
     before = {k: v for k, v in now.items() if k != "flag_blue"} | {
         "flag_blue_star": False
     }
     new = pd.DataFrame({"field": ["c"], **now})
     old = pd.DataFrame({"field": ["a", "b"], **before})
-    current(new, COMPACT_TESTS, tmp_path)
+    current(new, COMPACT_TESTS, tmp_path, version=COMPACT_VERSION)
     # a run that's old all through has no gaps to give it away, only the test's name
     for t in (old, pd.concat([old, new], ignore_index=True)):
         with pytest.raises(
             SystemExit, match=r"^a, b in .* \(flag_blue_star, flag_blue\)"
         ):
-            current(t, COMPACT_TESTS, tmp_path)
+            current(t, COMPACT_TESTS, tmp_path, version=COMPACT_VERSION)
     # and one cut before a test was added lacks its column
     with pytest.raises(SystemExit, match=r"^c in .* \(flag_row\)"):
-        current(new.drop(columns="flag_row"), COMPACT_TESTS, tmp_path)
+        current(
+            new.drop(columns="flag_row"),
+            COMPACT_TESTS,
+            tmp_path,
+            version=COMPACT_VERSION,
+        )
     # and one cut when a test still flagged differently has an older version
     with pytest.raises(SystemExit, match="flag differently now"):
-        current(new.assign(flags_version=FLAGS_VERSION - 1), COMPACT_TESTS, tmp_path)
+        current(
+            new.assign(flags_version=COMPACT_VERSION - 1),
+            COMPACT_TESTS,
+            tmp_path,
+            version=COMPACT_VERSION,
+        )
     cfg = fake_run(tmp_path / "run", 3)
     objects = cfg.out / "fields" / "a" / "objects.csv"
     t = pd.read_csv(objects).rename(columns={"flag_blob": "flag_lone"})
@@ -577,7 +588,7 @@ def fake_run(out: Path, n: int) -> Config:
     t = offsets(list(np.arange(n) * 100.0), [0.0] * n)
     t = t.assign(label=range(1, n + 1), field="a", sn=50.0, a_arcsec=0.2)
     t = t.assign(**dict.fromkeys((f"flag_{n}" for n in OBJECT_TESTS), False))
-    t = t.assign(flags_version=FLAGS_VERSION)
+    t = t.assign(flags_version=OBJECT_VERSION)
     t.to_csv(folder / "objects.csv", index=False)
     rng = np.random.default_rng(1)
     e = rng.normal(size=(n, 4))

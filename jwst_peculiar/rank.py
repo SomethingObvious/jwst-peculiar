@@ -20,6 +20,7 @@ from sklearn.linear_model import LogisticRegression
 from jwst_peculiar.config import (
     NIRCAM_SHARPEST,
     OBJECT_TESTS,
+    OBJECT_VERSION,
     Settings,
     current,
     model_file,
@@ -95,7 +96,7 @@ def load(cfg: Config, encoder: str = "nano", *, embedded: bool = True) -> Object
         msg = "No field has any objects."
         raise SystemExit(msg)
     t = pd.concat(cats, ignore_index=True)
-    current(t, OBJECT_TESTS, cfg.out)
+    current(t, OBJECT_TESTS, cfg.out, version=OBJECT_VERSION)
     t["id"] = t.field + ":" + t.label.astype(str)
     return Objects(t, np.concatenate(embs).astype(np.float32), cfg.settings.skip)
 

@@ -54,8 +54,8 @@ COMPACT_TESTS = (
 )  # fmt: skip
 # every one of them, which `skip` can name
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
-# raise it whenever a test flags differently, so runs cut before are cut again
-FLAGS_VERSION = 3
+# raise one whenever its tests flag differently, so runs cut before are cut again
+OBJECT_VERSION, COMPACT_VERSION = 2, 3
 # a model key set to this reads the published model of that name
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
@@ -141,13 +141,15 @@ def _box(header: Any, ra: Any, dec: Any) -> Box:  # noqa: ANN401 astropy has no 
 NAMED = 5
 
 
-def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
+def current(
+    t: pd.DataFrame, tests: tuple[str, ...], run: Path, *, version: int
+) -> None:
     """Stop if a field of `run` was cut by a version that wrote other tests."""
     # an old field's flags would be read as they are, or its gaps as flagged
     want = [f"flag_{n}" for n in tests]
     gone = [c for c in t.columns if c.startswith("flag_") and c not in want]
     old = t[gone].notna().any(axis=1) | t.reindex(columns=want).isna().any(axis=1)
-    stale = t.reindex(columns=["flags_version"]).iloc[:, 0].ne(FLAGS_VERSION)
+    stale = t.reindex(columns=["flags_version"]).iloc[:, 0].ne(version)
     old |= stale
     if not old.any():
         return

@@ -32,9 +32,10 @@ from typing_extensions import override
 from jwst_peculiar import compact
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
+    COMPACT_VERSION,
     EMPTY,
-    FLAGS_VERSION,
     MESH,
+    OBJECT_VERSION,
     Settings,
     arcsec_per_pixel,
     memory_size,
@@ -568,7 +569,7 @@ def cut_objects(
     gaia = gaia_stars(cfg, name, t if len(t) else seg)
     flags(t, bands, cfg=cfg, gaia=gaia, lone=lone)
     t["flag_outshone"] = outshone(cut)
-    t["flags_version"] = FLAGS_VERSION
+    t["flags_version"] = OBJECT_VERSION
     out = cfg.out / "fields" / name
     seg.to_csv(out / "segments.csv", index=False)
     t.to_csv(out / "objects.csv", index=False)
@@ -598,7 +599,7 @@ def cut_compact(
     compact.compact_flags(
         small, m.bands, cfg=cfg, objects=objects, segments=m.seg, gaia=gaia, lone=lone
     )
-    small["flags_version"] = FLAGS_VERSION
+    small["flags_version"] = COMPACT_VERSION
     with written(cfg.out / "fields" / name / compact.LIST) as tmp:
         small.to_csv(tmp, index=False)
     return small

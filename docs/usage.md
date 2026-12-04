@@ -75,6 +75,8 @@ Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub
 - `row`: one of three like dots evenly spaced in a row, a mover.
 - `pixel`: a lone one-band peak over 5% of the candidate's own, as fainter ones are its PSF's ring, or a pixel far below the sky near it.
 
+Neither `one_band` nor `pixel` flags a point that looks like a cold brown dwarf, as one near 400 K shows in F444W alone. That's S/N 8 in F444W and under 2 sigma in F115W and F150W, with 31% to 41% of its 0.1" flux inside 0.05" and 50% to 80% of its 0.25" flux inside 0.1", where no segment 0.15" to 1.5" away gives more than 4 times its own 0.1" flux over distance squared in arcsec.
+
 With `artefacts:` set, two fine-tuned Zoobot models also drop the artefacts the tests miss. `compact` scores four times as many candidates as `-n`, each drawn as the sheets show it and by signal to noise, and lists the first `-n` the models keep, with each one's chance of being an artefact in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with them, 4 to 41 of the top 100 were artefacts, mostly faint stars.
 
 ## Settings

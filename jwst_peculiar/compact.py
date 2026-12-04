@@ -105,6 +105,15 @@ TILE, CUTOUT = 112, 2.4
 DEPTH = 4
 # an snr tile's panels run from 0 to 100 sigma
 SNR_TOP = 100.0
+# cold_point: a brown dwarf near 400 K shows in the reddest band alone, so one_band and
+# pixel take it for a hot pixel. Its S/N, dark short bands and shape there are the range
+# 98% of dwarfs planted at F444W 24 to 27 fall in, and the brightest segment from 0.15"
+# to 1.5" out may give it 4 times its own 0.1" flux over distance squared in arcsec,
+# which drops 8% of the planted dwarfs it would rescue and 10 of the 13 real ones on
+# PRIMER-COSMOS graded as junk
+COLD_SN, COLD_DARK = 8.0, 2.0
+COLD_CORE, COLD_INNER = (0.31, 0.41), (0.5, 0.8)
+COLD_SELF, COLD_REACH, COLD_LIGHT = 0.15, 1.5, 4.0
 
 
 def has_bands(cfg: Config) -> bool:
@@ -222,6 +231,39 @@ def dark_middle(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
         bluer, redder = z[:i].max(axis=0), z[i + 1 :].max(axis=0)
         out |= (z[i] < DARK) & (bluer >= DARK_SEEN) & (redder >= DARK_SEEN)
     return out
+
+
+def _wing_light(t: pd.DataFrame, segments: pd.DataFrame, band: str) -> Floats:
+    # the most any segment from COLD_SELF to COLD_REACH out gives each row in `band`,
+    # its 0.25" flux over distance squared in arcsec
+    out = np.zeros(len(t))
+    if not len(t) or not len(segments):
+        return out
+    mid = mid_sky(t)
+    pts, at = sky_xy(segments.ra, segments.dec, mid), sky_xy(t.ra, t.dec, mid)
+    flux = np.nan_to_num(segments[f"f_{band}_25"].to_numpy(float)).clip(0)
+    for i, near in enumerate(cKDTree(pts).query_ball_point(at, COLD_REACH)):
+        d = np.hypot(*(pts[near] - at[i]).T)
+        far = d > COLD_SELF
+        out[i] = (flux[near][far] / d[far] ** 2).max(initial=0.0)
+    return out
+
+
+def cold_point(
+    t: pd.DataFrame, segments: pd.DataFrame, *, s: Settings = DEFAULT
+) -> Bools:
+    """Return which candidates look like a cold brown dwarf clear of anything bright."""
+    b = s.compact_bands[-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f05, f10, f25 = (t[f"f_{b}_{ap}"].to_numpy(float) for ap in ("05", "10", "25"))
+        core, inner = f05 / f10, f10 / f25
+    dark = np.maximum(_snr(t, s.compact_bands[0]), _snr(t, s.compact_bands[1]))
+    ok = (_snr(t, b) >= COLD_SN) & (dark < COLD_DARK)
+    ok &= (core >= COLD_CORE[0]) & (core <= COLD_CORE[1])
+    ok &= (inner >= COLD_INNER[0]) & (inner <= COLD_INNER[1])
+    rows = np.flatnonzero(ok)
+    ok[rows] = _wing_light(t.iloc[rows], segments, b) <= COLD_LIGHT * f10[rows]
+    return np.asarray(ok, bool)
 
 
 def point_sources(segments: pd.DataFrame, *, s: Settings = DEFAULT) -> pd.DataFrame:
@@ -510,7 +552,8 @@ def compact_flags(  # noqa: PLR0913 every test needs its own input
     t["flag_uncovered"] = ~t.cover.to_numpy(bool)
     t["flag_edge"] = near_edge(t, bands, s=s)
     t["flag_line"] = on_line(t, bands)
-    t["flag_one_band"] = one_band(t, s=s)
+    cold = cold_point(t, segments, s=s)
+    t["flag_one_band"] = one_band(t, s=s) & ~cold
     t["flag_blue"] = blue(t, s=s)
     t["flag_sharp"] = sharp(t, s=s)
     t["flag_one_pair"] = one_pair(t, s=s)
@@ -519,7 +562,7 @@ def compact_flags(  # noqa: PLR0913 every test needs its own input
     roll = bands[cfg.detect].roll
     t["flag_gaia"] = on_spikes(t.assign(half=POINT), gaia, roll=roll, square=False)
     t["flag_piece"] = piece(t, objects)
-    t["flag_pixel"] = bad_pixel(t, bands, lone, s=s)
+    t["flag_pixel"] = bad_pixel(t, bands, lone, s=s) & ~cold
     t["flag_row"] = in_a_row(t, bands, s=s)
 
 

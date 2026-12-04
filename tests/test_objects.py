@@ -35,6 +35,7 @@ from jwst_peculiar.cli import main, run
 from jwst_peculiar.compact import (
     bad_pixel,
     blue,
+    cold_point,
     dark_middle,
     in_a_row,
     listed_star,
@@ -276,6 +277,26 @@ def test_colour_rarity_puts_a_dropout_first_and_leaves_out_points() -> None:
     assert (score > score[1]).sum() < n // 50
     assert score[2] == score[3] == score[4] == -np.inf
     assert np.isneginf(colour_rarity(t, np.zeros(n, bool), s)).all()
+
+
+def test_cold_point_keeps_a_lone_f444w_point_and_not_one_in_a_wing() -> None:
+    s = Settings()
+    # three F444W-only points at S/N 10 shaped like the PSF, the second 0.5" from a
+    # galaxy 10 times brighter and the third seen at S/N 5 in F115W
+    cols: dict[str, list[float]] = {}
+    for b in s.compact_bands:
+        red = b == s.compact_bands[-1]
+        short = [0.0, 0.0, 5.0] if b == s.compact_bands[0] else [0.0] * 3
+        cols[f"f_{b}_05"] = [3.6] * 3 if red else short
+        cols[f"f_{b}_10"] = [10.0] * 3 if red else short
+        cols[f"f_{b}_25"] = [15.0] * 3 if red else short
+        for ap in ("05", "10", "25"):
+            cols[f"e_{b}_{ap}"] = [1.0] * 3
+    t = pd.concat([offsets([0, 10, 20], [0, 0, 0]), pd.DataFrame(cols)], axis=1)
+    segments = pd.concat(
+        [t, offsets([10.5], [0]).assign(f_f444w_25=100.0)], ignore_index=True
+    )
+    assert cold_point(t, segments, s=s).tolist() == [True, False, False]
 
 
 def test_sharp_keeps_a_bright_star_and_catches_a_hot_pixel() -> None:

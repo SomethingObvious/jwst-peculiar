@@ -55,7 +55,7 @@ COMPACT_TESTS = (
 # every one of them, which `skip` can name
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
 # raise it whenever a test flags differently, so runs cut before are cut again
-FLAGS_VERSION = 2
+FLAGS_VERSION = 3
 # a model key set to this reads the published model of that name
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"

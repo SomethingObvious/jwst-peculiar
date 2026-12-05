@@ -1,8 +1,9 @@
-"""`check`: what a config finds, before a long cut."""
+"""Report what a config finds before a long cut."""
 
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import shutil
 from typing import TYPE_CHECKING, cast
 import warnings
@@ -11,19 +12,24 @@ from astropy.io import fits
 from huggingface_hub import try_to_load_from_cache
 
 from jwst_peculiar.compact import has_bands
-from jwst_peculiar.config import BYTES_PER_PIXEL, memory_size, tile_side, to_mjy_sr
+from jwst_peculiar.config import (
+    BYTES_PER_PIXEL,
+    HUB,
+    memory_size,
+    tile_side,
+    to_mjy_sr,
+)
 from jwst_peculiar.embed import resolve_device
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from jwst_peculiar.config import Config
 
-# SMACS 0723's run folder took 307 MB for 121 Mpx, the most per pixel measured
+# SMACS 0723's run folder took 307 MB for 121 Mpx, the most per pixel measured.
 DISK_PER_PIXEL = 307e6 / 121e6
 WEIGHTS = "mwalmsley/zoobot-encoder-convnext_nano"
 
-# missing mosaics named one by one before the rest are only counted
+# Up to this many missing mosaics are named one by one before the rest are only
+# counted.
 SHOWN = 10
 
 
@@ -61,25 +67,39 @@ def _units(cfg: Config, name: str) -> None:
 
 
 def _short(path: Path, hdu: int | str) -> bool:
-    # a download that stopped early leaves a file shorter than its header says, or
-    # no header at all, and astropy's own warning would only repeat this
+    # A download that stopped early leaves a file shorter than its header says, or
+    # no header at all, and astropy's own warning would only repeat this.
     try:
         with warnings.catch_warnings(), fits.open(path, memmap=True) as h:
             warnings.simplefilter("ignore")
             try:
                 info = cast("dict[str, int] | None", h.fileinfo(h.index_of(hdu)))
             except (KeyError, IndexError):
-                # a whole file without this HDU has the config's hdu wrong instead
+                # A whole file without this HDU has the config's hdu wrong instead.
                 info = cast("dict[str, int] | None", h.fileinfo(len(h) - 1))
     except OSError:
         return True
     end = 0 if info is None else info["datLoc"] + info["datSpan"]
-    # a gzipped file is smaller than its data, and cut finds one that's broken
-    return not path.name.endswith(".gz") and path.stat().st_size < end
+    # A gzipped file is smaller than its data, and cut finds one that is broken.
+    return not path.name.lower().endswith(".gz") and path.stat().st_size < end
 
 
 def _weights_cached() -> bool:
-    return isinstance(try_to_load_from_cache(WEIGHTS, "config.json"), str)
+    def have(name: str) -> bool:
+        return isinstance(try_to_load_from_cache(WEIGHTS, name), str)
+
+    return have("config.json") and (
+        have("model.safetensors") or have("pytorch_model.bin")
+    )
+
+
+def _local_files(cfg: Config) -> list[str]:
+    out = []
+    for key in ("stars", "gaia", "artefacts", "label_model"):
+        val = getattr(cfg, key)
+        if isinstance(val, Path) and val != HUB and not val.is_file():
+            out.append(f"missing {key} file {val}")
+    return out
 
 
 def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
@@ -101,8 +121,12 @@ def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
     problems = _fits_memory(cfg, biggest, px * BYTES_PER_PIXEL)
     _units(cfg, biggest)
     need = sum(sizes.values()) * DISK_PER_PIXEL / 1e9
-    cfg.out.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(cfg.out).free / 1e9
+    try:
+        cfg.out.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(cfg.out).free / 1e9
+    except OSError:
+        # report() probes cfg.out next and reports why it cannot be written.
+        return problems
     print(f"the run needs up to about {need:.1f} GB of disk, {free:.0f} GB is free")
     if need > free:
         problems.append(
@@ -129,6 +153,7 @@ def report(cfg: Config) -> list[str]:
         if p.as_posix() not in gone and _short(p, cfg.hdu)
     ]
     problems += _memory(cfg, names, gone)
+    problems += _local_files(cfg)
     try:
         print(f"embed would run on {resolve_device(cfg.device)}")
     except RuntimeError as err:

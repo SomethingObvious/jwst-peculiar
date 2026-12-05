@@ -77,8 +77,8 @@
   let narrow = $state(false);
   let tab = $state<'plate' | 'index' | 'readout'>('plate');
 
-  // Before the other effects, as the plate and the locator read their colours from
-  // the theme's CSS when it changes.
+  // This runs before the other effects because the plate and the locator read their
+  // colours from the theme's CSS when it changes.
   $effect.pre(() => {
     document.documentElement.dataset['theme'] = theme;
   });
@@ -88,11 +88,12 @@
     try {
       localStorage.setItem(PREFS, snapshot);
     } catch {
-      // Prefs are a convenience, so a blocked store just means defaults next time.
+      // Preferences are a convenience, so a blocked store just means defaults next
+      // time.
     }
   });
 
-  /** The tile the address names with #rank=N, or -1. */
+  /** This returns the tile that the address names with #rank=N, or -1. */
   function hashTile(b: Bundle): number {
     const rank = /rank=(?<rank>\d+)/u.exec(location.hash)?.groups?.['rank'];
     return rank === undefined ? -1 : b.tiles.findIndex((t) => t.rank === Number(rank));
@@ -204,7 +205,7 @@
 
   $effect(() => {
     const i = current;
-    // bundle comes first so the effect always tracks it. cache isn't reactive, and
+    // bundle comes first so the effect always tracks it. cache is not reactive, and
     // bailing on it alone would leave the effect waiting for current to change,
     // which it never does when the first tile is the one asked for.
     if (!bundle || !cache) {
@@ -223,7 +224,8 @@
           }
         },
         (err: unknown) => {
-          // Only a load that was left behind gets stopped, and coming back starts another.
+          // Only a load that was left behind gets stopped, and coming back starts
+          // another.
           const stopped = err instanceof DOMException && err.name === 'AbortError';
           if (current === i && !stopped) {
             const rank = bundle?.tiles[i]?.rank ?? i + 1;
@@ -317,18 +319,28 @@
     }
     const r = parseRank(goto);
     const i = r === null ? -1 : bundle.tiles.findIndex((t) => t.rank === r);
-    const ranks = bundle.tiles.map((t) => t.rank);
     if (i >= 0) {
       select(i);
       goto = null;
     } else if (r === null) {
       gotoMsg = 'Type a whole number, like 12.';
     } else {
-      gotoMsg = `No object has rank ${String(r)}. The lowest is ${String(Math.min(...ranks))} and the highest ${String(Math.max(...ranks))}.`;
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const t of bundle.tiles) {
+        if (t.rank < lo) {
+          lo = t.rank;
+        }
+        if (t.rank > hi) {
+          hi = t.rank;
+        }
+      }
+      gotoMsg = `No object has rank ${String(r)}. The lowest is ${String(lo)} and the highest ${String(hi)}.`;
     }
   }
 
-  // Keys that move through the list or open an input. Returns false for any other key.
+  // This handles keys that move through the list or open an input, and returns
+  // false for any other key.
   function moveKey(k: string): boolean {
     if (k === 'j' || k === 'ArrowDown' || k === 'ArrowRight') {
       step(1);
@@ -357,7 +369,8 @@
     return true;
   }
 
-  // Keys that change the view or the verdict. Returns false for any other key.
+  // This handles keys that change the view or the verdict, and returns false for
+  // any other key.
   function actKey(k: string): boolean {
     const verdict = VERDICTS.find((d) => d.key === k);
     if (k === 'f') {
@@ -394,7 +407,8 @@
     ArrowDown: [0, 0.2],
   };
 
-  // Keys that move the plate. Plain arrows step through the list, so panning takes Shift.
+  // This handles keys that move the plate. Plain arrows step through the list, so
+  // panning takes Shift.
   function viewKey(e: KeyboardEvent): boolean {
     const pan = e.shiftKey ? PAN[e.key] : undefined;
     if (pan) {
@@ -430,14 +444,15 @@
     if (sheet?.open && e.key !== '?') {
       return;
     }
-    // A held key steps through the list, but it mustn't mark every tile it passes.
+    // A held key steps through the list, but it must not mark every tile it passes.
     if (viewKey(e) || moveKey(e.key) || (!e.repeat && actKey(e.key))) {
       e.preventDefault();
     }
   }
 </script>
 
-<!-- A select keeps focus after a choice, which would swallow J and K, so it lets go once it changes. -->
+<!-- A select keeps focus after a choice, which would swallow J and K, so it lets go
+once it changes. -->
 <svelte:window
   {onkeydown}
   onchange={(e: Event) => {
@@ -576,7 +591,7 @@
         <span class="step" role="group" aria-label="Step Through the List">
           <button
             class="ctl"
-            disabled={pos === 0}
+            disabled={order.length === 0 || pos === 0}
             onclick={() => {
               step(-1);
             }}
@@ -764,7 +779,7 @@
     height: 20px;
   }
 
-  /* Phones: the plate with tabs for the index and readout. */
+  /* Phones show the plate with tabs for the index and readout. */
   .narrow .rail {
     height: 52px;
     gap: 12px;

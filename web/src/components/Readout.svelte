@@ -49,7 +49,8 @@
   const mosaic = $derived(bundle.mosaics[tile.mosaic]);
   const record = $derived(verdicts.map.get(tile.key));
 
-  // With no pointer on the plate the readout shows the stamp's centre, so it is never empty.
+  // With no pointer on the plate, the readout shows the stamp's centre, so it is
+  // never empty.
   const probe = $derived.by(() => {
     if (cursor) {
       return { ...cursor, live: true };
@@ -63,25 +64,48 @@
     }
     const px = Math.floor(probe.ix);
     const py = Math.floor(probe.iy);
-    const [mx, my] = frame.toMosaic(px + 0.5, py + 0.5);
-    const sky = frame.toSky(px + 0.5, py + 0.5);
+    if (tile.compact) {
+      // A compact image packs four panels 2x2, so a single-frame WCS would sit on
+      // the seam.
+      return {
+        px,
+        py,
+        mosaic: null as [number, number] | null,
+        sky: {
+          ra: tile.ra,
+          dec: tile.dec,
+          gal: icrsToGalactic(tile.ra, tile.dec),
+        },
+      };
+    }
+    const sx = probe.live ? px + 0.5 : probe.ix;
+    const sy = probe.live ? py + 0.5 : probe.iy;
+    const sky = frame.toSky(sx, sy);
     return {
       px,
       py,
-      mx,
-      my,
+      mosaic: frame.toMosaic(sx, sy),
       sky: sky ? { ra: sky[0], dec: sky[1], gal: icrsToGalactic(...sky) } : null,
     };
   });
 
+  const probeAside = $derived.by(() => {
+    if (tile.compact) {
+      return '4-panel tile';
+    }
+    return probe?.live ? undefined : 'pointer off plate';
+  });
+
   const arcsec = $derived((mosaic?.pixel_scale_arcsec ?? 0) * tile.size);
-  // Note, saved after a pause in typing and whenever the tile changes.
+  // The note is saved after a pause in typing and whenever the tile changes.
   let draft = $state('');
   let draftKey = '';
-  // Whether the draft holds typing that isn't saved yet. Without it, a note that an
-  // import or another tab brought in would be overwritten by the stale draft.
+  // This tracks whether the draft holds typing that is not saved yet. Without it, a
+  // note that an import or another tab brought in would be overwritten by the stale
+  // draft.
   let dirty = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   function commitNote() {
     if (timer) {
       clearTimeout(timer);
@@ -116,6 +140,9 @@
     return () => {
       removeEventListener('pagehide', commitNote);
       commitNote();
+      if (copyTimer) {
+        clearTimeout(copyTimer);
+      }
     };
   });
 
@@ -127,8 +154,16 @@
     } catch {
       copied = 'blocked';
     }
-    setTimeout(() => (copied = ''), 1600);
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+    }
+    copyTimer = setTimeout(() => {
+      copied = '';
+      copyTimer = null;
+    }, 1600);
   }
+  const formatUpdated = (s: string) =>
+    s.replace('T', ' ').replace(/(?:\.\d+)?(?:Z|\+00:00)$/u, ' UTC');
 
   const radius = $derived(Math.max(5, (arcsec / 2) * Math.SQRT2));
   const links = $derived.by(() => {
@@ -160,7 +195,8 @@
     ];
   });
 
-  // Import and export, for the hosted demo where verdicts stay in the browser.
+  // These handle import and export for the hosted demo where verdicts stay in the
+  // browser.
   let importMsg = $state('');
   function exportCsv() {
     const blob = new Blob([verdicts.toCsv(bundle)], { type: 'text/csv' });
@@ -198,17 +234,25 @@
 {/snippet}
 
 <aside class="readout" aria-label="Readout">
+  {#if tile.description}
+    <section class="block">
+      {@render head('Description')}
+      <p class="about">{tile.description}</p>
+    </section>
+  {/if}
+
   <section class="block">
-    {@render head(
-      probe?.live ? 'Cursor' : 'Centre',
-      probe?.live ? undefined : 'pointer off plate',
-    )}
+    {@render head(!tile.compact && probe?.live ? 'Cursor' : 'Centre', probeAside)}
     {#if read}
       <dl class="facts">
-        <dt>Stamp px</dt>
-        <dd class="num">{read.px}, {read.py}</dd>
-        <dt>Mosaic px</dt>
-        <dd class="num">{read.mx.toFixed(1)}, {read.my.toFixed(1)}</dd>
+        {#if !tile.compact}
+          <dt>Stamp px</dt>
+          <dd class="num">{read.px}, {read.py}</dd>
+        {/if}
+        {#if read.mosaic}
+          <dt>Mosaic px</dt>
+          <dd class="num">{read.mosaic[0].toFixed(1)}, {read.mosaic[1].toFixed(1)}</dd>
+        {/if}
         {#if read.sky}
           {@const { ra, dec, gal } = read.sky}
           <dt>RA</dt>
@@ -278,9 +322,7 @@
   <section class="block">
     {@render head(
       'Verdict',
-      record?.updated
-        ? record.updated.replace('T', ' ').replace('Z', ' UTC')
-        : undefined,
+      record?.updated ? formatUpdated(record.updated) : undefined,
     )}
     <div class="verdicts">
       {#each VERDICTS as v (v.id)}
@@ -443,6 +485,11 @@
     color: var(--chalk-3);
     font-size: 10px;
   }
+  .about {
+    margin: 0;
+    color: var(--chalk);
+    line-height: 1.5;
+  }
   .facts {
     display: grid;
     grid-template-columns: 74px 1fr;
@@ -562,7 +609,8 @@
   .file:focus-within {
     outline: 1px solid var(--anno);
   }
-  /* Centred on the first line, as a wrapped name makes the row several lines tall. */
+  /* This is centred on the first line because a wrapped name makes the row several
+     lines tall. */
   .links {
     list-style: none;
     margin: 0;

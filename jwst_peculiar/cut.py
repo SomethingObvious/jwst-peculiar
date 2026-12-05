@@ -1,4 +1,4 @@
-"""`cut`: find the objects in each field, measure them and cut their stamps."""
+"""Find the objects in each field, measure them, and cut their stamps."""
 
 from __future__ import annotations
 
@@ -7,13 +7,15 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import partial
 import json
+import multiprocessing
+from multiprocessing.connection import wait as wait_sentinels
 import os
+import threading
 import time
 import traceback
 from typing import TYPE_CHECKING, Any
 import warnings
 
-from astropy.convolution import Gaussian2DKernel, convolve
 from astropy.io import fits
 from astropy.utils.exceptions import AstropyWarning
 import numpy as np
@@ -25,17 +27,21 @@ from photutils.segmentation import SourceCatalog, deblend_sources, detect_source
 from PIL import Image
 import pyvo
 import requests
-from scipy.ndimage import map_coordinates, maximum_filter
+from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
 from scipy.spatial import cKDTree
 from typing_extensions import override
 
 from jwst_peculiar import compact
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
+    CHI2_DETECT,
+    COMPACT_VERSION,
     EMPTY,
     MESH,
+    OBJECT_VERSION,
     Settings,
     arcsec_per_pixel,
+    is_miri,
     memory_size,
     sky_wcs,
     split_tile,
@@ -54,51 +60,56 @@ if TYPE_CHECKING:
 
     Floats = npt.NDArray[np.float64]
     Bools = npt.NDArray[np.bool_]
+    Prepared = tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]
 
-# photutils 3.1 deprecates progress_bar, and before that a bar shows without it
+# photutils 3.1 deprecates progress_bar, and before that a bar shows without it.
 QUIET: dict[str, Any] = (
     {}
     if tuple(map(int, photutils.__version__.split(".")[:2])) >= (3, 1)
     else {"progress_bar": False}
 )
 
-# stamps are N pixels across, covering 3.5 semimajor axes and at least 0.6" each side
+# Stamps are N pixels across and cover 3.5 semimajor axes and at least 0.6" on
+# each side.
 N = 224
 MIN_HALF, HALF_PER_A = 0.6, 3.5
-# how hard the asinh compresses a stamp's bright end
+# This factor sets how hard the asinh stretch compresses a stamp's bright end.
 STRETCH = 8.0
-# a stamp more than 5% blank is dropped, and a centre under 0.6 of the brightest
-# pixel is outshone
+# A stamp more than 5% blank is dropped, and a centre under 0.6 of the brightest
+# pixel is outshone.
 MAX_ZEROS, OUTSHONE = 0.05, 0.6
-# a red point this close to the centre of a detection-band segment is that segment
+# A red point this close to the centre of a detection-band segment is that segment.
 RED_APART = 0.5
-# aperture radii in arcsec
+# This is the detection smoothing width in pixels (FWHM 2 px).
+DETECT_SIGMA = 2 / 2.355
+# These are the aperture radii in arcsec.
 RADII = (0.05, 0.1, 0.25)
 NJY_PER_MJY_SR_ARCSEC2 = 2.350443e-11 * 1e15
 FINE = grid(N)
 GAIA_TAP = (
     "https://gea.esac.esa.int/tap-server/tap",
-    # Heidelberg's copy of DR3, for when ESA's archive is down
+    # Use Heidelberg's copy of DR3 when ESA's archive is down.
     "https://gaia.ari.uni-heidelberg.de/tap",
 )
-# seconds Gaia may go quiet before cut gives up on it
+# cut waits this many seconds for a quiet Gaia server before giving up.
 TIMEOUT_S = 60
-# seconds to wait before each new try, as Gaia turns away fields cut at once (HTTP 429)
+# Wait this many seconds before each retry because Gaia turns away fields cut at
+# once (HTTP 429).
 GAIA_WAITS = (10, 30, 90)
 
 
-class NoData(Exception):  # noqa: N818 it isn't an error for a tile off a mosaic's edge
-    """A field or tile with no sources to find."""
+class NoData(Exception):  # noqa: N818 it is not an error for a tile off a mosaic's edge
+    """Signal a field or tile that has no sources to find."""
 
 
 class PatientSession(requests.Session):
-    """A session that gives up on a stalled server, which pyvo's own never does."""
+    """Give up on a stalled server, which pyvo's own session never does."""
 
     @override
     def request(
         self, method: str, url: Any, *args: Any, **kwargs: Any
     ) -> requests.Response:
-        # read when called, so a test can shorten it
+        # Read TIMEOUT_S when called so a test can shorten it.
         kwargs.setdefault("timeout", TIMEOUT_S)
         return super().request(method, url, *args, **kwargs)
 
@@ -110,7 +121,7 @@ def asinh_to_uint8(
     flux = np.asarray(img, dtype=np.float32)
     flux = np.where(np.isfinite(flux) & (flux != 0), flux, np.float32(0))
     x = np.clip((flux - lo) / (hi - lo + 1e-12), 0.0, 1.0)
-    # rounded, as truncating would put the upper limit itself at 254
+    # Round the result because truncating would put the upper limit itself at 254.
     out: npt.NDArray[np.uint8] = np.rint(
         255.0 * np.arcsinh(asinh_q * x) / np.arcsinh(asinh_q)
     ).astype(np.uint8)
@@ -137,7 +148,7 @@ def wcs_record(wcs: SkyWcs) -> tuple[dict[str, Any], float]:
 
 @dataclass
 class Band:
-    """One band of one field, background-subtracted, with uncovered pixels as NaN."""
+    """Hold one background-subtracted band of a field with uncovered pixels as NaN."""
 
     raw: npt.NDArray[np.float32]
     data: npt.NDArray[np.float32]
@@ -167,7 +178,7 @@ def _read(path: Path, hdu: int | str, box: Box | None) -> tuple[Any, Any]:
     except (KeyError, IndexError) as err:
         msg = f"{path} has no HDU {hdu!r}. Is hdu: {hdu} right in the config?"
         raise SystemExit(msg) from err
-    # moving the reference pixel puts the WCS, distortion included, on the box
+    # Moving the reference pixel puts the WCS, distortion included, on the box.
     header["CRPIX1"] -= x0
     header["CRPIX2"] -= y0
     return raw, header
@@ -189,8 +200,8 @@ def read_band(path: Path, hdu: int | str, box: Box | None = None) -> Band:
             z, MESH, filter_size=3, bkg_estimator=MedianBackground(), mask=off
         )
     except ValueError:
-        # too little of the box has data to fit a sky to, which happens at a tile's
-        # corner, so the band counts as having no data there
+        # Too little of the box has data to fit a sky to, which happens at a
+        # tile's corner, so the band counts as having no data there.
         nan = np.full(raw.shape, np.nan, np.float32)
         return Band(raw, nan, nan, wcs, scale, roll)
     data = np.where(off, np.nan, z - bkg.background).astype(np.float32)
@@ -202,12 +213,32 @@ def _parents(
     parent: npt.NDArray[np.int32],
     labels: npt.NDArray[np.int_],
 ) -> list[int]:
-    # every deblended piece lies inside exactly one segment of the map before deblending
+    # Every deblended piece lies inside exactly one segment of the map before
+    # deblending.
     on = pieces > 0
     pairs = np.unique(pieces[on].astype(np.int64) * (1 << 31) + parent[on])
     keys, values = (pairs >> 31).tolist(), (pairs & ((1 << 31) - 1)).tolist()
     parent_of = dict(zip(keys, values, strict=True))
     return [parent_of[int(lab)] for lab in labels]
+
+
+def _smooth(det: npt.NDArray[np.float32], off: Bools) -> npt.NDArray[np.float32]:
+    # Separable float32 normalised convolution avoids astropy's float64 2D
+    # kernel.
+    num = gaussian_filter(
+        np.where(off, np.float32(0.0), det), DETECT_SIGMA, mode="constant", cval=0.0
+    )
+    den = gaussian_filter(
+        (~off).astype(np.float32), DETECT_SIGMA, mode="constant", cval=0.0
+    )
+    return np.asarray(
+        np.where(
+            den > np.float32(1e-6),
+            num / np.maximum(den, np.float32(1e-6)),
+            np.float32(0.0),
+        ),
+        np.float32,
+    )
 
 
 def detect(
@@ -219,13 +250,12 @@ def detect(
         msg = "The detect band has no data here."
         raise NoData(msg)
     det = np.nan_to_num(band.data)
+    smooth = _smooth(det, off)
     with warnings.catch_warnings():
-        # Each says something handled here: the NaN left where nothing was observed,
-        # which `off` masks, finding nothing, and a deblend falling back to linear.
+        # Each warning covers a case handled here, including NaN where nothing
+        # was observed (masked by `off`), finding nothing, and a deblend falling
+        # back to linear.
         warnings.simplefilter("ignore", AstropyWarning)
-        smooth = convolve(
-            det, Gaussian2DKernel(2 / 2.355), mask=off, normalize_kernel=True
-        )
         seg = detect_sources(
             smooth, s.detect_sigma * band.rms, s.detect_pixels, mask=off
         )
@@ -255,6 +285,118 @@ def detect(
     return t.drop(columns=["x_centroid", "y_centroid"]), seg.data.astype(np.int32)
 
 
+def _same_grid(a: Band, b: Band) -> bool:
+    if a.data.shape != b.data.shape:
+        return False
+    if a.wcs is None or b.wcs is None:
+        return True
+    return bool(
+        np.allclose(a.wcs.wcs.crpix, b.wcs.wcs.crpix)
+        and np.allclose(a.wcs.wcs.crval, b.wcs.wcs.crval)
+        and np.allclose(a.wcs.pixel_scale_matrix, b.wcs.pixel_scale_matrix)
+    )
+
+
+def _align_to_ref(
+    band: Band, ref: Band
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    if _same_grid(band, ref):
+        return band.data, band.rms
+    ny, nx = ref.data.shape
+    corners = ref.wcs.pixel_to_world([0, nx - 1, 0], [0, 0, ny - 1])
+    cx, cy = (np.asarray(v, float) for v in band.wcs.world_to_pixel(corners))
+    gy, gx = np.mgrid[:ny, :nx]
+    coords = [
+        cy[0]
+        + (gx / max(nx - 1, 1)) * (cy[1] - cy[0])
+        + (gy / max(ny - 1, 1)) * (cy[2] - cy[0]),
+        cx[0]
+        + (gx / max(nx - 1, 1)) * (cx[1] - cx[0])
+        + (gy / max(ny - 1, 1)) * (cx[2] - cx[0]),
+    ]
+    data = map_coordinates(band.data, coords, order=1, cval=np.nan)
+    rms = map_coordinates(band.rms, coords, order=1, cval=np.nan)
+    return np.asarray(data, np.float32), np.asarray(rms, np.float32)
+
+
+def chi2_band(
+    bands: dict[str, Band],
+    ref_name: str,
+    *,
+    include: tuple[str, ...] | None = None,
+) -> Band:
+    """Build a signed inverse-variance chi2 detection band on `ref_name`'s grid."""
+    ref = bands[ref_name]
+    names = include if include is not None else tuple(bands)
+    acc = np.zeros(ref.data.shape, np.float64)
+    count = np.zeros(ref.data.shape, np.int32)
+    for name in names:
+        data, rms = _align_to_ref(bands[name], ref)
+        ok = np.isfinite(data) & np.isfinite(rms) & (rms > 0)
+        z = np.where(ok, data / np.maximum(rms, 1e-12), 0.0)
+        # Signed z^2 keeps pure sky noise centred on zero while preserving
+        # 1-band S/N.
+        acc += np.where(ok, np.sign(z) * z * z, 0.0)
+        count += ok.astype(np.int32)
+    chi = np.where(count > 0, np.sign(acc) * np.sqrt(np.abs(acc)), np.nan)
+    # The MAD of signed sqrt(sum sign(z)*z^2) scales as k^(1/4) for k
+    # unit-variance bands.
+    sigma = np.where(count > 0, np.power(np.maximum(count, 1), 0.25), np.nan)
+    arr = np.asarray(chi, np.float32)
+    return Band(arr, arr, np.asarray(sigma, np.float32), ref.wcs, ref.scale, ref.roll)
+
+
+def _novel_mask(
+    extra_t: pd.DataFrame, base_map: npt.NDArray[np.int32], ref: Band
+) -> Bools:
+    x, y = ref.pixels(extra_t.ra.to_numpy(float), extra_t.dec.to_numpy(float))
+    ny, nx = base_map.shape
+    ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
+    inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+    novel = np.zeros(len(extra_t), bool)
+    novel[inside] = base_map[iy[inside], ix[inside]] == 0
+    return novel
+
+
+def _union_miri(
+    base: tuple[pd.DataFrame, npt.NDArray[np.int32]],
+    extra: tuple[pd.DataFrame, npt.NDArray[np.int32]],
+    ref: Band,
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
+    base_t, base_map = base
+    extra_t, extra_map = extra
+    novel = _novel_mask(extra_t, base_map, ref)
+    if not novel.any():
+        return base_t, base_map
+    offset = int(np.max(base_map))
+    kept = extra_t.loc[novel].reset_index(drop=True)
+    out_map = base_map.copy()
+    mask = (out_map == 0) & np.isin(extra_map, kept.label.to_numpy(int))
+    out_map[mask] = extra_map[mask] + offset
+    kept["label"] += offset
+    kept["parent"] += offset
+    return pd.concat([base_t, kept], ignore_index=True), out_map
+
+
+def detect_chi2(
+    bands: dict[str, Band],
+    ref_name: str,
+    *,
+    s: Settings = compact.DEFAULT,
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
+    """Detect on an inverse-variance chi2 stack, unioned with MIRI if present."""
+    stack = chi2_band(bands, ref_name)
+    t, segmap = detect(stack, s=s)
+    miri = tuple(b for b in bands if is_miri(b))
+    if not miri or len(miri) == len(bands):
+        return t, segmap
+    try:
+        extra = detect(chi2_band(bands, ref_name, include=miri), s=s)
+    except NoData:
+        return t, segmap
+    return _union_miri((t, segmap), extra, bands[ref_name])
+
+
 def blank_sky(
     segmap: npt.NDArray[np.int32], band: Band, *, n: int = 2000, clear: float = 0.5
 ) -> tuple[Floats, Floats]:
@@ -271,44 +413,74 @@ def blank_sky(
     return np.asarray(sky.ra.deg, float), np.asarray(sky.dec.deg, float)
 
 
-def _sums(band: Band, xy: Floats, r: float) -> tuple[Floats, Floats, Bools]:
-    # aperture flux, the noise the RMS map predicts for it, and whether it's all covered
+def _prepare(band: Band) -> Prepared:
+    return np.nan_to_num(band.data), np.isnan(band.data).astype(np.float32)
+
+
+def _sums(
+    band: Band, xy: Floats, r: float, *, prepared: Prepared | None = None
+) -> tuple[Floats, Floats, Bools]:
+    # Return aperture flux, the noise the RMS map predicts for it, and whether
+    # it is all covered.
+    clean, off = _prepare(band) if prepared is None else prepared
     ap = CircularAperture(xy, r / band.scale)
-
-    def total(img: npt.NDArray[Any]) -> Floats:
-        return np.asarray(aperture_photometry(img, ap)["aperture_sum"], float)
-
-    noise = np.sqrt(np.maximum(total(band.rms.astype(np.float64) ** 2), 0))
-    # an aperture wholly off this band's image sums to NaN, and NaN > 0 is False
-    bad = ~(total(np.isnan(band.data).astype(np.float32)) == 0)
-    return total(np.nan_to_num(band.data)), noise, bad
+    phot = aperture_photometry(clean, ap, error=band.rms)
+    flux = np.asarray(phot["aperture_sum"], float)
+    noise = np.asarray(phot["aperture_sum_err"], float)
+    # An aperture wholly off this band's image sums to NaN, and NaN > 0 is False.
+    bad = ~(np.asarray(aperture_photometry(off, ap)["aperture_sum"], float) == 0)
+    return flux, noise, bad
 
 
-def noise_factor(band: Band, blank: Floats, r: float) -> float:
+def noise_factor(
+    band: Band, blank: Floats, r: float, *, prepared: Prepared | None = None
+) -> float:
     """Return how much more blank-sky apertures scatter than the RMS map predicts."""
-    # drizzled pixels are correlated, so the map alone understates aperture noise
-    flux, noise, bad = _sums(band, blank, r)
+    # Drizzled pixels are correlated, so the map alone understates aperture noise.
+    flux, noise, bad = _sums(band, blank, r, prepared=prepared)
     ok = ~bad & (noise > 0)
-    # the scatter of one aperture is nothing, which would make every error zero
+    # The scatter of one aperture is nothing, which would make every error zero.
     if ok.sum() <= 1:
         return float("nan")
     spread = 1.4826 * np.median(np.abs(flux[ok] - np.median(flux[ok])))
     return float(spread / np.median(noise[ok]))
 
 
-def photometry(t: pd.DataFrame, band: Band, *, name: str, blank: Floats) -> str:
+def _band_factors(band: Band, blank: Floats, prepared: Prepared) -> dict[float, float]:
+    bxy = np.column_stack(band.pixels(blank[:, 0], blank[:, 1]))
+    return {r: noise_factor(band, bxy, r, prepared=prepared) for r in RADII}
+
+
+def photometry(
+    t: pd.DataFrame,
+    band: Band,
+    *,
+    name: str,
+    blank: Floats | None = None,
+    factors: dict[float, float] | None = None,
+) -> str:
     """Add one band's aperture fluxes and errors to `t`, in nJy."""
     njy = band.scale**2 * NJY_PER_MJY_SR_ARCSEC2
     xy = np.column_stack(band.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float)))
-    bxy = np.column_stack(band.pixels(blank[:, 0], blank[:, 1]))
+    prepared = _prepare(band)
+    if factors is None or not factors:
+        if blank is None:
+            msg = f"photometry needs blank sky or calibrated factors for {name}."
+            raise ValueError(msg)
+        got = _band_factors(band, blank, prepared)
+        if factors is not None:
+            factors.update(got)
+        else:
+            factors = got
     said = []
     for r in RADII:
-        flux, noise, bad = _sums(band, xy, r)
-        factor = noise_factor(band, bxy, r)
+        flux, noise, bad = _sums(band, xy, r, prepared=prepared)
+        factor = factors[r]
         tag = f"{name}_{round(r * 100):02d}"
         t[f"f_{tag}"] = flux * njy
         t[f"e_{tag}"] = factor * noise * njy
-        # with no blank sky in this band to measure noise on, it counts as uncovered
+        # With no blank sky in this band to measure noise on, it counts as
+        # uncovered.
         t["cover"] &= ~bad & np.isfinite(factor)
         said.append(f"{tag} {factor:.2f}")
     return ", ".join(said)
@@ -329,7 +501,8 @@ def render(rgb: Floats) -> npt.NDArray[np.uint8]:
 
 
 def _rgb(colour: list[Band], centre: tuple[float, float], h: float) -> Floats:
-    # the middle band is read on its own grid and the other two mapped onto it
+    # The middle band is read on its own grid, and the other two are mapped onto
+    # it.
     green = colour[1]
     x, y = centre
     corners = green.wcs.pixel_to_world([x, x + h, x], [y, y, y + h])
@@ -354,10 +527,7 @@ def stamps(t: pd.DataFrame, colour: list[Band]) -> tuple[npt.NDArray[np.uint8], 
         if not (h < x < nx - h and h < y < ny - h):
             continue
         rgb = _rgb(colour, (x, y), h)
-        if (
-            np.isfinite(rgb).all()
-            and (rgb[1:] == 0).mean(axis=(1, 2)).max() <= MAX_ZEROS
-        ):
+        if np.isfinite(rgb).all() and (rgb == 0).mean(axis=(1, 2)).max() <= MAX_ZEROS:
             out[i] = render(rgb)
             ok[i] = True
     return out, ok
@@ -373,6 +543,16 @@ def outshone(cut: npt.NDArray[np.uint8]) -> Bools:
     return out
 
 
+def _mosaic_cone(cfg: Config, mosaic: str) -> str:
+    # One Gaia query covers every tile of the mosaic so tiled runs do not hit
+    # TAP 429.
+    h = fits.getheader(cfg.band_path(mosaic, cfg.ref_band()), cfg.hdu)
+    nx, ny = int(h["NAXIS1"]), int(h["NAXIS2"])
+    xs, ys = [0, nx - 1, nx - 1, 0], [0, 0, ny - 1, ny - 1]
+    ra, dec = sky_wcs(h).all_pix2world(xs, ys, 0)
+    return _cone(pd.DataFrame({"ra": ra, "dec": dec}))
+
+
 def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     """Return Gaia DR3 sources to G 21 over the field, cached in the run folder."""
     cols = ["ra", "dec", "phot_g_mean_mag", "classprob_dsc_combmod_star"]
@@ -380,20 +560,27 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({c: [] for c in cols}, dtype=float)
     if cfg.gaia is not True:
         return pd.read_csv(cfg.gaia, usecols=cols)
-    cache = cfg.out / "gaia" / f"{name}.csv"
+    mosaic, tile = split_tile(name)
+    cache = cfg.out / "gaia" / f"{mosaic}.csv"
     if cache.exists():
         return pd.read_csv(cache)
-    where = f"1 = CONTAINS(POINT('ICRS', ra, dec), {_cone(t)})"
+    cone = (
+        _mosaic_cone(cfg, mosaic)
+        if tile is not None and cfg.band_path(mosaic, cfg.ref_band()).is_file()
+        else _cone(t)
+    )
+    where = f"1 = CONTAINS(POINT('ICRS', ra, dec), {cone})"
     src, fields = "gaiadr3.gaia_source", ", ".join(cols)
     q = f"SELECT {fields} FROM {src} WHERE phot_g_mean_mag < 21 AND {where}"  # noqa: S608 only numbers go in
-    got = _query_gaia(q, name)
+    got = _query_gaia(q, mosaic)
     cache.parent.mkdir(parents=True, exist_ok=True)
-    got.to_csv(cache, index=False)
+    with written(cache) as tmp:
+        got.to_csv(tmp, index=False)
     return got
 
 
 def _query_gaia(q: str, name: str) -> pd.DataFrame:
-    """Run a query on each of GAIA_TAP in turn, retrying after each of GAIA_WAITS."""
+    """Run a query on each of GAIA_TAP in turn and retry after each of GAIA_WAITS."""
     errors: list[Exception] = []
     for wait in (0, *GAIA_WAITS):
         time.sleep(wait)
@@ -419,7 +606,7 @@ def _cone(t: pd.DataFrame) -> str:
     # Every copy of Gaia indexes a cone, while a range of RA scans the whole table.
     # Its 0.075 deg margin takes in all of a box 0.05 deg past the sources, corners too.
     ra, dec = t.ra.to_numpy(float), t.dec.to_numpy(float)
-    # measured from the first source, so a field across RA 0 stays one piece
+    # Measure from the first source so a field across RA 0 stays one piece.
     ra = ra[0] + (ra - ra[0] + 180) % 360 - 180
     ra0, dec0 = ((ra.min() + ra.max()) / 2) % 360, (dec.min() + dec.max()) / 2
     half = np.ptp(ra) / 2 * np.cos(np.radians(dec0)), np.ptp(dec) / 2
@@ -430,11 +617,13 @@ def describe(out: Path, band: Band, filters: tuple[str, ...]) -> None:
     """Write a preview of the field and field.json, which `view` shows."""
     h, w = band.data.shape
     step = max(1, int(np.ceil(max(h, w) / 2048)))
-    # top row first, so the preview is the right way up like the stamps in the viewer
+    # Put the top row first so the preview is the right way up like the stamps
+    # in the viewer.
     ys, xs = np.arange(0, h, step)[::-1], np.arange(0, w, step)
     small = band.data[np.ix_(ys, xs)]
     lo, hi = np.nanpercentile(small, [50, 99.5])
-    Image.fromarray(asinh_to_uint8(small, float(lo), float(hi))).save(out / "field.png")
+    with written(out / "field.png") as tmp:
+        Image.fromarray(asinh_to_uint8(small, float(lo), float(hi))).save(tmp)
     cards, scale = wcs_record(band.wcs)
     meta = {
         "shape": [h, w],
@@ -442,28 +631,32 @@ def describe(out: Path, band: Band, filters: tuple[str, ...]) -> None:
         "wcs": cards,
         "pixel_scale_arcsec": scale,
     }
-    (out / "field.json").write_text(json.dumps(meta), encoding="utf-8")
+    with written(out / "field.json") as tmp:
+        tmp.write_text(json.dumps(meta), encoding="utf-8")
 
 
 @dataclass
 class Measured:
-    """One field's segments, measured in every band, and what they were found in."""
+    """Hold one field's segments measured in every band and what they were found in."""
 
     seg: pd.DataFrame
     segmap: npt.NDArray[np.int32]
     bands: dict[str, Band]
     noise: list[str]
     strong: npt.NDArray[np.bool_]
-    # pixel centres of the strong segments
+    # These are the pixel centres of the strong segments.
     centres: Floats
     core: Box | None = None
     origin: tuple[int, int] = (0, 0)
+    all_seg: pd.DataFrame | None = None
+    factors: dict[str, dict[float, float]] | None = None
 
 
 def _own(
     t: pd.DataFrame, det: Band, *, core: Box | None, origin: tuple[int, int]
 ) -> Bools:
-    # a tile keeps only what's centred in its own square, so neighbours never share one
+    # A tile keeps only what is centred in its own square so neighbours never
+    # share one.
     if core is None:
         return np.ones(len(t), bool)
     x, y = det.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
@@ -475,7 +668,7 @@ def _boxes(cfg: Config, name: str) -> dict[str, Box]:
     try:
         return cfg.boxes(name) or {}
     except (KeyError, IndexError) as err:
-        path = cfg.band_path(name, cfg.detect)
+        path = cfg.band_path(name, cfg.ref_band())
         msg = f"{path} has no HDU {cfg.hdu!r}. Is hdu: {cfg.hdu} right in the config?"
         raise SystemExit(msg) from err
 
@@ -484,12 +677,32 @@ def strong_segments(
     seg: pd.DataFrame, segmap: npt.NDArray[np.int32], det: Band, *, s: Settings
 ) -> tuple[Bools, Floats]:
     """Return which labels reach S/N 10 and those segments' pixel centres."""
-    # by label, before a tile drops what isn't its own, as a neighbour may own one
+    # Index by label before a tile drops what is not its own because a neighbour
+    # may own one.
     strong = np.zeros(int(np.max(segmap)) + 1, dtype=np.bool_)
     bright = seg.sn.to_numpy(float) >= s.compact_sn
     strong[seg.label.to_numpy(int)[bright]] = True
     ra, dec = seg.ra.to_numpy(float)[bright], seg.dec.to_numpy(float)[bright]
     return strong, np.column_stack(det.pixels(ra, dec))
+
+
+def _measure_bands(
+    cfg: Config, seg: pd.DataFrame, bands: dict[str, Band], *, blank: Floats
+) -> tuple[list[str], dict[str, dict[float, float]]]:
+    factors: dict[str, dict[float, float]] = {b: {} for b in cfg.bands}
+    noise = [
+        photometry(seg, bands[b], name=b, blank=blank, factors=factors[b])
+        for b in cfg.bands
+    ]
+    return noise, factors
+
+
+def _run_detect(
+    cfg: Config, bands: dict[str, Band]
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
+    if cfg.detect == CHI2_DETECT:
+        return detect_chi2(bands, cfg.ref_band(), s=cfg.settings)
+    return detect(bands[cfg.detect], s=cfg.settings)
 
 
 def measure(cfg: Config, name: str) -> Measured:
@@ -498,56 +711,116 @@ def measure(cfg: Config, name: str) -> Measured:
     bands = {
         b: read_band(cfg.band_path(name, b), cfg.hdu, boxes.get(b)) for b in cfg.bands
     }
-    seg, segmap = detect(bands[cfg.detect], s=cfg.settings)
-    strong, centres = strong_segments(seg, segmap, bands[cfg.detect], s=cfg.settings)
+    all_seg, segmap = _run_detect(cfg, bands)
+    strong, centres = strong_segments(
+        all_seg, segmap, bands[cfg.ref_band()], s=cfg.settings
+    )
     core = cfg.core(name)
-    origin = (boxes[cfg.detect][0], boxes[cfg.detect][2]) if boxes else (0, 0)
-    own = _own(seg, bands[cfg.detect], core=core, origin=origin)
-    seg = seg.loc[own].reset_index(drop=True)
-    if seg.empty:
+    origin = (boxes[cfg.ref_band()][0], boxes[cfg.ref_band()][2]) if boxes else (0, 0)
+    own = _own(all_seg, bands[cfg.ref_band()], core=core, origin=origin)
+    if not own.any():
         msg = "Every source here is centred in a neighbouring tile."
         raise NoData(msg)
-    blank = np.column_stack(blank_sky(segmap, bands[cfg.detect]))
-    seg["cover"] = True
-    seg["field"] = name
-    noise = [photometry(seg, bands[b], name=b, blank=blank) for b in cfg.bands]
-    return Measured(seg, segmap, bands, noise, strong, centres, core, origin)
+    all_seg["cover"] = True
+    all_seg["field"] = name
+    noise, factors = _measure_bands(
+        cfg,
+        all_seg,
+        bands,
+        blank=np.column_stack(blank_sky(segmap, bands[cfg.ref_band()])),
+    )
+    return Measured(
+        all_seg.loc[own].reset_index(drop=True),
+        segmap,
+        bands,
+        noise,
+        strong,
+        centres,
+        core,
+        origin,
+        all_seg,
+        factors,
+    )
 
 
 def _on_strong(t: pd.DataFrame, det: Band, m: Measured) -> tuple[Bools, Bools]:
-    # whether each source is on a strong segment, and clear of all their centres
+    # Return whether each source lies on a strong segment and whether it sits
+    # clear of all their centres.
     x, y = det.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
     ny, nx = m.segmap.shape
-    ix = np.clip(np.rint(x).astype(int), 0, nx - 1)
-    iy = np.clip(np.rint(y).astype(int), 0, ny - 1)
-    apart = np.asarray(cKDTree(m.centres).query(np.c_[x, y])[0] * det.scale > RED_APART)
-    return m.strong[m.segmap[iy, ix]], apart
+    ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
+    inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+    on = np.zeros(len(t), bool)
+    on[inside] = m.strong[m.segmap[iy[inside], ix[inside]]]
+    apart = (
+        np.asarray(cKDTree(m.centres).query(np.c_[x, y])[0] * det.scale > RED_APART)
+        if len(m.centres)
+        else np.ones(len(t), bool)
+    )
+    return on, apart
 
 
 def red_only(cfg: Config, name: str, m: Measured) -> pd.DataFrame:
-    """Return F444W's segments that the detection band hasn't found already.
+    """Return F444W's segments that the detection band has not found already.
 
-    One on a detection-band segment of S/N 10 counts as found, unless it's a point well
-    clear of every such segment's centre, as a star in a bright galaxy's outskirts is
-    merged into the galaxy's segment.
+    A segment on a detection-band segment of S/N 10 counts as found unless it is
+    a point well clear of every such segment's centre, because a star in a bright
+    galaxy's outskirts is merged into the galaxy's segment.
+
+    Returns:
+        Measured F444W-only segments with labels offset past `compact.OFFSET`.
+
+    Raises:
+        ValueError: If detection-band segment labels reach `compact.OFFSET`.
     """
-    red = m.bands[cfg.settings.compact_bands[-1]]
+    red_name = cfg.settings.compact_bands[-1]
+    if cfg.detect == red_name:
+        return m.seg.iloc[:0].copy()
+    existing = m.all_seg if m.all_seg is not None else m.seg
+    if not existing.empty and int(existing.label.max()) >= compact.OFFSET:
+        msg = f"{name}: detection labels reach {compact.OFFSET}."
+        raise ValueError(msg)
+    red = m.bands[red_name]
     t, redmap = detect(red, s=cfg.settings)
-    det = m.bands[cfg.detect]
+    det = m.bands[cfg.ref_band()]
     on, apart = _on_strong(t, det, m)
     keep = (~on | apart) & _own(t, det, core=m.core, origin=m.origin)
     t = pd.DataFrame(t.loc[keep].reset_index(drop=True))
+    if t.empty:
+        return m.seg.iloc[:0].copy()
     on = on[keep]
     t["label"] += compact.OFFSET
     t["parent"] += compact.OFFSET
     t["cover"] = True
     t["field"] = name
-    blank = np.column_stack(blank_sky(redmap, red))
+    blank = None if m.factors is not None else np.column_stack(blank_sky(redmap, red))
     for b in cfg.bands:
-        photometry(t, m.bands[b], name=b, blank=blank)
+        photometry(
+            t,
+            m.bands[b],
+            name=b,
+            blank=blank,
+            factors=None if m.factors is None else m.factors[b],
+        )
     return pd.DataFrame(
         t.loc[~on | compact.red_point(t, s=cfg.settings)].reset_index(drop=True)
     )
+
+
+def _margin_big(m: Measured, s: Settings) -> pd.DataFrame:
+    # Return stamped-size segments in the tile's overlap margin so boundary
+    # pieces see their parents.
+    if m.core is None or m.all_seg is None:
+        return m.seg.iloc[:0].copy()
+    margin = m.all_seg.loc[~m.all_seg.label.isin(set(m.seg.label))]
+    big = (
+        (margin.area >= s.stamp_area)
+        & (margin.sn > s.stamp_sn)
+        & (margin.a_arcsec > s.stamp_a)
+    )
+    out = margin.loc[big.to_numpy()].reset_index(drop=True)
+    out["half"] = np.maximum(MIN_HALF, HALF_PER_A * out.a_arcsec)
+    return out
 
 
 def cut_objects(
@@ -563,19 +836,27 @@ def cut_objects(
     t["half"] = np.maximum(MIN_HALF, HALF_PER_A * t.a_arcsec)
     cut, ok = stamps(t, [bands[b] for b in cfg.colour])
     t, cut = t.loc[ok].reset_index(drop=True), cut[ok]
-    # Gaia covers where the objects are, or every segment when none has a stamp
-    gaia = gaia_stars(cfg, name, t if len(t) else seg)
-    flags(t, bands, cfg=cfg, gaia=gaia, lone=lone)
+    all_seg = m.all_seg if m.all_seg is not None else seg
+    gaia = gaia_stars(cfg, name, all_seg)
+    extra = _margin_big(m, s)
+    extra = extra.loc[extra.parent.isin(set(t.parent))]
+    both = pd.concat([t, extra], ignore_index=True) if len(extra) else t
+    flags(both, bands, cfg=cfg, gaia=gaia, lone=lone)
+    t = both.iloc[: len(t)].reset_index(drop=True) if len(extra) else both
     t["flag_outshone"] = outshone(cut)
+    t["flags_version"] = OBJECT_VERSION
     out = cfg.out / "fields" / name
-    seg.to_csv(out / "segments.csv", index=False)
-    t.to_csv(out / "objects.csv", index=False)
-    (out / "noise.json").write_text(json.dumps(m.noise), encoding="utf-8")
+    with written(out / "segments.csv") as tmp:
+        seg.to_csv(tmp, index=False)
+    with written(out / "objects.csv") as tmp:
+        t.to_csv(tmp, index=False)
+    with written(out / "noise.json") as tmp:
+        tmp.write_text(json.dumps(m.noise), encoding="utf-8")
     describe(out, bands[cfg.colour[1]], cfg.colour)
-    # embeddings of the stamps these replace would be paired with the wrong objects
+    # Embeddings of the stamps these replace would be paired with the wrong objects.
     for old in out.glob("embeddings*.npy"):
         old.unlink()
-    # last, as a field with stamps.npy counts as cut
+    # Write stamps.npy last because a field with stamps.npy counts as cut.
     with written(out / "stamps.npy") as tmp:
         np.save(tmp, cut)
     return t
@@ -592,10 +873,22 @@ def cut_compact(
     small = small.loc[compact.is_candidate(small, s=cfg.settings)].reset_index(
         drop=True
     )
-    gaia = gaia_stars(cfg, name, objects if len(objects) else m.seg)
-    compact.compact_flags(
-        small, m.bands, cfg=cfg, objects=objects, segments=m.seg, gaia=gaia, lone=lone
+    all_seg = m.all_seg if m.all_seg is not None else m.seg
+    gaia = gaia_stars(cfg, name, all_seg)
+    margin = _margin_big(m, cfg.settings)
+    all_objects = (
+        pd.concat([objects, margin], ignore_index=True) if len(margin) else objects
     )
+    compact.compact_flags(
+        small,
+        m.bands,
+        cfg=cfg,
+        objects=all_objects,
+        segments=all_seg,
+        gaia=gaia,
+        lone=lone,
+    )
+    small["flags_version"] = COMPACT_VERSION
     with written(cfg.out / "fields" / name / compact.LIST) as tmp:
         small.to_csv(tmp, index=False)
     return small
@@ -607,7 +900,7 @@ def _unflagged(t: pd.DataFrame, s: Settings) -> int:
 
 def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
     """Detect, measure, flag and cut one field into the run folder."""
-    # a field already cut keeps its stamps, so its embeddings stay good
+    # A field already cut keeps its stamps, so its embeddings stay good.
     out = cfg.out / "fields" / name
     try:
         m = measure(cfg, name)
@@ -619,6 +912,8 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
         (out / EMPTY).touch()
         return f"{name}: left out at the mosaic's edge. {err}"
     out.mkdir(parents=True, exist_ok=True)
+    # A square left out on an earlier cut counts again once it measures.
+    (out / EMPTY).unlink(missing_ok=True)
     lone = blobs(m.bands, cfg.bands)
     if redo or not (out / "stamps.npy").exists():
         t = cut_objects(cfg, name, m, lone=lone)
@@ -633,7 +928,7 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
 
 
 def _pixels(cfg: Config, name: str) -> int:
-    # a mosaic that can't be read fails as its own field once it's cut
+    # A mosaic that cannot be read fails as its own field once it is cut.
     try:
         return cfg.pixels(name)
     except (OSError, KeyError, IndexError):
@@ -641,7 +936,7 @@ def _pixels(cfg: Config, name: str) -> int:
 
 
 def fitting_workers(cfg: Config, names: list[str]) -> int:
-    """Return how many fields to cut at once, a core in four and half the memory."""
+    """Return how many fields to cut at once with a core in four and half memory."""
     if len(names) <= 1:
         return 1
     need = BYTES_PER_PIXEL * max(1, *(_pixels(cfg, n) for n in names))
@@ -649,16 +944,32 @@ def fitting_workers(cfg: Config, names: list[str]) -> int:
     return max(1, min(len(names), (os.cpu_count() or 1) // 4, fit))
 
 
+def _watch_parent() -> None:
+    """Exit if the parent dies.
+
+    Windows leaves pool workers behind on hard kills.
+    """
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch() -> None:
+        wait_sentinels([parent.sentinel])
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main(cfg: Config, argv: list[str]) -> int:
-    """Cut every field that hasn't been cut yet."""
+    """Cut every field that has not been cut yet."""
     p = argparse.ArgumentParser(prog="jwst-peculiar cut CONFIG")
     p.add_argument("--redo", action="store_true", help="cut fields already cut again")
     p.add_argument(
         "--workers",
         type=int,
         default=0,
-        help="fields to cut at once, each needing the memory check gives,"
-        " by default as many as fit in half this machine's memory",
+        help="fields to cut at once (each needs the memory check gives, and the"
+        " default is as many as fit in half this machine's memory)",
     )
     a = p.parse_args(argv)
     want = ["stamps.npy", compact.LIST] if compact.has_bands(cfg) else ["stamps.npy"]
@@ -679,7 +990,7 @@ def main(cfg: Config, argv: list[str]) -> int:
             print(job(), flush=True)
         except SystemExit as err:
             failed.append(f"{name}: {err}")
-        except Exception as err:  # noqa: BLE001 it's printed whole and named at the end
+        except Exception as err:  # noqa: BLE001 printed whole and named at the end
             traceback.print_exception(err)
             failed.append(f"{name}: {err}")
 
@@ -688,7 +999,7 @@ def main(cfg: Config, argv: list[str]) -> int:
             said(name, partial(cut_field, cfg, name, redo=a.redo))
     else:
         print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
-        with ProcessPoolExecutor(workers) as pool:
+        with ProcessPoolExecutor(workers, initializer=_watch_parent) as pool:
             jobs = {
                 pool.submit(cut_field, cfg, name, redo=a.redo): name for name in waiting
             }

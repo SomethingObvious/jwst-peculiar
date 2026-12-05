@@ -2,7 +2,9 @@ import type { WcsCards } from './wcs';
 
 export interface RunInfo {
   name: string;
-  /** What verdicts are filed under when `--name` gave the list a name for show. */
+  /**
+   * This is what verdicts are filed under when `--name` gave the list a name for show.
+   */
   id?: string;
   created: string;
 }
@@ -12,14 +14,14 @@ export interface MosaicInfo {
   preview: string;
   filters: string[];
   pixel_scale_arcsec: number;
-  /** Left out when the mosaic's header has no celestial WCS. */
+  /** This is left out when the mosaic's header has no celestial WCS. */
   wcs?: WcsCards;
 }
 
 export interface TileInfo {
   key: string;
   rank: number;
-  /** Null when the object had nothing left to compare against. */
+  /** This is null when the object had nothing left to compare against. */
   score: number | null;
   mosaic: string;
   x0: number;
@@ -27,6 +29,10 @@ export interface TileInfo {
   size: number;
   ra: number;
   dec: number;
+  /** This comes from the list's description column, when it has one. */
+  description?: string;
+  /** This is true for a 2x2 four-panel compact tile, where each panel spans `size`. */
+  compact?: boolean;
 }
 
 export interface Bundle {
@@ -74,7 +80,10 @@ export function tileId(index: number): string {
   return String(index).padStart(6, '0');
 }
 
-/** Drops the program and visit tokens and puts the observation last, so the instrument and filter read first. */
+/**
+ * This drops the program and visit tokens and puts the observation last, so the
+ * instrument and filter read first.
+ */
 export function shortMosaic(name: string): string {
   const parts = name.split(/[-_]/u).filter((t) => !/^(?:jw\d+|t\d+|clear)$/iu.test(t));
   const obs = parts.filter((t) => /^o\d+$/iu.test(t));

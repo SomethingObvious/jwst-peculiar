@@ -19,10 +19,11 @@
     onselect: (index: number) => void;
   } = $props();
 
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a cache, the loaded counter drives redraws
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This is a cache, and the loaded counter drives redraws.
   const images = new Map<string, HTMLImageElement>();
   let loaded = $state(0);
-  // By mosaic, so moving to another mosaic doesn't carry the message along.
+  // Failures are tracked by mosaic, so moving to another mosaic does not carry the
+  // message along.
   const failed = new SvelteSet<string>();
   let canvas: HTMLCanvasElement | undefined = $state();
   let width = $state(316);
@@ -66,22 +67,35 @@
     return img.complete && img.naturalWidth ? img : null;
   }
 
+  const palette = $derived.by(() => {
+    track(theme);
+    const css = getComputedStyle(document.documentElement);
+    const v = (k: string) => css.getPropertyValue(k).trim();
+    return {
+      ground: v('--ground-sunk'),
+      anno: v('--anno'),
+      chalk: v('--chalk'),
+    };
+  });
+
   $effect(() => {
-    track(loaded, theme);
+    track(loaded);
     if (!canvas || !mosaic || !tile) {
       return;
     }
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    const bw = Math.round(width * dpr);
+    const bh = Math.round(height * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       return;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const css = getComputedStyle(document.documentElement);
-    const v = (k: string) => css.getPropertyValue(k).trim();
-    ctx.fillStyle = v('--ground-sunk');
+    ctx.fillStyle = palette.ground;
     ctx.fillRect(0, 0, width, height);
     const img = image(tile.mosaic);
     if (img) {
@@ -93,7 +107,7 @@
       ctx.filter = 'none';
       ctx.globalAlpha = 1;
     }
-    ctx.fillStyle = v('--anno');
+    ctx.fillStyle = palette.anno;
     ctx.globalAlpha = 0.85;
     for (const i of dots) {
       const t = bundle.tiles[i];
@@ -103,8 +117,8 @@
     }
     ctx.globalAlpha = 1;
     const s = tile.size * scale;
-    // in chalk, so this object's box stands apart from the dots
-    ctx.strokeStyle = v('--chalk');
+    // The stroke uses chalk, so this object's box stands apart from the dots.
+    ctx.strokeStyle = palette.chalk;
     ctx.lineWidth = 1.5;
     ctx.strokeRect(px(tile) - s / 2 + 0.5, py(tile) - s / 2 + 0.5, s, s);
   });
@@ -136,7 +150,8 @@
 </script>
 
 <div class="locator" bind:clientWidth={width}>
-  <!-- The keyboard reaches the same objects through the index, so the map is a pointer shortcut. -->
+  <!-- The keyboard reaches the same objects through the index, so the map is a pointer
+  shortcut. -->
   <canvas
     bind:this={canvas}
     style:height="{height}px"

@@ -1,8 +1,9 @@
-"""The artefact tests on stamped objects, each a `flag_*` column."""
+"""Define the artefact tests on stamped objects, each stored as a `flag_*` column."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, overload
 import warnings
 
 import numpy as np
@@ -22,19 +23,92 @@ if TYPE_CHECKING:
 
 PEAK_SIG, FLOOR_SIG, CONTRAST, RING, BOX = 10.0, 4.0, 20.0, 0.25, 0.1
 BRIGHT, SELF_R, DETECTED, MIN_BANDS = 0.1, 0.3, 3.0, 2
-STAR_PROB = 0.5  # Gaia's own threshold on its star probability
-# Measured on 1,921 Gaia star visits in COSMOS-Web, in F277W.
+STAR_PROB = 0.5  # Gaia uses this threshold on its star probability.
+# These values were measured on 1,921 Gaia star visits in COSMOS-Web in F277W.
 SPIKE_L0, SPIKE_SLOPE, SPIKE_WIDTH = 4.70, 0.215, 0.15
-# a partner in a major merger is within 4 to 1 of the larger galaxy, and anything
-# fainter in its stamp is taken as a piece of it
+# A partner in a major merger is within 4 to 1 of the larger galaxy, and anything
+# fainter in its stamp is treated as a piece of it.
 FAINTER = 4.0
-# half the 5-pixel box a star's brightness is read in
+# This is half the 5-pixel box used to measure a star's brightness.
 HALF_BOX = 2
 HALO_R0, HALO_SLOPE = 2.30, 0.073
+# A source aperture counts as sitting on an edge when its uncovered pixel fraction
+# exceeds this threshold.
+APERTURE_BAD_MAX = 0.05
+
+
+def _bad_fraction(
+    raw: npt.NDArray[np.float32], xy: tuple[float, float], r: float
+) -> float:
+    rad = max(float(r), 0.5)
+    gy, gx = np.mgrid[
+        math.floor(xy[1] - rad) : math.ceil(xy[1] + rad) + 1,
+        math.floor(xy[0] - rad) : math.ceil(xy[0] + rad) + 1,
+    ]
+    inside = (gx - xy[0]) ** 2 + (gy - xy[1]) ** 2 <= rad**2
+    if not inside.any():
+        ix, iy = round(xy[0]), round(xy[1])
+        ok = 0 <= ix < raw.shape[1] and 0 <= iy < raw.shape[0]
+        return 0.0 if ok and np.isfinite(raw[iy, ix]) and raw[iy, ix] != 0 else 1.0
+    ixs, iys = gx[inside], gy[inside]
+    ok = (ixs >= 0) & (ixs < raw.shape[1]) & (iys >= 0) & (iys < raw.shape[0])
+    bad = int((~ok).sum())
+    if ok.any():
+        vals = raw[iys[ok], ixs[ok]]
+        bad += int((~np.isfinite(vals) | (vals == 0)).sum())
+    return bad / int(inside.sum())
+
+
+@overload
+def aperture_edge(
+    band: Band,
+    x: float,
+    y: float,
+    radius_px: float,
+    *,
+    max_bad_frac: float = APERTURE_BAD_MAX,
+) -> bool: ...
+
+
+@overload
+def aperture_edge(
+    band: Band,
+    x: Floats,
+    y: Floats,
+    radius_px: float | Floats,
+    *,
+    max_bad_frac: float = APERTURE_BAD_MAX,
+) -> Bools: ...
+
+
+def aperture_edge(  # noqa: PLR0917 public (band, x, y, radius_px) helper signature
+    band: Band,
+    x: float | Floats,
+    y: float | Floats,
+    radius_px: float | Floats,
+    *,
+    max_bad_frac: float = APERTURE_BAD_MAX,
+) -> bool | Bools:
+    """Return whether a source aperture has too many zero or NaN pixels in `band`."""
+    if np.ndim(x) == 0 and np.ndim(y) == 0:
+        return (
+            _bad_fraction(band.raw, (float(x), float(y)), float(radius_px))
+            > max_bad_frac
+        )
+    xs = np.asarray(x, float).ravel()
+    ys = np.asarray(y, float).ravel()
+    rs = np.broadcast_to(np.asarray(radius_px, float), xs.shape)
+    return np.array(
+        [
+            _bad_fraction(band.raw, (float(xi), float(yi)), float(ri)) > max_bad_frac
+            for xi, yi, ri in zip(xs, ys, rs, strict=True)
+        ],
+        dtype=bool,
+    )
 
 
 def grid(n: int) -> Grid:
-    """Return an n by n grid over a stamp, from -1 to 1 on both axes."""
+    """Return an n-by-n grid over a stamp from -1 to 1 on both axes."""
     g = np.linspace(-1, 1, n)
     gx, gy = np.meshgrid(g, g)
     return gx, gy
@@ -53,12 +127,12 @@ def stamp_pixels(band: Band, corners: SkyCoords, grid: Grid) -> list[Floats]:
 
 
 def mid_sky(t: pd.DataFrame) -> tuple[float, float]:
-    """Return the RA and Dec to project `t` around, any at all when it's empty."""
+    """Return the RA and Dec to project `t` around, or any pair when `t` is empty."""
     ra = np.radians(t.ra.to_numpy(float))
     ra = ra[np.isfinite(ra)]
     if not len(ra):
         return 0.0, 0.0
-    # a circular mean, so a field across RA 0 has its middle near 0 and not 180
+    # Use a circular mean so a field across RA 0 has its middle near 0 instead of 180.
     ra0 = np.degrees(np.arctan2(np.sin(ra).mean(), np.cos(ra).mean())) % 360
     return float(ra0), float(t.dec.median())
 
@@ -78,20 +152,25 @@ def sky_xy(
 
 
 def _ring_median(band: Band, x: Floats, y: Floats) -> Floats:
-    # the median of 24 points on a circle 0.25" out, read bilinearly
+    # Sample 24 points bilinearly on a circle 0.25" out and take their median.
     r = RING / band.scale
     a = np.linspace(0, 2 * np.pi, 24, endpoint=False)
     rx, ry = x[:, None] + r * np.cos(a), y[:, None] + r * np.sin(a)
     v = map_coordinates(band.data, [ry.ravel(), rx.ravel()], order=1, cval=np.nan)
     with warnings.catch_warnings():
-        # a ring wholly off the data is NaN, and NaN passes no peak test
+        # A ring wholly off the data gives NaN, and NaN passes no peak test.
         warnings.simplefilter("ignore", RuntimeWarning)
         return np.asarray(np.nanmedian(v.reshape(rx.shape), axis=1), float)
 
 
 def _peaks(band: Band) -> tuple[Floats, Floats, Floats]:
     z = np.nan_to_num(band.data)
-    yy, xx = np.nonzero((z >= PEAK_SIG * band.rms) & (z == maximum_filter(z, size=3)))
+    yy, xx = np.nonzero(
+        (band.rms > 0)
+        & (z > 0)
+        & (z >= PEAK_SIG * band.rms)
+        & (z == maximum_filter(z, size=3))
+    )
     x, y = xx.astype(float), yy.astype(float)
     exc = z[yy, xx] - _ring_median(band, x, y)
     keep = exc >= PEAK_SIG * band.rms[yy, xx]
@@ -99,8 +178,9 @@ def _peaks(band: Band) -> tuple[Floats, Floats, Floats]:
 
 
 def box_max(band: Band, ix: npt.NDArray[np.int_], iy: npt.NDArray[np.int_]) -> Floats:
-    """Return the brightest pixel within 0.1" of each pixel position, gaps left out."""
-    # read around each position, as filtering the whole band took most of blobs' time
+    """Return the brightest pixel within 0.1" of each position, with gaps excluded."""
+    # Read around each position because filtering the whole band took most of blobs'
+    # time.
     ny, nx = band.data.shape
     d = np.arange(-(h := int(np.ceil(BOX / band.scale))), h + 1)
     rows = np.clip(iy[:, None, None] + d[:, None], 0, ny - 1)
@@ -110,13 +190,14 @@ def box_max(band: Band, ix: npt.NDArray[np.int_], iy: npt.NDArray[np.int_]) -> F
 
 
 def _rises(band: Band, ra: Floats, dec: Floats) -> tuple[Floats, Floats]:
-    # the brightest pixel within 0.1" of each position over its ring, and the RMS there
+    # Compute the brightest pixel within 0.1" of each position above its ring and the
+    # RMS there.
     x, y = band.pixels(ra, dec)
     ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
     ny, nx = band.data.shape
     ok = (ix >= 0) & (iy >= 0) & (ix < nx) & (iy < ny)
     ok[ok] = np.isfinite(band.data[iy[ok], ix[ok]])
-    rise, rms = np.full(len(x), np.inf), np.ones(len(x))
+    rise, rms = np.full(len(x), np.nan), np.ones(len(x))
     k = np.flatnonzero(ok)
     if len(k):
         rise[k] = box_max(band, ix[k], iy[k]) - _ring_median(band, x[k], y[k])
@@ -128,24 +209,27 @@ def _lone_peaks(bands: dict[str, Band], name: str) -> pd.DataFrame:
     x, y, exc = _peaks(bands[name])
     sky = bands[name].wcs.pixel_to_world(x, y)
     ra, dec = np.asarray(sky.ra.deg, float), np.asarray(sky.dec.deg, float)
-    lone = np.ones(len(x), bool)
+    lone, covered = np.ones(len(x), bool), np.zeros(len(x), int)
     for other, band in bands.items():
         if other != name:
             rise, rms = _rises(band, ra, dec)
-            lone &= rise < np.maximum(FLOOR_SIG * rms, exc / CONTRAST)
+            # An uncovered band gives NaN and should neither confirm nor veto a peak.
+            has = np.isfinite(rise)
+            covered += has
+            lone &= ~has | (rise < np.maximum(FLOOR_SIG * rms, exc / CONTRAST))
+    lone &= covered >= 1
     peak = np.nan_to_num(bands[name].data)[y.astype(int), x.astype(int)]
-    found = pd.DataFrame({"band": name, "ra": ra, "dec": dec, "peak": peak})
-    return found.loc[lone]
+    return pd.DataFrame({"band": name, "ra": ra, "dec": dec, "peak": peak}).loc[lone]
 
 
 def blobs(bands: dict[str, Band], colour: tuple[str, ...]) -> pd.DataFrame:
     """Find peaks 10 sigma over a ring 0.25" out in one band that no other band has."""
-    # NIRCam's PSF peaks differ by 8 at most, so a real source shows at a twentieth
+    # NIRCam's PSF peaks differ by 8 at most, so a real source shows at a twentieth.
     return pd.concat([_lone_peaks(bands, b) for b in colour], ignore_index=True)
 
 
 class StampBoxes:
-    """The objects' stamp squares on the middle colour band's pixel grid."""
+    """Represent the objects' stamp squares on the middle colour band's pixel grid."""
 
     def __init__(self, t: pd.DataFrame, grid: Band) -> None:
         """Place every object's stamp on `grid`."""
@@ -206,7 +290,8 @@ def halo(g: Floats) -> Floats:
 def _touches(
     d: Floats, sizes: Grid, *, pad: float, axes: Floats | None, square: bool
 ) -> bool:
-    # d is each nearby star's offset to the object, axes the spikes' unit vectors
+    # `d` is each nearby star's offset to the object, and `axes` holds the spikes' unit
+    # vectors.
     length, radius = sizes
     if (np.hypot(*d.T) < radius + pad).any():
         return True
@@ -223,18 +308,29 @@ def on_spikes(
     t: pd.DataFrame, gaia: pd.DataFrame, *, roll: float | None, square: bool = True
 ) -> Bools:
     """Say which stamps touch a Gaia star's six spikes or its halo."""
-    # without a roll angle only halos count, and with `square` off `half` is a radius
+    # Without a roll angle only halos count, and with `square` off `half` is a radius.
     hit = np.zeros(len(t), bool)
-    star = gaia.loc[gaia.classprob_dsc_combmod_star.to_numpy(float) > STAR_PROB]
+    ok = np.isfinite(gaia[["ra", "dec", "phot_g_mean_mag"]].to_numpy(float)).all(
+        axis=1
+    ) & (gaia.classprob_dsc_combmod_star.to_numpy(float) > STAR_PROB)
+    star = gaia.loc[ok]
     if not len(star) or not len(t):
         return hit
     mid = mid_sky(t)
     sxy, oxy = sky_xy(star.ra, star.dec, mid), sky_xy(t.ra, t.dec, mid)
     mag = star.phot_g_mean_mag.to_numpy(float)
-    th = None if roll is None else np.radians(roll + np.arange(0, 360, 60))
-    axes = None if th is None else np.c_[np.sin(th), np.cos(th)]
+    axes = (
+        None
+        if roll is None
+        else np.c_[
+            np.sin(np.radians(roll + np.arange(0, 360, 60))),
+            np.cos(np.radians(roll + np.arange(0, 360, 60))),
+        ]
+    )
     pad = t.half.to_numpy(float)
-    near = cKDTree(sxy).query_ball_point(oxy, np.max(reach(mag)) + pad * np.sqrt(2))
+    near = cKDTree(sxy).query_ball_point(
+        oxy, float(np.max(np.maximum(reach(mag), halo(mag)))) + pad * np.sqrt(2)
+    )
     for i, h in enumerate(near):
         if h:
             sizes = (reach(mag[h]), halo(mag[h]))
@@ -248,20 +344,22 @@ def merged(t: pd.DataFrame, bad: Bools) -> Bools:
     """Say which deblended pieces sit in the stamp of their parent's brightest piece."""
     out = np.zeros(len(t), bool)
     x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
-    for _, g in t.loc[~bad].groupby("parent"):
-        if len(g) <= 1:
+    flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
+    for idx in t.groupby("parent").indices.values():
+        pos = np.asarray(idx, int)
+        keep = pos[~bad[pos]]
+        if len(keep) <= 1:
             continue
-        idx = g.index.to_numpy()
-        top = int(idx[np.argmax(g.segment_flux.to_numpy(float))])
-        half = float(t.half.iloc[top])
-        inside = np.maximum(abs(x[idx] - x[top]), abs(y[idx] - y[top])) < half
-        out[idx[inside & (idx != top)]] = True
+        top = keep[int(np.argmax(flux[keep]))]
+        inside = np.maximum(abs(x[keep] - x[top]), abs(y[keep] - y[top])) < half[top]
+        out[keep[inside & (keep != top)]] = True
     return out
 
 
 def faint_piece(t: pd.DataFrame) -> Bools:
     """Say which pieces sit in the stamp of a far brighter piece of their parent."""
-    # merged picks its brightest from the unflagged, so a flagged galaxy's pieces pass
+    # `merged` picks its brightest from the unflagged rows, so a flagged galaxy's
+    # pieces pass.
     out = np.zeros(len(t), bool)
     x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
     flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
@@ -280,7 +378,7 @@ def known_stars(cfg: Config) -> pd.DataFrame:
 
 
 def _star_brightness(band: Band, st: pd.DataFrame) -> Floats:
-    # the brightest pixel in a box on each star, which is what a stamp sees
+    # Return the brightest pixel in a box on each star, which is what a stamp sees.
     x, y = band.pixels(st.ra.to_numpy(float), st.dec.to_numpy(float))
     ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
     ny, nx = band.data.shape
@@ -310,7 +408,7 @@ def flags(
 ) -> None:
     """Add every artefact test to `t` as a `flag_*` column."""
     colour = [bands[b] for b in cfg.colour]
-    det = bands[cfg.detect]
+    det = bands[cfg.ref_band()]
     box = StampBoxes(t, colour[1])
     snr = [
         t[f"f_{b}_25"].to_numpy(float) / t[f"e_{b}_25"].to_numpy(float)

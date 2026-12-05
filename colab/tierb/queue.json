@@ -1,0 +1,94 @@
+{
+  "campaign": "tierb_v1",
+  "retry_wait_sec": 600,
+  "poll_interval_sec": 15,
+  "jobs": [
+    {
+      "id": "stage0_gates_cpu_02_03_05",
+      "requires_gpu": false,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "stage0",
+        "--preset",
+        "vit_l_plus",
+        "--gates",
+        "0.2,0.3,0.5",
+        "--work-dir",
+        "/content/tierb_stage0_cpu"
+      ]
+    },
+    {
+      "id": "stage0_gate04_tiny_gpu",
+      "requires_gpu": true,
+      "min_vram_gb": 8,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "stage0",
+        "--preset",
+        "tiny",
+        "--gates",
+        "0.4",
+        "--work-dir",
+        "/content/tierb_stage0_tiny"
+      ]
+    },
+    {
+      "id": "stage0_gate04_vit_l_plus",
+      "requires_gpu": true,
+      "min_vram_gb": 36,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "stage0",
+        "--preset",
+        "vit_l_plus",
+        "--gates",
+        "0.4",
+        "--work-dir",
+        "/content/tierb_stage0_l"
+      ]
+    },
+    {
+      "id": "stage0_gate04_jwst_vit_1b",
+      "requires_gpu": true,
+      "min_vram_gb": 70,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "stage0",
+        "--preset",
+        "jwst_vit_1b",
+        "--gates",
+        "0.4",
+        "--work-dir",
+        "/content/tierb_stage0_1b"
+      ]
+    },
+    {
+      "id": "stage1_vit_l_plus_block1_2000",
+      "requires_gpu": true,
+      "min_vram_gb": 36,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "train",
+        "--preset",
+        "vit_l_plus",
+        "--max-steps",
+        "2000",
+        "--batch-size",
+        "16",
+        "--grad-accum-steps",
+        "4",
+        "--work-dir",
+        "/content/tierb_stage1",
+        "--hf-shard-repo",
+        "hoyporti/jwst-tierb-shards",
+        "--hf-repo",
+        "hoyporti/jwst-tierb-ckpts"
+      ]
+    }
+  ]
+}

@@ -2,14 +2,17 @@ import { Tan, separation, signOf } from './wcs';
 import type { MosaicInfo, TileInfo } from './types';
 
 /**
- * Maps between the pixels of the stamp on screen (origin at the
- * top-left corner of the first pixel), mosaic pixels and the sky. The image's top
- * row is the mosaic's highest row in the tile, as FITS counts rows from the bottom.
+ * TileFrame maps between the pixels of the stamp on screen (origin at the top-left
+ * corner of the first pixel), mosaic pixels, and the sky. The image's top row is the
+ * mosaic's highest row in the tile because FITS counts rows from the bottom.
  */
 export class TileFrame {
   readonly tile: TileInfo;
   readonly mosaic: MosaicInfo;
-  /** Null for a mosaic without a WCS the viewer reads, which leaves it no sky positions. */
+  /**
+   * This is null for a mosaic without a WCS that the viewer reads, which leaves it
+   * with no sky positions.
+   */
   readonly wcs: Tan | null;
   readonly width: number;
   readonly height: number;
@@ -31,18 +34,21 @@ export class TileFrame {
     this.scaleY = tile.size / height;
   }
 
-  /** Image position (continuous, pixel centres at i + 0.5) to 0-based mosaic pixel. */
+  /**
+   * This converts a continuous image position (0 to width or height) to a 0-based
+   * mosaic pixel.
+   */
   toMosaic(ix: number, iy: number): [number, number] {
     return [
-      this.tile.x0 + ix * this.scaleX - 0.5,
-      this.tile.y0 + (this.height - iy) * this.scaleY - 0.5,
+      this.tile.x0 + ix * this.scaleX,
+      this.tile.y0 + (this.height - iy) * this.scaleY,
     ];
   }
 
   fromMosaic(x: number, y: number): [number, number] {
     return [
-      (x + 0.5 - this.tile.x0) / this.scaleX,
-      this.height - (y + 0.5 - this.tile.y0) / this.scaleY,
+      (x - this.tile.x0) / this.scaleX,
+      this.height - (y - this.tile.y0) / this.scaleY,
     ];
   }
 
@@ -53,14 +59,19 @@ export class TileFrame {
 
   fromSky(ra: number, dec: number): [number, number] | null {
     const p = this.wcs?.world2pix(ra, dec);
-    return p ? this.fromMosaic(p[0] - 1, p[1] - 1) : null;
+    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) {
+      return null;
+    }
+    return this.fromMosaic(p[0] - 1, p[1] - 1);
   }
 
   get arcsecPerPx(): number {
-    return this.mosaic.pixel_scale_arcsec * this.scaleX;
+    // A compact tile packs four panels 2x2, so one panel spans width/2, not width.
+    const panels = this.tile.compact ? 2 : 1;
+    return this.mosaic.pixel_scale_arcsec * this.scaleX * panels;
   }
 
-  /** Unit vectors on screen toward north and east at the image centre. */
+  /** This returns unit vectors on screen toward north and east at the image centre. */
   compass(): { n: [number, number]; e: [number, number] } | null {
     const c = this.toSky(this.width / 2, this.height / 2);
     if (!c) {
@@ -71,7 +82,8 @@ export class TileFrame {
     const at = (r: number, de: number) => this.fromSky(r, de) ?? [NaN, NaN];
     const [x0, y0] = at(ra, dec);
     const [xn, yn] = at(ra, dec + d);
-    const [xe, ye] = at(ra + d / Math.cos((dec * Math.PI) / 180), dec);
+    const cosDec = Math.max(Math.abs(Math.cos((dec * Math.PI) / 180)), 1e-6);
+    const [xe, ye] = at(ra + d / cosDec, dec);
     const unit = (x: number, y: number): [number, number] => {
       const l = Math.hypot(x, y) || 1;
       return [x / l, y / l];
@@ -87,7 +99,7 @@ export interface Part {
 
 export interface Tick {
   edge: 'top' | 'bottom' | 'left' | 'right';
-  /** Distance along the edge in CSS px from its start (left or top). */
+  /** This is the distance along the edge in CSS px from its start (left or top). */
   at: number;
   parts: Part[];
 }
@@ -136,7 +148,10 @@ function decParts(arcsec: number, step: number): Part[] {
   return parts;
 }
 
-/** Like a printed atlas, repeat only the fields that changed since the last label. */
+/**
+ * Like a printed atlas, this repeats only the fields that changed since the last
+ * label.
+ */
 function changedParts(full: Part[], prev: Part[] | null): Part[] {
   if (!prev) {
     return full;
@@ -149,7 +164,7 @@ function changedParts(full: Part[], prev: Part[] | null): Part[] {
 }
 
 /**
- * Finds where lines of constant RA and Dec cross the edges of a w by h view and
+ * This finds where lines of constant RA and Dec cross the edges of a w by h view and
  * labels each edge with whichever coordinate runs along it.
  */
 export function edgeTicks(
@@ -185,7 +200,7 @@ export function edgeTicks(
     ['right', (t) => [w, t * h], h],
   ];
   const out: Tick[] = [];
-  const N = 160;
+  const N = 32;
   // Both arrays hold N + 1 samples.
   const span = (v: number[]) => Math.abs((v[N] ?? NaN) - (v[0] ?? NaN));
   for (const [edge, at, len] of edges) {
@@ -228,7 +243,10 @@ export function edgeTicks(
 
 const SCALE_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 300] as const;
 
-/** A round scale bar length in arcsec that comes out between about 50 and 140 px. */
+/**
+ * This picks a round scale bar length in arcsec that comes out between about 50 and
+ * 140 px.
+ */
 export function scaleBar(arcsecPerCssPx: number): {
   arcsec: number;
   px: number;

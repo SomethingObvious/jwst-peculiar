@@ -1,4 +1,4 @@
-"""The local server behind `view`, which serves a list and saves its verdicts."""
+"""Provide the local server behind `view` to serve a list and save its verdicts."""
 
 from __future__ import annotations
 
@@ -49,10 +49,11 @@ def serve(bundle: ObjectBundle, *, port: int, browser: bool) -> None:
         pass
     finally:
         server.server_close()
+        bundle.close()
 
 
 def open_server(bundle: ObjectBundle, port: int) -> Server:
-    """Bind the viewer to `port` on localhost, or to a free port if it's taken."""
+    """Bind the viewer to `port` on localhost, or to a free port if it is taken."""
     handler = make_handler(bundle)
     try:
         return Server(("127.0.0.1", port), handler)
@@ -62,10 +63,10 @@ def open_server(bundle: ObjectBundle, port: int) -> Server:
 
 
 class Server(ThreadingHTTPServer):
-    """A server that won't share its port with one already running."""
+    """Serve requests without sharing a port with a server that is already running."""
 
     # Windows lets a second socket bind a port that has SO_REUSEADDR set, so a
-    # second viewer would quietly share the first one's port.
+    # second viewer would share the first one's port.
     allow_reuse_address = sys.platform != "win32"
 
 
@@ -83,8 +84,8 @@ def make_handler(bundle: ObjectBundle) -> type[BaseHTTPRequestHandler]:
 class _ViewerHandler(BaseHTTPRequestHandler):
     bundle: ClassVar[ObjectBundle]
     lock: ClassVar[threading.Lock]
-    # Seconds a request may stall, so a body shorter than its Content-Length can't
-    # hold a thread forever.
+    # Limit how many seconds a request may stall so a body shorter than its
+    # Content-Length cannot hold a thread forever.
     timeout: ClassVar[float | None] = 10
 
     @override
@@ -106,8 +107,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def _from_elsewhere(self) -> bool:
         """Tell a request from the viewer's own page from one sent by another site."""
-        # any page can send to localhost, and DNS rebinding can read the answers, but
-        # neither can fake these headers
+        # Any page can send to localhost, and DNS rebinding can read the answers, but
+        # neither can fake these headers.
         port = self.connection.getsockname()[1]
         here = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origin = self.headers.get("Origin")
@@ -123,9 +124,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if "\\" in path or ":" in path:
             raise FileNotFoundError(path)
         if path.startswith("run/"):
+            sub = path[4:]
             # List files are named by rank, so another list on this port reuses the
             # names and a cached copy would show the wrong object.
-            return (*self.bundle.read(path[4:]), False)
+            if sub == "verdicts.json":
+                with self.lock:
+                    return (*self.bundle.read(sub), False)
+            return (*self.bundle.read(sub), False)
         target = (APP_DIR / path).resolve()
         if not target.is_relative_to(APP_DIR) or not target.is_file():
             raise FileNotFoundError(path)
@@ -144,8 +149,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.NOT_FOUND, f"There is nothing at {path}")
             return
         except Exception as exc:
-            # A hand-edited verdicts.csv, for one. The page shows this instead of a
-            # dropped connection.
+            # A hand-edited verdicts.csv can fail here, and the page shows this error
+            # instead of a dropped connection.
             logger.exception("Couldn't read %s", path)
             self._error(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -169,7 +174,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, str(exc))
             return
         except OSError as exc:
-            # verdicts.csv open in a spreadsheet, for one. The viewer tries again.
+            # This can happen if verdicts.csv is open in a spreadsheet, and the viewer
+            # tries again.
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"Couldn't save it: {exc}")
             return
         self._send(
@@ -180,7 +186,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(max(0, min(length, 1 << 20))))
         key = str(body["key"])
-        if key not in {t.key for t in self.bundle.tiles}:
+        if key not in self.bundle.tile_keys:
             msg = f"{key} isn't in this list"
             raise KeyError(msg)
         star = body.get("star", False)

@@ -5,8 +5,10 @@ import csv
 import dataclasses
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+import importlib
 import io
 import json
+import os
 import pathlib
 import re
 import socket
@@ -33,6 +35,7 @@ from jwst_peculiar.cli import main, run
 from jwst_peculiar.compact import (
     bad_pixel,
     blue,
+    cold_point,
     dark_middle,
     in_a_row,
     listed_star,
@@ -48,11 +51,13 @@ from jwst_peculiar.compact import main as compact_main
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
     COMPACT_TESTS,
+    COMPACT_VERSION,
     EMPTY,
     FLAGS,
     HUB,
     HUB_REPO,
     OBJECT_TESTS,
+    OBJECT_VERSION,
     Config,
     Settings,
     current,
@@ -84,6 +89,7 @@ from jwst_peculiar.rank import (
     MODEL,
     Objects,
     Sky,
+    colour_rarity,
     find,
     label_main,
     like_main,
@@ -138,7 +144,8 @@ def gaia_star(ra: float, dec: float, g: float, *, p: float = 1.0) -> pd.DataFram
 
 
 def offsets(east: list[float], north: list[float]) -> pd.DataFrame:
-    # objects at offsets in arcsec from RA0, DEC0, each with a 0.6 arcsec stamp
+    # Place objects at offsets in arcsec from RA0 and DEC0, each with a
+    # 0.6-arcsec stamp.
     dec = DEC0 + np.array(north) / 3600
     ra = RA0 + np.array(east) / 3600 / np.cos(np.radians(np.median(dec)))
     return pd.DataFrame({"ra": ra, "dec": dec, "half": 0.6})
@@ -162,7 +169,7 @@ def test_snr_tiles_show_how_significant_a_source_is_not_how_bright() -> None:
     bright = compact.snr_tile([(10 * sky, w, 1.0)] * 4, RA0, DEC0)
     assert int(np.abs(faint.astype(int) - bright).max()) <= 1
     mid = compact.TILE // 2
-    # a 30 sigma peak is bright and plain sky stays dark
+    # A 30-sigma peak is bright, and plain sky stays dark.
     assert faint[mid, mid, 0] > 150
     assert np.median(faint[:20, :20, 0]) < 40
 
@@ -176,7 +183,7 @@ def test_a_source_on_a_mosaic_edge_draws_as_bright_as_inside_it() -> None:
     edge[:, :92] = 0
     cut = compact.snr_tile([(edge, w, 1.0)] * 4, RA0, DEC0)
     mid = compact.TILE // 2
-    # counted as sky, the zeros would pull the median down and the spread up
+    # If counted as sky, the zeros would pull the median down and the spread up.
     assert abs(int(cut[mid, mid, 0]) - int(full[mid, mid, 0])) <= 4
 
 
@@ -189,7 +196,8 @@ def test_each_band_draws_in_its_own_panel() -> None:
     def centres(i: int) -> list[int]:
         bands = [(lit if j == i else noise, w, 1.0) for j in range(4)]
         out = compact.snr_tile(bands, RA0, DEC0).astype(int)
-        # the first row is the lowest: band 2 and band 3 below, colour and band 0 above
+        # The first row is the lowest, with band 2 and band 3 below and colour
+        # and band 0 above.
         return [
             out[mid, mid].max(),
             out[mid, t + mid].max(),
@@ -223,7 +231,8 @@ OTHER_BANDS = Settings(
 
 @pytest.mark.parametrize("s", [Settings(), OTHER_BANDS])
 def test_compact_rules_drop_artefacts_and_keep_a_red_point_source(s: Settings) -> None:
-    # 0.05", 0.1" and 0.25" fluxes in the four bands, shortest first, all with error 1
+    # Each row holds 0.05", 0.1", and 0.25" fluxes in the four bands, shortest
+    # first, all with error 1.
     rows = {
         "little red dot": ([1, 2, 12, 20], [2, 6, 30, 60], [3, 8, 45, 100]),
         "hot pixel in F444W": ([0, 0, 2, 50], [0, 0, 4, 60], [0, 0, 6, 62]),
@@ -242,6 +251,78 @@ def test_compact_rules_drop_artefacts_and_keep_a_red_point_source(s: Settings) -
     caught = one_band(t, s=s) | sharp(t, s=s) | one_pair(t, s=s) | dark_middle(t, s=s)
     assert caught.tolist() == [False, True, True, True, True, True, True]
     assert sharp(t, s=s).tolist() == [False, True, False, False, False, True, True]
+
+
+def test_colour_rarity_puts_a_dropout_first_and_leaves_out_points() -> None:
+    s = Settings()
+    rng = np.random.default_rng(0)
+    n = 400
+    # Build flat galaxies where 0.1" holds 0.4 of the 0.25" flux, followed by a
+    # resolved F150W dropout and a point source with nothing in the long bands.
+    f10 = np.full((n, 4), 1000.0) * rng.normal(1, 0.05, (n, 4))
+    f10[1, :2] = 0.0
+    f10[2, 2:] = 0.0
+    ratio = np.full(n, 0.4)
+    ratio[2] = 0.7
+    cols: dict[str, npt.NDArray[np.float64]] = {}
+    for i, b in enumerate(s.compact_bands):
+        cols[f"f_{b}_10"] = f10[:, i]
+        cols[f"f_{b}_25"] = f10[:, i] / ratio
+        cols[f"e_{b}_10"] = np.full(n, 10.0)
+        cols[f"e_{b}_25"] = np.full(n, 20.0)
+    # Row 3 is a galaxy measured at only 1 sigma in F444W.
+    cols[f"e_{s.compact_bands[3]}_10"][3] = f10[3, 3]
+    # Row 4 lies off the F115W footprint.
+    cols[f"f_{s.compact_bands[0]}_10"][4] = np.nan
+    t = pd.DataFrame(cols)
+    score = colour_rarity(t, np.ones(n, bool), s)
+    # With spare components, a lone outlier takes one of its own, so it lands
+    # near the top here rather than first, unlike in a real run's pool of
+    # thousands.
+    assert (score > score[1]).sum() < n // 50
+    assert score[2] == score[3] == score[4] == -np.inf
+    assert np.isneginf(colour_rarity(t, np.zeros(n, bool), s)).all()
+
+
+def test_cold_point_keeps_a_lone_f444w_point_and_not_one_in_a_wing() -> None:
+    s = Settings()
+    # Build three F444W-only points at S/N 10 shaped like the PSF. The second is
+    # 0.5" from a galaxy 10 times brighter, and the third is seen at S/N 5 in
+    # F115W.
+    cols: dict[str, list[float]] = {}
+    for b in s.compact_bands:
+        red = b == s.compact_bands[-1]
+        short = [0.0, 0.0, 5.0] if b == s.compact_bands[0] else [0.0] * 3
+        cols[f"f_{b}_05"] = [3.6] * 3 if red else short
+        cols[f"f_{b}_10"] = [10.0] * 3 if red else short
+        cols[f"f_{b}_25"] = [15.0] * 3 if red else short
+        for ap in ("05", "10", "25"):
+            cols[f"e_{b}_{ap}"] = [1.0] * 3
+    t = pd.concat([offsets([0, 10, 20], [0, 0, 0]), pd.DataFrame(cols)], axis=1)
+    segments = pd.concat(
+        [t, offsets([10.5], [0]).assign(f_f444w_25=100.0)], ignore_index=True
+    )
+    assert cold_point(t, segments, s=s).tolist() == [True, False, False]
+
+
+def test_sharp_keeps_a_bright_star_and_catches_a_hot_pixel() -> None:
+    s = Settings()
+    # Build three sources at S/N about 500. The first has a 0.1" to 0.25" flux
+    # ratio 0.02 over the limit in the long bands, like a faint star on
+    # PRIMER-COSMOS. Next is a hot pixel at the same S/N, and the third is a star
+    # 0.025 over in all four bands, which only the shared scatter keeps from
+    # adding up.
+    cols: dict[str, list[float]] = {}
+    for i, (b, top) in enumerate(zip(s.compact_bands, s.psf_sharpest, strict=True)):
+        f10 = 10000 * (top + 0.02 * (i >= 2))
+        every = 10000 * (top + 0.025)
+        long = i >= 2
+        cols[f"f_{b}_05"] = [0.4 * f10, 9500 if long else 0, 0.4 * every]
+        cols[f"f_{b}_10"] = [f10, 9800 if long else 0, every]
+        cols[f"f_{b}_25"] = [10000, 10000 if long else 0, 10000]
+        for ap in ("05", "10", "25"):
+            cols[f"e_{b}_{ap}"] = [1.0, 1.0, 1.0]
+    assert sharp(pd.DataFrame(cols), s=s).tolist() == [False, True, False]
 
 
 def test_settings_change_the_bands_and_skip_tests(tmp_path: Path) -> None:
@@ -273,9 +354,9 @@ def test_pieces_of_one_galaxy_merge_into_the_brightest() -> None:
     t["segment_flux"] = [100.0, 10.0, 10.0, 1.0]
     none = np.zeros(4, bool)
     assert merged(t, none).tolist() == [False, True, False, False]
-    # A flagged piece can't be the one the others merge into.
+    # A flagged piece cannot be the one the others merge into.
     assert merged(t, np.array([True, False, False, False])).tolist() == [False] * 4
-    # though a piece far fainter than it is still its piece, where a partner isn't
+    # A piece far fainter than it is still its piece, whereas a partner is not.
     assert faint_piece(t).tolist() == [False, True, False, False]
     t["segment_flux"] = [100.0, 30.0, 10.0, 1.0]
     assert faint_piece(t).tolist() == [False] * 4
@@ -300,13 +381,13 @@ def test_rarity_ignores_neighbours_that_share_its_sky() -> None:
     rar = rarity(e, Sky(t))
     assert rar[0] == pytest.approx(0.5, abs=1e-6)
     assert rar[1] == pytest.approx(0.0, abs=1e-6)
-    # every object flagged leaves nothing to compare
+    # Flagging every object leaves nothing to compare.
     assert len(rarity(e[:0], Sky(t.iloc[:0]))) == 0
 
 
 def test_neighbours_share_sky_anywhere_in_a_run_of_many_fields() -> None:
-    # pairs 0.36" apart across RA 0, at RA 250 opposite most of the run, and at
-    # Dec -73 in a run mostly near the equator
+    # Place pairs 0.36" apart across RA 0, at RA 250 opposite most of the run,
+    # and at Dec -73 in a run mostly near the equator.
     pairs = [(359.99995, 0.00005, 0.0), (249.99995, 250.00005, 0.0)]
     pairs += [(110.0, 110.0 + 0.36 / 3600 / np.cos(np.radians(73)), -73.0)]
     ra = [r for a, b, _ in pairs for r in (a, b)] + [10.0] * 50 + [130.0] * 50
@@ -315,7 +396,7 @@ def test_neighbours_share_sky_anywhere_in_a_run_of_many_fields() -> None:
     t.loc[6:, "ra"] += np.arange(100) * 0.01
     sky = Sky(t)
     assert [set(sky.near(i)) for i in (0, 2, 4)] == [{0, 1}, {2, 3}, {4, 5}]
-    # a position that failed to read leaves the middle of the rest
+    # A position that failed to read leaves the middle of the rest.
     one_bad = pd.DataFrame({"ra": [np.nan, 10.0, 10.0002], "dec": 0.0})
     assert mid_sky(one_bad)[0] == pytest.approx(10.0001)
     t = t.head(3)
@@ -325,7 +406,8 @@ def test_neighbours_share_sky_anywhere_in_a_run_of_many_fields() -> None:
 
 
 def test_objects_apart_north_to_south_dont_share_sky() -> None:
-    # 10" apart beside a stamp 15" across, which sets how far the search reaches
+    # Place two objects 10" apart beside a 15"-wide stamp that sets how far the
+    # search reaches.
     for east, north in (([0.0, 0.0], [0.0, 10.0]), ([0.0, 10.0], [0.0, 0.0])):
         t = offsets([*east, 600.0], [*north, 600.0]).assign(half=[0.6, 0.6, 15.0])
         sky = Sky(t)
@@ -336,22 +418,37 @@ def test_objects_apart_north_to_south_dont_share_sky() -> None:
 def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
     tmp_path: Path,
 ) -> None:
-    now = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
+    now: dict[str, object] = dict.fromkeys((f"flag_{n}" for n in COMPACT_TESTS), False)
+    now["flags_version"] = COMPACT_VERSION
     before = {k: v for k, v in now.items() if k != "flag_blue"} | {
         "flag_blue_star": False
     }
     new = pd.DataFrame({"field": ["c"], **now})
     old = pd.DataFrame({"field": ["a", "b"], **before})
-    current(new, COMPACT_TESTS, tmp_path)
-    # a run that's old all through has no gaps to give it away, only the test's name
+    current(new, COMPACT_TESTS, tmp_path, version=COMPACT_VERSION)
+    # A run that is old all through has no gaps to give it away, only the test
+    # name.
     for t in (old, pd.concat([old, new], ignore_index=True)):
         with pytest.raises(
             SystemExit, match=r"^a, b in .* \(flag_blue_star, flag_blue\)"
         ):
-            current(t, COMPACT_TESTS, tmp_path)
-    # and one cut before a test was added lacks its column
+            current(t, COMPACT_TESTS, tmp_path, version=COMPACT_VERSION)
+    # A run cut before a test was added lacks its column.
     with pytest.raises(SystemExit, match=r"^c in .* \(flag_row\)"):
-        current(new.drop(columns="flag_row"), COMPACT_TESTS, tmp_path)
+        current(
+            new.drop(columns="flag_row"),
+            COMPACT_TESTS,
+            tmp_path,
+            version=COMPACT_VERSION,
+        )
+    # A run cut when a test still flagged differently has an older version.
+    with pytest.raises(SystemExit, match="flag differently now"):
+        current(
+            new.assign(flags_version=COMPACT_VERSION - 1),
+            COMPACT_TESTS,
+            tmp_path,
+            version=COMPACT_VERSION,
+        )
     cfg = fake_run(tmp_path / "run", 3)
     objects = cfg.out / "fields" / "a" / "objects.csv"
     t = pd.read_csv(objects).rename(columns={"flag_blob": "flag_lone"})
@@ -362,7 +459,7 @@ def test_a_field_cut_by_a_version_with_other_tests_stops_the_run(
 
 def test_a_reference_run_supplies_neighbours_from_elsewhere() -> None:
     u, w = np.array([1.0, 0.0]), np.array([0.0, 1.0])
-    # Five objects like w in another field, and one sitting on object 0 here.
+    # Place five objects like w in another field and one sitting on object 0 here.
     here = Objects(
         offsets([0, 100], [0, 0]).assign(flag_x=False), np.array([u, w], np.float32)
     )
@@ -370,7 +467,8 @@ def test_a_reference_run_supplies_neighbours_from_elsewhere() -> None:
     other = Objects(there, np.array([u] + [w] * 5, np.float32))
     ref = reference(here, other)
     assert ref.tolist() == [w.tolist()] * 5
-    # 3" away is on this run's sky for a reference object with a 5" stamp
+    # An object 3" away lies on this run's sky for a reference object with a
+    # 5" stamp.
     there.loc[0, ["ra", "half"]] = [offsets([3], [0]).ra[0], 5.0]
     assert len(reference(here, other)) == 5
     alone = rarity(here.e, Sky(here.t))
@@ -400,7 +498,7 @@ def test_the_example_config_reads() -> None:
 def test_config_resolves_paths_and_finds_fields(
     tmp_path: Path,
 ) -> None:
-    # brackets in a folder name mean something to glob
+    # Brackets in a folder name mean something to glob.
     data = tmp_path / "data [1]"
     data.mkdir()
     for name in ("a_f277w", "b_f277w", "c_f150w"):
@@ -452,6 +550,7 @@ BASE = "name: t\nout: run\npattern: d/{field}_{band}.fits\n"
         (f"{BASE}settings:\n  skip: [blue_star]\n", "is blue in this version"),
         (f"{BASE}settings:\n  compact_bands: [f150w]\n", "needs psf_sharpest"),
         (f"{BASE}settings:\n  psf_sharpest: [1]\n", "need four each"),
+        (f"{BASE}settings:\n  compact_a: 0.2\n", "on both lists"),
     ],
 )
 def test_a_bad_config_says_what_is_wrong(tmp_path: Path, text: str, said: str) -> None:
@@ -487,18 +586,21 @@ def test_check_lists_missing_mosaics(tmp_path: Path) -> None:
     )
     want = [f"missing {tmp_path / f'a_{b}.fits'}" for b in ("f115w", "f150w", "f444w")]
     assert [p for p in report(cfg) if p.startswith("missing")] == want
-    # with tiles too, though naming them reads the detection band's header
+    # Missing mosaics are listed with tiles too, though naming them reads the
+    # detection band's header.
     tiled = dataclasses.replace(cfg, fields=("a",), tile=1000)
     assert [p for p in report(tiled) if p.startswith("missing")] == want
 
 
 def fake_run(out: Path, n: int) -> Config:
-    # one field of n objects 100" apart, each stamp marked on its first row
+    # Create one field of n objects 100" apart with each stamp marked on its
+    # first row.
     folder = out / "fields" / "a"
     folder.mkdir(parents=True)
     t = offsets(list(np.arange(n) * 100.0), [0.0] * n)
     t = t.assign(label=range(1, n + 1), field="a", sn=50.0, a_arcsec=0.2)
     t = t.assign(**dict.fromkeys((f"flag_{n}" for n in OBJECT_TESTS), False))
+    t = t.assign(flags_version=OBJECT_VERSION)
     t.to_csv(folder / "objects.csv", index=False)
     rng = np.random.default_rng(1)
     e = rng.normal(size=(n, 4))
@@ -543,7 +645,7 @@ def test_a_configured_label_model_ranks_until_the_run_fits_its_own(
     cfg = fake_run(tmp_path / "run", 6)
     obj = load_objects(cfg)
     assert scores(cfg, obj)[1] is None
-    # worth a look rises with the first embedding value
+    # The worth-a-look score rises with the first embedding value.
     coef = np.array([[0.0] * 4, [0.0] * 4, [5.0, 0, 0, 0]])
     model: dict[str, Any] = {
         "coef": coef,
@@ -554,7 +656,7 @@ def test_a_configured_label_model_ranks_until_the_run_fits_its_own(
     pooled = dataclasses.replace(cfg, label_model=tmp_path / "pooled.npz")
     rar, weighted = scores(pooled, obj)
     assert np.allclose(weighted, rar * p_worth(model, obj.e))
-    # a model the run fitted itself takes over from the configured one
+    # A model that the run fitted itself takes over from the configured one.
     own: dict[str, Any] = {**model, "coef": -coef}
     np.savez(cfg.out / MODEL, **own)
     assert np.allclose(scores(pooled, obj)[1], rar * p_worth(own, obj.e))
@@ -605,7 +707,7 @@ def test_init_names_the_published_models_only_for_their_bands(
     assert (keys["label_model"], keys["artefacts"]) == ("hub", "hub")
     (folder / "a1_nircam_clear-f090w_i2d.fits").touch()
     keys = guess(folder)
-    # F090W colours the stamps, so the label model would see other colours
+    # F090W colours the stamps, so the label model would see other colours.
     assert "label_model" not in keys
     assert keys["artefacts"] == "hub"
 
@@ -616,7 +718,10 @@ def test_one_list_can_mix_stamped_and_compact_objects(tmp_path: Path) -> None:
     tiles[1] = 77
     np.save(tmp_path / "compact_stamps.npy", tiles)
     listed = offsets([0.0, 50.0], [0.0, 0.0]).assign(
-        id=["a:1", "a:1000001"], field="a", tile=[np.nan, 1.0]
+        id=["a:1", "a:1000001"],
+        field="a",
+        tile=[np.nan, 1.0],
+        description=["A pair of galaxies.", np.nan],
     )
     listed.to_csv(tmp_path / "blind.csv", index=False)
     bundle = ObjectBundle(cfg, tmp_path / "blind.csv", writable=True)
@@ -626,6 +731,10 @@ def test_one_list_can_mix_stamped_and_compact_objects(tmp_path: Path) -> None:
     )
     assert (stamped[-1] == 255).all()
     assert (small == 77).all()
+    shown = [t.get("description") for t in bundle.index["tiles"]]
+    assert shown == ["A pair of galaxies.", None]
+    assert [t.get("compact") for t in bundle.index["tiles"]] == [None, True]
+    bundle.close()
 
 
 def test_gaia_falls_back_to_a_copy_and_says_the_way_round_if_both_are_down(
@@ -657,7 +766,7 @@ def test_gaia_falls_back_to_a_copy_and_says_the_way_round_if_both_are_down(
     got = gaia_stars(cfg, "a", offsets([0.0, 60.0], [0.0, 30.0]))
     assert got.ra.tolist() == [RA0]
     assert asked == list(cut.GAIA_TAP)
-    # cached, so a second cut asks nobody
+    # The result is cached, so a second cut asks nobody.
     assert gaia_stars(cfg, "a", offsets([0.0], [0.0])).ra.tolist() == [RA0]
     assert len(asked) == 2
     down.append("ari.uni")
@@ -728,13 +837,14 @@ def test_photometry_drops_cover_where_a_band_has_no_pixels() -> None:
     blank = np.array([[RA0 + d, DEC0 + d] for d in np.linspace(-2e-4, 2e-4, 9)])
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=blank)
     assert t.cover.tolist() == [True, False]
-    # no blank sky on this band means no noise to measure, so nothing counts as covered
+    # No blank sky on this band means no noise to measure, so nothing counts as
+    # covered.
     t["cover"] = True
     away = blank + 0.01
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=away)
     assert t.cover.tolist() == [False, False]
     assert t.e_f444w_10.isna().all()
-    # and one blank aperture has no scatter, which isn't the same as no noise
+    # One blank aperture has no scatter, which is not the same as no noise.
     t["cover"] = True
     one = np.vstack([blank[4:5], away])
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=one)
@@ -778,7 +888,7 @@ def test_check_says_what_it_does_with_the_units(
 
 
 def test_flux_per_pixel_gives_the_same_flux_on_any_pixel_size(tmp_path: Path) -> None:
-    # one galaxy of 1000 nJy, written in nJy per pixel at 0.02" and at 0.04"
+    # Create one galaxy of 1000 nJy written in nJy per pixel at 0.02" and 0.04".
     total = []
     for side in (0.02, 0.04):
         n = round(4 / side)
@@ -826,7 +936,8 @@ def test_detection_splits_a_blend_and_remembers_its_parent() -> None:
 
 
 def galaxy_with_red_points() -> dict[str, Band]:
-    # a nucleus at a galaxy's centre and a point 1.8" out, seen only in F444W
+    # Build a nucleus at a galaxy's centre and a point 1.8" out, both seen only
+    # in F444W.
     y, x = np.mgrid[:400, :400]
 
     def blob(x0: float, sigma: float, amp: float) -> npt.NDArray[np.float32]:
@@ -859,7 +970,8 @@ def test_a_red_point_in_a_galaxys_outskirts_is_kept_and_its_nucleus_is_not(
     )
     x, _ = bands["f444w"].pixels(found.ra.to_numpy(), found.dec.to_numpy())
     assert np.round(x).tolist() == [260]
-    # a bright point's wings make it look big, which only a red find is let off
+    # A bright point's wings make it look big, which only a red find is exempt
+    # from.
     big = found.assign(a_arcsec=0.3, area=700.0)
     assert compact.is_candidate(big).tolist() == [True]
     assert compact.is_candidate(big.assign(label=1)).tolist() == [False]
@@ -875,6 +987,23 @@ def test_a_failed_check_stops_run_before_anything_is_cut(tmp_path: Path) -> None
     )
     assert run(cfg, []) == 1
     assert not (tmp_path / "run" / "fields").exists()
+
+
+def test_run_writes_the_colour_list_when_the_bands_allow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[tuple[str, list[str]]] = []
+    for name in ("check", "cut", "embed", "rank", "compact"):
+        module = importlib.import_module(f"jwst_peculiar.{name}")
+
+        def step(_cfg: Config, argv: list[str], name: str = name) -> int:
+            called.append((name, argv))
+            return 0
+
+        monkeypatch.setattr(module, "main", step)
+    run(Config(name="t", out=tmp_path, pattern="{field}_{band}.fits"), [])
+    assert ("rank", ["rank", "--colour"]) in called
+    assert called[-1][0] == "compact"
 
 
 def test_check_spots_a_mosaic_whose_download_stopped_early(tmp_path: Path) -> None:
@@ -925,7 +1054,7 @@ def test_init_and_check_take_gzipped_mosaics_with_the_image_first(
     assert keys["pattern"] == "m/{field}-{band}-clear_drc_sci.fits.gz"
     assert keys["fields"] == ["egs-grizli-v7.2"]
     assert keys["hdu"] == 0
-    # F277W finds the sources and the reddest band left is red
+    # F277W finds the sources, and the reddest remaining band is red.
     assert keys["detect"] == "f277w"
     assert keys["colour"] == ["f444w", "f277w", "f150w"]
     cfg = Config(
@@ -985,13 +1114,14 @@ def test_tiles_overlap_so_an_object_on_a_border_is_whole(tmp_path: Path) -> None
     assert cfg.field_names() == [f"a~{r}-{c}" for r in range(2) for c in range(4)]
     assert cfg.band_path("a~1-3", "f150w") == tmp_path / "a_f150w.fits"
     assert cfg.core("a~1-3") == (1536, 1600, 512, 700)
-    # 12" is 400 pixels, and the box starts on the 64-pixel background mesh
+    # At this scale, 12" is 400 pixels, and the box starts on the 64-pixel
+    # background mesh.
     assert cfg.boxes("a~1-1") == dict.fromkeys(BANDS, (64, 1426, 64, 700))
 
 
 def test_a_tile_off_one_bands_image_still_reads_a_pixel_of_it(tmp_path: Path) -> None:
     cfg = tiled(tmp_path, 512)
-    # F115W covers only the middle 400 columns, which the last tile's margin misses
+    # F115W covers only the middle 400 columns, which the last tile's margin misses.
     (tmp_path / "a_f115w.fits").unlink()
     mosaic(tmp_path / "a_f115w.fits", 400, 700)
     boxes = cfg.boxes("a~1-3")
@@ -1013,7 +1143,8 @@ def test_a_wrong_hdu_is_said_and_not_a_crash(tmp_path: Path) -> None:
         tile=512,
     )
     assert cfg.field_names() == ["a"]
-    # the files are whole, so the one problem is the config's and not a stopped download
+    # The files are whole, so the only problem is the config rather than a
+    # stopped download.
     (said,) = report(cfg)
     assert "Is hdu: 1 right?" in said
 
@@ -1046,7 +1177,8 @@ def test_init_sizes_tiles_for_a_long_mosaic_by_what_a_tile_holds(
     for b in ("f150w", "f277w", "f444w"):
         strip = np.zeros((1000, 12000), np.uint8)
         fits.PrimaryHDU(strip).writeto(folder / f"a_{b}.fits")
-    # room for a quarter of the mosaic at a time, which 3,000 of its columns are
+    # Leave room for a quarter of the mosaic at a time, which equals 3,000 of
+    # its columns.
     monkeypatch.setattr("jwst_peculiar.init.TILE_BYTES", 9e6 * BYTES_PER_PIXEL)
     assert guess(folder)["tile"] == 3000
 
@@ -1074,8 +1206,9 @@ def test_check_sizes_a_long_mosaics_tiles_by_what_a_tile_holds(
         strip = fits.ImageHDU(np.zeros((1000, 12000), np.uint8), w.to_header())
         fits.HDUList([fits.PrimaryHDU(), strip]).writeto(tmp_path / f"a_{b}.fits")
     monkeypatch.setattr("jwst_peculiar.check.BYTES_PER_PIXEL", 1.0)
-    # memory for half the biggest field, of which cut may use half, so a quarter fits:
-    # 3,000 columns of the whole strip, or 2,000 of a tile 8,000 wide
+    # Give memory for half the biggest field, of which cut may use half, so a
+    # quarter fits. That leaves 3,000 columns of the whole strip, or 2,000 of an
+    # 8,000-pixel-wide tile.
     for tile, fits_ in ((0, 3000), (8000, 2000)):
         cfg = Config(
             name="t",
@@ -1095,14 +1228,15 @@ def test_the_brightest_pixel_near_a_position_is_the_filtered_images() -> None:
     sky = rng.normal(size=(90, 70)).astype(np.float32)
     sky[5:9, 5:9] = np.nan
     iy, ix = (v.ravel() for v in np.mgrid[:90, :70])
-    # 0.1" at this scale is 4 pixels either way, edges and gaps included
+    # At this scale, 0.1" is 4 pixels either way, with edges and gaps included.
     whole = maximum_filter(np.nan_to_num(sky, nan=-np.inf), size=9)
     assert np.array_equal(box_max(band(sky), ix, iy), whole[iy, ix])
 
 
 def test_one_source_repeated_in_an_even_row_is_flagged() -> None:
-    # dots 0.5" apart in a row, the same row split between the bands, a lone dot,
-    # three spaced 0.5" then 0.8", and a red dot with faint F277W dots in a row
+    # Place dots 0.5" apart in a row, the same row split between the bands, a
+    # lone dot, three spaced 0.5" then 0.8", and a red dot with faint F277W dots
+    # in a row.
     both = [(60, 60), (72, 72), (84, 84), (150, 50), (150, 150), (162, 162)]
     both += [(181, 181)]
     faint = [(150, 100), (162, 112), (174, 124)]
@@ -1167,7 +1301,7 @@ def test_cut_runs_as_many_fields_at_once_as_cores_and_memory_allow(
 ) -> None:
     cfg = tiled(tmp_path, 512)
     names = cfg.field_names()
-    # the biggest tile reads 3.5 Mpx in all, about 106 MB at 31 bytes a pixel
+    # The biggest tile reads 3.5 Mpx in all, or about 106 MB at 31 bytes a pixel.
     monkeypatch.setattr("os.cpu_count", lambda: 16)
     monkeypatch.setattr("jwst_peculiar.cut.memory_size", lambda: 1e12)
     assert fitting_workers(cfg, names) == 4
@@ -1177,8 +1311,8 @@ def test_cut_runs_as_many_fields_at_once_as_cores_and_memory_allow(
 
 
 def test_a_faint_red_source_counts_as_seen_in_f277w_at_2_sigma() -> None:
-    # S/N per band in the 0.1" aperture, F115W to F444W
-    # and F277W's 0.25" flux, mostly a galaxy's for a hot pixel on its outskirts
+    # Each entry holds the 0.1" S/N per band from F115W to F444W and the 0.25"
+    # F277W flux, which is mostly a galaxy's for a hot pixel on its outskirts.
     rows = {
         "red dot": ([0.5, 0.7, 3.0, 15.0], 5.0),
         "F444W hot pixel": ([0.5, 0.7, 0.4, 15.0], 1.0),
@@ -1198,7 +1332,8 @@ def test_a_faint_red_source_counts_as_seen_in_f277w_at_2_sigma() -> None:
 
 
 def test_a_faint_red_candidate_is_not_flagged_for_its_own_f444w_peak() -> None:
-    # S/N per band in the 0.1" aperture, F115W to F444W, its place and its F444W peak's
+    # Each entry holds the 0.1" S/N per band from F115W to F444W, its position,
+    # and the offset of its F444W peak.
     rows = {
         "red dot, peak at its centre": ([0.5, 0.7, 3.0, 15.0], 4.0, 0.03),
         "red dot, peak 0.2 arcsec off": ([0.5, 0.7, 3.0, 15.0], 8.0, 0.2),
@@ -1228,7 +1363,7 @@ def test_a_faint_red_candidate_is_not_flagged_for_its_own_f444w_peak() -> None:
 
 
 def test_a_blue_source_is_flagged_and_a_red_or_green_one_is_not() -> None:
-    # 0.1" fluxes F115W to F444W in nJy
+    # Each entry lists 0.1" fluxes from F115W to F444W in nJy.
     rows = {
         "star": [40.0, 50.0, 15.0, 8.0],
         "barely falling": [30.0, 22.0, 21.0, 14.0],
@@ -1299,7 +1434,7 @@ def test_a_steps_options_show_without_a_config(
 
 @pytest.fixture
 def listed(tmp_path: Path) -> Config:
-    """Three objects of one field in rank.csv, with the field's preview.
+    """Build three objects of one field in rank.csv with the field's preview.
 
     Returns:
         The run's config.
@@ -1314,14 +1449,16 @@ def listed(tmp_path: Path) -> Config:
 
 @pytest.fixture
 def port(listed: Config) -> Iterator[int]:
-    handler = make_handler(ObjectBundle(listed, listed.out / "rank.csv", writable=True))
-    # short, so a request that stalls fails the test quickly
+    bundle = ObjectBundle(listed, listed.out / "rank.csv", writable=True)
+    handler = make_handler(bundle)
+    # Use a short timeout so a stalling request fails the test quickly.
     handler.timeout = 1
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_port
     server.shutdown()
     server.server_close()
+    bundle.close()
 
 
 def _ask(
@@ -1361,19 +1498,19 @@ def test_its_own_page_reads_and_writes(port: int, listed: Config) -> None:
 
 
 def test_another_site_gets_nothing(port: int, listed: Config) -> None:
-    # a page elsewhere posting to localhost, which a browser allows
+    # Simulate a page elsewhere posting to localhost, which a browser allows.
     verdict = {"key": "a:3", "verdict": "artifact"}
     status, _ = _ask(
         port, "POST", "/run/api/verdict", body=verdict, Origin="https://example.org"
     )
     assert status == 403
     assert read_verdicts(listed.out) == {}
-    # a domain pointed at 127.0.0.1 still names itself in Host
+    # A domain pointed at 127.0.0.1 still names itself in Host.
     status, _ = _ask(port, "GET", "/run/index.json", Host=f"example.org:{port}")
     assert status == 403
     assert _raw(port, b"GET /run/index.json HTTP/1.0\r\n\r\n") == 403
     assert _ask(port, "GET", "/run/index.json", Origin="null")[0] == 403
-    # a link or image on another site carries no Origin on a GET
+    # A link or image on another site carries no Origin on a GET.
     for site, want in (("cross-site", 403), ("same-origin", 200)):
         request = f"GET /run/index.json HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n"
         request += f"Sec-Fetch-Site: {site}\r\n\r\n"
@@ -1381,7 +1518,7 @@ def test_another_site_gets_nothing(port: int, listed: Config) -> None:
 
 
 def test_paths_stay_inside_the_viewer_and_the_list(port: int) -> None:
-    # each of these is a way of asking for server.py, one folder above the viewer's
+    # Each of these paths asks for server.py, one folder above the viewer's folder.
     here = pathlib.Path(server.__file__).resolve()
     assert (server.APP_DIR / ".." / "server.py").resolve() == here
     assert _ask(port, "GET", "/run/mosaics/a.png")[0] == 200
@@ -1415,7 +1552,7 @@ def test_a_bad_body_is_refused(port: int, listed: Config) -> None:
 
 def test_verdicts_saved_by_a_spreadsheet_still_load(port: int, listed: Config) -> None:
     # Excel's "CSV UTF-8" starts the file with a byte order mark, and a column of
-    # your own has to survive the next save
+    # your own has to survive the next save.
     (listed.out / "verdicts.csv").write_bytes(
         codecs.BOM_UTF8
         + b"key,verdict,star,note,updated,mine\r\n"
@@ -1462,13 +1599,13 @@ def test_export_leaves_a_folder_of_other_files_alone(
     with pytest.raises(SystemExit, match="isn't empty and isn't an earlier export"):
         export(b, mine)
     assert (mine / "run" / "notes.txt").read_text(encoding="utf-8") == "mine"
-    # an earlier export is replaced, as is an empty folder
+    # An earlier export is replaced, just like an empty folder.
     site = tmp_path / "site"
     site.mkdir()
     first = export(b, site)
     assert export(b, site) == first
-    # a new build of the viewer replaces the old one's assets, and a file of yours
-    # beside them stays
+    # A new build of the viewer replaces the old one's assets, and a file of
+    # yours beside them stays.
     (site / "CNAME").write_text("example.org", encoding="utf-8")
     for build in ("old", "new"):
         app = tmp_path / build
@@ -1500,7 +1637,7 @@ def test_social_card_keeps_off_a_blank_gap() -> None:
     lo, hi = lit_span(lit, 20, 20)
     assert 12 < lo <= 15
     assert hi == 45
-    # too short a run to fit the card falls back to the whole axis
+    # A run too short to fit the card falls back to the whole axis.
     assert lit_span(lit, 20, 40) == (0, 45)
 
 
@@ -1534,24 +1671,25 @@ def test_a_sliver_of_mosaic_has_too_little_sky_to_measure_noise_on() -> None:
 
 
 def half_blank(tmp_path: Path) -> Config:
-    # galaxies on the left of a 1500 by 600 mosaic, and nothing at all on its right
+    # Place galaxies on the left of a 1500 by 600 mosaic and nothing on its right.
     rng = np.random.default_rng(3)
     y, x = np.mgrid[:600, :1500]
     sky = rng.normal(0, 1, (600, 1500)).astype(np.float32)
-    # off a regular grid, which the row test would rightly take for one source repeated
+    # Jitter positions off a regular grid, which the row test would rightly take
+    # for one source repeated.
     jitter = np.random.default_rng(4).uniform(-4, 4, (40, 2))
     for i in range(40):
         x0, y0, r = 30 + 12 * i, 40 + (i * 37) % 520, 2 + i % 5
         x0, y0 = x0 + jitter[i, 0], y0 + jitter[i, 1]
         sky += 400 * np.exp(-((x - x0) ** 2 + (y - y0) ** 2) / (2 * r**2))
-    # and one too small for a stamp in the next tile along
+    # Add one source too small for a stamp in the next tile along.
     sky += 30 * np.exp(-((x - 600) ** 2 + (y - 250) ** 2) / (2 * 1.5**2))
     sky[:, 700:] = 0
     w = band(sky).wcs
     for b in BANDS:
         data = sky.copy()
         if b == "f150w":
-            # a hot pixel in one band, in the tile with no objects
+            # Add a hot pixel in one band inside the tile with no objects.
             data[250, 640] = 5000
         hdu = fits.ImageHDU(data, w.to_header())
         fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(tmp_path / f"a_{b}.fits")
@@ -1572,8 +1710,8 @@ def test_a_second_entry_in_a_tile_is_left_out() -> None:
 
 
 def drops_what_artefact_models_reject(cfg: Config, models: Path) -> None:
-    # artefact models that call every candidate half an artefact, one way drawn 0.88
-    # and the other 0.12
+    # Build artefact models that call every candidate half an artefact, with one
+    # drawing mode at 0.88 and the other at 0.12.
     with pytest.raises(SystemExit, match="but there's none"):
         compact_main(dataclasses.replace(cfg, artefacts=models), ["-n", "2"])
     halves = {}
@@ -1593,6 +1731,13 @@ def drops_what_artefact_models_reject(cfg: Config, models: Path) -> None:
         assert len(listed) == kept
         assert np.allclose(listed.artefact, 0.5)
         assert len(np.load(cfg.out / "compact_stamps.npy")) == kept
+    # Set both drawing modes to 0.88 with a second seed at 0.12, so only the
+    # average keeps them.
+    high, low = halves["peak"], halves["snr"]
+    seeds = {"peak": high, "peak.1": low, "snr": high, "snr.1": low, "cut": 0.6}
+    torch.save(seeds, models)
+    assert compact_main(dataclasses.replace(cfg, artefacts=models), ["-n", "2"]) == 0
+    assert np.allclose(pd.read_csv(cfg.out / "compact.csv").artefact, 0.5)
 
 
 def test_a_tile_off_the_mosaic_is_left_out_of_every_step(
@@ -1602,23 +1747,23 @@ def test_a_tile_off_the_mosaic_is_left_out_of_every_step(
     asked: list[str] = []
 
     def a_star(q: str, _name: str) -> pd.DataFrame:
-        # one bright star in the middle of the cone asked for
+        # Return one bright star in the middle of the requested cone.
         asked.append(q)
         ra, dec = re.findall(r"CIRCLE\('ICRS', (\S+), (\S+),", q)[0]
         return gaia_star(float(ra), float(dec), 15.0)
 
     monkeypatch.setattr(cut, "_query_gaia", a_star)
     assert cut_main(cfg, ["--workers", "1"]) == 0
-    # a tile with segments but no stamps still asks Gaia over where they are
+    # A tile with segments but no stamps still asks Gaia over where they are.
     assert asked
     assert not [q for q in asked if "nan" in q]
     root = cfg.out / "fields"
     assert (root / "a~0-2" / EMPTY).is_file()
-    # this one only holds the edges of sources centred in its neighbours
+    # This tile only holds the edges of sources centred in its neighbours.
     assert (root / "a~1-1" / EMPTY).is_file()
     assert cfg.cut_fields() == ["a~0-0", "a~0-1", "a~1-0"]
     assert len(pd.read_csv(root / "a~0-1" / "objects.csv")) == 0
-    # the mean colour stands in for Zoobot
+    # The mean colour stands in for Zoobot.
     net = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten())
     for f in cfg.cut_fields():
         stamps = np.load(root / f / "stamps.npy")
@@ -1633,7 +1778,7 @@ def test_a_tile_off_the_mosaic_is_left_out_of_every_step(
     assert compact_main(cfg, ["-n", "5"]) == 0
     assert len(pd.read_csv(cfg.out / "compact.csv")) == 5
     drops_what_artefact_models_reject(cfg, tmp_path / "artefacts.pt")
-    # every test cut writes is one skip can name
+    # Every test that cut writes is one that skip can name.
     written_flags = {
         c[5:]
         for name in ("objects.csv", "compact.csv")
@@ -1641,10 +1786,10 @@ def test_a_tile_off_the_mosaic_is_left_out_of_every_step(
         if c.startswith("flag_")
     }
     assert written_flags == set(FLAGS)
-    # a second cut leaves the empty tiles be
+    # A second cut leaves the empty tiles alone.
     assert cut_main(cfg, ["--workers", "1"]) == 0
     assert (root / "a~0-0" / "embeddings.npy").is_file()
-    # and a redo drops the embeddings of the stamps it replaces
+    # A redo drops the embeddings of the stamps it replaces.
     assert cut_main(cfg, ["--workers", "1", "--redo"]) == 0
     assert not (root / "a~0-0" / "embeddings.npy").exists()
 
@@ -1678,13 +1823,24 @@ def test_like_takes_seeds_by_id_or_position(tmp_path: Path) -> None:
     like = pd.read_csv(tmp_path / "like.csv")
     assert len(like) == 5
     assert not {"a:3", "a:7"} & set(like.id)
-    # asked for more than the run has, the seed still stays off the list
+    # When asked for more than the run has, the seed still stays off the list.
     assert like_main(cfg, ["a:3", "-n", "100"]) == 0
     like = pd.read_csv(tmp_path / "like.csv")
     assert len(like) == 29
     assert np.isfinite(like.similarity).all()
     with pytest.raises(SystemExit, match="No object in the run matches"):
         like_main(cfg, ["a:999"])
+    with pytest.raises(SystemExit, match="RA,DEC in degrees"):
+        like_main(cfg, ["150.1"])
+
+
+def test_a_lock_left_by_a_dead_viewer_does_not_block_a_save(tmp_path: Path) -> None:
+    lock = tmp_path / "verdicts.csv.lock"
+    lock.touch()
+    os.utime(lock, (0, 0))
+    save_verdict(tmp_path, "a:1", "interesting")
+    assert read_verdicts(tmp_path)["a:1"]["verdict"] == "interesting"
+    assert not lock.exists()
 
 
 def test_a_sample_skips_the_top_and_whatever_has_a_verdict(tmp_path: Path) -> None:
@@ -1760,7 +1916,7 @@ def test_init_writes_a_config_once_that_finds_its_mosaics(tmp_path: Path) -> Non
     keys = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert keys["name"] == "mine"
     assert keys["out"] == "runs/mine"
-    # the config sits elsewhere, so the pattern names the folder in full
+    # The config sits elsewhere, so the pattern names the folder in full.
     assert (
         keys["pattern"]
         == f"{folder.resolve().as_posix()}/{{field}}_nircam_clear-{{band}}_i2d.fits"
@@ -1796,6 +1952,7 @@ def test_view_exports_a_named_site_and_wants_a_list_first(
     )
     index = json.loads((site / "run" / "index.json").read_text(encoding="utf-8"))
     assert index["run"]["name"] == "Demo"
+    assert index["run"]["id"] == "test rank"
     page = (site / "index.html").read_text(encoding="utf-8")
     assert "<title>Demo · jwst-peculiar</title>" in page
     assert "The 3 oddest objects in Demo" in page
@@ -1833,9 +1990,9 @@ def test_cutting_in_parallel_gives_what_one_at_a_time_does(tmp_path: Path) -> No
 
 
 def test_blue_listed_stars_and_bright_halos_are_flagged() -> None:
-    # a blue star too bright for its own halo to matter, a faint red one in that
-    # halo, one well clear of it, a red one too bright for it, and a faint red one
-    # by a bright point source Gaia doesn't list
+    # Place a blue star too bright for its own halo to matter, a faint red source
+    # in that halo, one well clear of it, a red source too bright for it, and a
+    # faint red source by a bright point source that Gaia does not list.
     t = offsets([0.0, 1.5, 30.0, 0.0, 61.0], [0.0, 0.0, 0.0, 1.5, 0.0]).assign(
         f_f150w_25=[2.0, 1, 1, 1, 1],
         f_f444w_25=[1.0, 2, 2, 2, 2],
@@ -1858,3 +2015,148 @@ def test_a_piece_inside_its_parents_stamp_is_flagged() -> None:
     t = offsets([0.3, 2.0, 0.1], [0.0, 0.0, 0.0]).assign(parent=[7, 7, 9])
     assert piece(t, objects).tolist() == [True, False, False]
     assert not piece(t, objects.iloc[:0]).any()
+
+
+def test_bundle_preserves_sample_ranks_and_rejects_missing_ids(tmp_path: Path) -> None:
+    cfg = fake_run(tmp_path, 3)
+    sample = offsets([0.0, 100.0], [0.0, 0.0]).assign(
+        id=["a:1", "a:3"], field="a", rank=[105, 142]
+    )
+    sample.to_csv(tmp_path / "sample.csv", index=False)
+    bundle = ObjectBundle(cfg, tmp_path / "sample.csv", writable=False)
+    try:
+        assert [t["rank"] for t in bundle.index["tiles"]] == [105, 142]
+        assert bundle.index["run"]["id"] == "test sample"
+        with pytest.raises(FileNotFoundError):
+            bundle.read("tiles/000000")
+        with pytest.raises(FileNotFoundError):
+            bundle.read("mosaics/a")
+    finally:
+        bundle.close()
+    bad = sample.assign(id=["a:1", "a:999"])
+    bad.to_csv(tmp_path / "bad.csv", index=False)
+    with pytest.raises(SystemExit, match="a:999"):
+        ObjectBundle(cfg, tmp_path / "bad.csv", writable=False)
+
+
+def test_verdicts_retry_transient_windows_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+    open_calls = 0
+
+    def flaky_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+    ) -> int:
+        nonlocal open_calls
+        if str(path).endswith("verdicts.csv.lock") and open_calls < 2:
+            open_calls += 1
+            raise PermissionError
+        return real_open(path, flags, mode)
+
+    real_replace = pathlib.Path.replace
+    replace_calls = 0
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        nonlocal replace_calls
+        if target.name == "verdicts.csv" and replace_calls < 2:
+            replace_calls += 1
+            raise PermissionError
+        return real_replace(self, target)
+
+    monkeypatch.setattr("os.open", flaky_open)
+    monkeypatch.setattr(pathlib.Path, "replace", flaky_replace)
+    updated = save_verdict(tmp_path, "a:1", "interesting")
+    assert updated.endswith("Z")
+    assert open_calls == 2
+    assert replace_calls == 2
+    assert read_verdicts(tmp_path)["a:1"]["verdict"] == "interesting"
+
+
+def test_init_resolves_dot_folder_and_uppercase_fits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "my_mosaics"
+    folder.mkdir()
+    for b in ("f115w", "f150w", "f277w", "f444w"):
+        (folder / f"a1_{b}.FITS").touch()
+    monkeypatch.chdir(folder)
+    keys = guess(pathlib.Path())
+    assert keys["pattern"] == "my_mosaics/{field}_{band}.FITS"
+
+
+def test_compact_downloads_versioned_artefacts_from_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[tuple[str, str]] = []
+
+    def download(repo: str, name: str) -> str:
+        asked.append((repo, name))
+        return str(tmp_path / "missing.pt")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits", artefacts=HUB)
+    with pytest.raises(SystemExit, match="but there's none"):
+        compact_main(cfg, [])
+    assert asked == [(HUB_REPO, "artefacts-0.20.pt")]
+
+
+def _pid_alive(pid: int) -> bool:
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    k32 = windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    handle = k32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+    k32.CloseHandle(ctypes.c_void_p(handle))
+    return code.value == 259
+
+
+def test_cut_pool_worker_exits_when_parent_is_killed(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    pid_file = tmp_path / "worker.pid"
+    runner = tmp_path / "run_pool.py"
+    runner.write_text(
+        "import os, pathlib, time\n"
+        "from concurrent.futures import ProcessPoolExecutor\n"
+        "from jwst_peculiar.cut import _watch_parent\n"
+        "def hold(p):\n"
+        "    pathlib.Path(p).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(60)\n"
+        "if __name__ == '__main__':\n"
+        "    with ProcessPoolExecutor(1, initializer=_watch_parent) as pool:\n"
+        f"        pool.submit(hold, {str(pid_file)!r}).result()\n",
+        encoding="utf-8",
+    )
+    parent = subprocess.Popen([sys.executable, str(runner)])  # noqa: S603 fixed test script
+    try:
+        deadline = time.monotonic() + 45.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        worker_pid = int(pid_file.read_text(encoding="utf-8"))
+        parent.kill()
+        parent.wait(timeout=5)
+        deadline = time.monotonic() + 5.0
+        while _pid_alive(worker_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _pid_alive(worker_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)

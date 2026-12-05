@@ -1,7 +1,8 @@
-"""A survey's YAML config, and what the steps share about fields and tiles.
+"""Read a survey's YAML config and share field and tile helpers across steps.
 
-With `tile` set, each mosaic is cut in squares named `FIELD~ROW-COL`, read with an
-`OVERLAP` margin and keeping only the objects centred in their own square.
+With `tile` set, each mosaic is cut into squares named `FIELD~ROW-COL`. Each
+square is read with an `OVERLAP` margin and keeps only the objects centred in
+its own square.
 """
 
 from __future__ import annotations
@@ -10,10 +11,12 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field, fields, replace
 import difflib
+from functools import lru_cache
 import glob
 import math
 import os
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any, TypeAlias
 import warnings
 
@@ -24,26 +27,28 @@ import numpy as np
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable
 
     import numpy.typing as npt
     import pandas as pd
 
 RGB = ("red", "green", "blue")
 TILE_MARK = "~"
-# written in place of a tile's outputs when the tile has no sources, off a mosaic's edge
+# This marker is written in place of a tile's outputs when the tile has no
+# sources off a mosaic's edge.
 EMPTY = "empty"
 OVERLAP = 12.0
-# the box size cut measures the sky background in
+# This is the box size in which cut measures the sky background.
 MESH = 64
-# cut committed 3.7 GB at its peak on SMACS 0723, whose four bands add up to 121 Mpx
+# cut committed 3.7 GB at its peak on SMACS 0723, whose four bands add up to 121 Mpx.
 BYTES_PER_PIXEL = 3.7e9 / 121e6
 Box = tuple[int, int, int, int]
-# astropy has no type hints, so these only name what a value is
+# astropy has no type hints, so these aliases only name what a value is.
 FitsHDUList: TypeAlias = Any
 SkyWcs: TypeAlias = Any
 SkyCoords: TypeAlias = Any
-# the tests cut writes as `flag_NAME`, for objects and for compact candidates
+# These are the tests that cut writes as `flag_NAME` for objects and for
+# compact candidates.
 OBJECT_TESTS = (
     "one_band", "target_star", "blob", "star", "spike", "edge", "merged", "piece",
     "outshone",
@@ -52,23 +57,94 @@ COMPACT_TESTS = (
     "uncovered", "edge", "line", "one_band", "blue", "sharp", "one_pair",
     "dark_middle", "listed_star", "gaia", "piece", "pixel", "row",
 )  # fmt: skip
-# every one of them, which `skip` can name
+# This tuple holds every test name that `skip` can accept.
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
-# a model key set to this reads the published model of that name
+# Raise a version whenever its tests flag differently so runs cut earlier are
+# cut again.
+OBJECT_VERSION, COMPACT_VERSION = 2, 4
+# A model key set to this path reads the published model of that name.
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
 NIRCAM_SHARPEST = (("f115w", "f150w", "f277w", "f444w"), (0.88, 0.865, 0.70, 0.61))
+CHI2_DETECT = "chi2"
+MIRI_MIN_UM = 5.0
+_BAND_RE = re.compile(r"f(\d{3,4})([wmn])2?$")
+# These are JWST NIRCam wide/medium and MIRI imaging pivot wavelengths in microns.
+BAND_PIVOT_UM: dict[str, float] = {
+    "f070w": 0.704,
+    "f090w": 0.901,
+    "f115w": 1.154,
+    "f140m": 1.404,
+    "f150w": 1.501,
+    "f162m": 1.626,
+    "f150w2": 1.671,
+    "f182m": 1.845,
+    "f200w": 1.990,
+    "f210m": 2.093,
+    "f250m": 2.503,
+    "f277w": 2.786,
+    "f300m": 2.996,
+    "f322w2": 3.247,
+    "f335m": 3.365,
+    "f356w": 3.563,
+    "f360m": 3.621,
+    "f410m": 4.092,
+    "f430m": 4.280,
+    "f444w": 4.421,
+    "f460m": 4.624,
+    "f480m": 4.834,
+    "f560w": 5.600,
+    "f770w": 7.700,
+    "f1000w": 10.000,
+    "f1280w": 12.800,
+    "f1500w": 15.000,
+    "f1800w": 18.000,
+    "f2100w": 21.000,
+    "f2550w": 25.500,
+}
+
+
+def band_wavelength(name: str) -> float | None:
+    """Return a JWST filter's pivot wavelength in microns, or None if unknown."""
+    key = name.lower()
+    if key in BAND_PIVOT_UM:
+        return BAND_PIVOT_UM[key]
+    m = _BAND_RE.match(key)
+    return int(m.group(1)) / 100.0 if m else None
+
+
+def is_medium_band(name: str) -> bool:
+    """Return whether `name` is a JWST medium-band filter."""
+    m = _BAND_RE.match(name.lower())
+    return bool(m and m.group(2) == "m")
+
+
+def is_miri(name: str) -> bool:
+    """Return whether `name` is a MIRI filter (5 microns or redder)."""
+    w = band_wavelength(name)
+    return w is not None and w >= MIRI_MIN_UM
+
+
+def sort_bands(names: Iterable[str]) -> tuple[str, ...]:
+    """Return filter names ordered from bluest to reddest pivot wavelength."""
+
+    def key(name: str) -> tuple[float, str]:
+        w = band_wavelength(name)
+        return (w if w is not None else math.inf, name.lower())
+
+    return tuple(sorted(names, key=key))
 
 
 def memory_size() -> float:
-    """Return the machine's memory in bytes, or 0 when it can't be read."""
+    """Return the machine's memory in bytes, or 0 when it cannot be read."""
     if os.name == "nt":
-        # MEMORYSTATUSEX is 64 bytes: its own length, then the total memory at 8
+        # MEMORYSTATUSEX is 64 bytes long, with its own length first and the
+        # total memory at byte 8.
         status = (ctypes.c_ulonglong * 8)(64)
         kernel = getattr(ctypes, "windll").kernel32  # noqa: B009 windll is Windows only
         return float(status[1]) if kernel.GlobalMemoryStatusEx(status) else 0.0
     try:
-        conf = getattr(os, "sysconf")  # noqa: B009 sysconf isn't on Windows
+        conf = getattr(os, "sysconf")  # noqa: B009 sysconf is not on Windows
         return float(conf("SC_PAGE_SIZE") * conf("SC_PHYS_PAGES"))
     except (ValueError, OSError, AttributeError):
         return 0.0
@@ -76,17 +152,19 @@ def memory_size() -> float:
 
 def tile_side(nx: int, ny: int, share: float) -> float:
     """Return the side of a square tile that holds `share` of an nx by ny mosaic."""
-    # a tile wider than the mosaic's short side only holds a strip of it
+    # A tile wider than the mosaic's short side only holds a strip of it.
     return max(math.sqrt(nx * ny * share), max(nx, ny) * share)
 
 
 def split_tile(name: str) -> tuple[str, tuple[int, int] | None]:
     """Split a field name into its mosaic and, for a tile, its row and column."""
-    field, mark, where = name.partition(TILE_MARK)
-    if not mark:
-        return field, None
-    row, col = where.split("-")
-    return field, (int(row), int(col))
+    if TILE_MARK not in name:
+        return name, None
+    field, where = name.rsplit(TILE_MARK, 1)
+    parts = where.split("-")
+    if len(parts) == 2 and all(p.isdecimal() for p in parts):  # noqa: PLR2004 row and column
+        return field, (int(parts[0]), int(parts[1]))
+    return name, None
 
 
 def sky_wcs(header: Any) -> Any:  # noqa: ANN401 astropy has no types
@@ -102,31 +180,35 @@ def arcsec_per_pixel(wcs: SkyWcs) -> float:
 
 
 def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
-    """Return what turns a mosaic's pixels into MJy/sr, going by its BUNIT."""
+    """Return the factor that converts a mosaic's pixels to MJy/sr from its BUNIT."""
     try:
         unit = u.Unit(str(header.get("BUNIT", "MJy/sr")))
     except (TypeError, ValueError):
         return None
     area = 1.0
+    if unit.is_equivalent(u.Jy / u.pix):
+        unit *= u.pix
     if unit.is_equivalent(u.Jy):
-        # square degrees a pixel covers
+        # Compute the square degrees that a pixel covers.
         area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
         unit /= u.deg**2
     if not unit.is_equivalent(u.MJy / u.sr):
         return None
-    # astropy types the scale as possibly complex, though a unit's never is
+    # astropy types the scale as possibly complex, though a unit scale never is.
     scale: Any = unit.to(u.MJy / u.sr)
     return float(scale) / area
 
 
 def _box(header: Any, ra: Any, dec: Any) -> Box:  # noqa: ANN401 astropy has no types
-    # the pixels of one band that cover the sky corners given, clipped to its image
+    # Return the pixels of one band that cover the given sky corners, clipped to
+    # its image.
     x, y = sky_wcs(header).all_world2pix(ra, dec, 0)
     nx, ny = int(header["NAXIS1"]), int(header["NAXIS2"])
-    # starting on a multiple of the background mesh keeps a tile's sky the field's
+    # Starting on a multiple of the background mesh keeps a tile's sky the same
+    # as the field's.
     x0 = min(max(0, math.floor(float(x.min())) // MESH * MESH), nx - 1)
     y0 = min(max(0, math.floor(float(y.min())) // MESH * MESH), ny - 1)
-    # a band whose image stops short of the corners still gets a pixel to read
+    # A band whose image stops short of the corners still gets a pixel to read.
     return (
         x0,
         max(x0 + 1, min(nx, math.ceil(float(x.max())) + 1)),
@@ -135,16 +217,20 @@ def _box(header: Any, ra: Any, dec: Any) -> Box:  # noqa: ANN401 astropy has no 
     )
 
 
-# how many stale fields are named before the rest are counted
+# Name up to this many stale fields before counting the rest.
 NAMED = 5
 
 
-def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
+def current(
+    t: pd.DataFrame, tests: tuple[str, ...], run: Path, *, version: int
+) -> None:
     """Stop if a field of `run` was cut by a version that wrote other tests."""
-    # an old field's flags would be read as they are, or its gaps as flagged
+    # An old field's flags would be read as they are, or its gaps as flagged.
     want = [f"flag_{n}" for n in tests]
     gone = [c for c in t.columns if c.startswith("flag_") and c not in want]
     old = t[gone].notna().any(axis=1) | t.reindex(columns=want).isna().any(axis=1)
+    stale = t.reindex(columns=["flags_version"]).iloc[:, 0].ne(version)
+    old |= stale
     if not old.any():
         return
     names = sorted(set(t.loc[old, "field"]))
@@ -152,6 +238,8 @@ def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
     if len(names) > NAMED:
         who += f" and {len(names) - NAMED} more"
     lacks = [c for c in want if c not in t.columns or t[c].isna().any()]
+    if stale.any():
+        lacks.append("tests that flag differently now")
     msg = (
         f"{who} in {run} were cut by a version with other tests"
         f" ({', '.join([*gone, *lacks])}). Cut that run again with --redo."
@@ -161,12 +249,13 @@ def current(t: pd.DataFrame, tests: tuple[str, ...], run: Path) -> None:
 
 @dataclass(frozen=True)
 class Settings:
-    """What a survey can change about detection and the tests, under `settings:`."""
+    """Store detection and test settings a survey can change under `settings:`."""
 
-    # the compact list's four bands, shortest first, where NIRCam takes the first with
-    # the third and the second with the fourth
+    # These are the compact list's four bands, shortest first, where NIRCam
+    # takes the first with the third and the second with the fourth.
     compact_bands: tuple[str, ...] = NIRCAM_SHARPEST[0]
-    # each compact band's 99th percentile of 0.1" over 0.25" flux for 742 Gaia stars
+    # Each value is a compact band's 99th percentile of 0.1" over 0.25" flux for
+    # 742 Gaia stars.
     psf_sharpest: tuple[float, ...] = NIRCAM_SHARPEST[1]
     compact_sn: float = 10.0
     compact_a: float = 0.12
@@ -177,21 +266,27 @@ class Settings:
     detect_sigma: float = 1.5
     detect_pixels: int = 10
     deblend_contrast: float = 0.005
-    # arcsec from uncovered sky a compact candidate is flagged within
+    # Flag a compact candidate when it lies within this many arcsec of uncovered sky.
     edge: float = 1.0
     skip: tuple[str, ...] = ()
 
     def flagged(self, t: pd.DataFrame) -> npt.NDArray[np.bool_]:
-        """Say which rows a test caught, leaving out the tests in `skip`."""
+        """Return which rows a test caught without counting the tests in `skip`."""
         cols = [
             c for c in t.columns if c.startswith("flag_") and c[5:] not in self.skip
         ]
         return np.asarray(t[cols].to_numpy(bool).any(axis=1), bool)
 
 
+@lru_cache(maxsize=64)
+def _cached_header(path: Path, hdu: int | str, *, stamp: tuple[int, int]) -> Any:  # noqa: ANN401 astropy has no types
+    del stamp
+    return fits.getheader(path, hdu)
+
+
 @dataclass(frozen=True)
 class Config:
-    """Where a survey's mosaics are and how to search them."""
+    """Describe where a survey's mosaics are and how to search them."""
 
     name: str
     out: Path
@@ -203,9 +298,9 @@ class Config:
     fields: tuple[str, ...] = ()
     stars: Path | None = None
     gaia: bool | Path = True
-    # the fine-tuned models that drop artefacts from the compact list
+    # These are the fine-tuned models that drop artefacts from the compact list.
     artefacts: Path | None = None
-    # the label model rank uses until the run fits its own
+    # This is the label model that rank uses until the run fits its own.
     label_model: Path | None = None
     device: str = "auto"
     tile: int = 0
@@ -217,7 +312,13 @@ class Config:
         return Path(self.pattern.format(field=field, band=band, BAND=band.upper()))
 
     def _header(self, name: str, band: str) -> Any:  # noqa: ANN401 astropy has no types
-        return fits.getheader(self.band_path(name, band), self.hdu)
+        path = self.band_path(name, band)
+        st = path.stat()
+        return _cached_header(path, self.hdu, stamp=(st.st_mtime_ns, st.st_size))
+
+    def ref_band(self) -> str:
+        """Return the band whose pixel grid anchors detection and tiling."""
+        return self.colour[0] if self.detect == CHI2_DETECT else self.detect
 
     def core(self, name: str) -> Box | None:
         """Return a tile's own square, x0, x1, y0, y1 in detection-band pixels."""
@@ -225,17 +326,17 @@ class Config:
         if where is None:
             return None
         row, col = where
-        h = self._header(name, self.detect)
+        h = self._header(name, self.ref_band())
         nx, ny = int(h["NAXIS1"]), int(h["NAXIS2"])
         t = self.tile
         return col * t, min((col + 1) * t, nx), row * t, min((row + 1) * t, ny)
 
     def boxes(self, name: str) -> dict[str, Box] | None:
-        """Return the part of each band to read for a tile, its square plus a margin."""
+        """Return each band's part to read for a tile as its square plus a margin."""
         core = self.core(name)
         if core is None:
             return None
-        det = sky_wcs(self._header(name, self.detect))
+        det = sky_wcs(self._header(name, self.ref_band()))
         pad = OVERLAP / arcsec_per_pixel(det)
         x0, x1, y0, y1 = core
         xs = np.array([x0 - pad, x1 + pad, x1 + pad, x0 - pad])
@@ -249,7 +350,7 @@ class Config:
         found = sorted(f.name for f in root.iterdir()) if root.is_dir() else []
         names = found
         if self.fields:
-            # a configured mosaic cut in tiles is read as its tiles
+            # A configured mosaic cut into tiles is read as its tiles.
             names = []
             for f in self.fields:
                 names += [n for n in found if n != f and split_tile(n)[0] == f] or [f]
@@ -272,7 +373,7 @@ class Config:
         return sum(int(h["NAXIS1"]) * int(h["NAXIS2"]) for h in shapes)
 
     def missing(self) -> list[Path]:
-        """Return the mosaics the fields to search should have and don't."""
+        """Return the mosaics the fields to search should have and do not."""
         return [
             p
             for name in self.mosaics()
@@ -291,11 +392,12 @@ class Config:
                 out.append(name)
                 continue
             try:
-                h = self._header(name, self.detect)
+                h = self._header(name, self.ref_band())
                 rows = math.ceil(int(h["NAXIS2"]) / self.tile)
                 cols = math.ceil(int(h["NAXIS1"]) / self.tile)
             except (OSError, KeyError, IndexError):
-                # check names it as missing or cut short, and cut as a field that failed
+                # check names it as missing or cut short, and cut reports it as
+                # a field that failed.
                 out.append(name)
                 continue
             out += [
@@ -307,24 +409,28 @@ class Config:
         """Return the mosaics to search, the configured ones or every one on disk."""
         if self.fields:
             return list(self.fields)
+        ref = self.ref_band()
         pre, post = (
-            part.format(band=self.detect, BAND=self.detect.upper())
+            part.format(band=ref, BAND=ref.upper())
             for part in self.pattern.split("{field}", 1)
         )
-        # escaped, as a folder like "data [2024]" would otherwise be a character class
+        # Escape the prefix and suffix because a folder like "data [2024]" would
+        # otherwise act as a character class.
         hits = glob.glob(glob.escape(pre) + "*" + glob.escape(post))  # noqa: PTH207 {field} can sit in a folder name
         found = (Path(f).as_posix() for f in hits)
         names = sorted(f[len(pre) : len(f) - len(post)] for f in found)
         if not names:
-            msg = f"No {self.detect} mosaics match {self.pattern}."
+            msg = f"No {ref} mosaics match {self.pattern}."
             raise SystemExit(msg)
         return names
 
 
 @contextmanager
 def written(path: Path) -> Generator[Path]:
-    """Yield a path beside `path` to write to, moved onto `path` once the block ends."""
-    tmp = path.with_name(f"{path.stem}.part{path.suffix}")
+    """Yield a path beside `path` to write to and move it onto `path` once done."""
+    # The process ID keeps parallel workers from colliding when they write the
+    # same shared file.
+    tmp = path.with_name(f"{path.stem}.part-{os.getpid()}{path.suffix}")
     try:
         yield tmp
         tmp.replace(path)
@@ -352,7 +458,8 @@ def _check_bands(path: Path, cfg: Config) -> None:
         msg = f"{path}'s pattern has {{field}} twice, so the config needs to list its"
         msg += " fields."
         raise SystemExit(msg)
-    missing = [b for b in (cfg.detect, *cfg.colour) if b not in cfg.bands]
+    check = cfg.colour if cfg.detect == CHI2_DETECT else (cfg.detect, *cfg.colour)
+    missing = [b for b in check if b not in cfg.bands]
     if missing:
         msg = f"{path} uses {missing} for detect or colour, but its bands are"
         msg += f" {list(cfg.bands)}."
@@ -360,9 +467,19 @@ def _check_bands(path: Path, cfg: Config) -> None:
 
 
 def _names(value: str | list[object], *, keep_case: bool) -> tuple[str, ...]:
-    # papers write F115W, but the column names and every test use f115w
+    # Papers write F115W, but the column names and every test use f115w.
     names = [str(value)] if isinstance(value, str) else [str(v) for v in value]
     return tuple(names if keep_case else (n.lower() for n in names))
+
+
+def _check_sizes(path: Path, s: Settings) -> None:
+    # A segment on both lists would share one id, and therefore one verdict.
+    if s.compact_a > s.stamp_a or s.compact_area > s.stamp_area:
+        msg = (
+            f"{path}'s compact_a and compact_area can't pass stamp_a and stamp_area, "
+            "or a segment could be on both lists."
+        )
+        raise SystemExit(msg)
 
 
 def _settings(path: Path, raw: object) -> Settings:
@@ -395,6 +512,7 @@ def _settings(path: Path, raw: object) -> Settings:
     if len(out.compact_bands) != 4 or len(out.psf_sharpest) != 4:  # noqa: PLR2004 the tests read four bands
         msg = f"{path}'s compact_bands and psf_sharpest need four each, shortest first."
         raise SystemExit(msg)
+    _check_sizes(path, out)
     if "blue_star" in out.skip:
         msg = f"{path} skips blue_star, a test that is blue in this version."
         raise SystemExit(msg)
@@ -413,6 +531,15 @@ def _unknown(path: Path, raw: dict[str, Any], known: set[str], *, what: str) -> 
             raise SystemExit(msg)
 
 
+def _path_arg(path: Path, key: str, value: str, *, here: Path) -> Path:
+    if value == str(HUB):
+        if key in {"artefacts", "label_model"}:
+            return HUB
+        msg = f"{path}'s {key} can't be 'hub'; give a file path."
+        raise SystemExit(msg)
+    return Path(value) if Path(value).is_absolute() else here / value
+
+
 def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
     here = path.resolve().parent
 
@@ -424,7 +551,7 @@ def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
     args["pattern"] = rel(raw["pattern"]).as_posix()
     for key in ("stars", "gaia", "artefacts", "label_model"):
         if isinstance(raw.get(key), str):
-            args[key] = HUB if raw[key] == str(HUB) else rel(raw[key])
+            args[key] = _path_arg(path, key, raw[key], here=here)
     for key in ("bands", "colour", "fields"):
         if key in raw:
             args[key] = _names(raw[key], keep_case=key == "fields")
@@ -438,7 +565,7 @@ def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def model_file(path: Path, name: str) -> Path:
-    """Return a model's file, downloading the published `name` for `hub`."""
+    """Return a model's file and download the published `name` for `hub`."""
     if path != HUB:
         return path
     from huggingface_hub import hf_hub_download  # noqa: PLC0415 only hub configs need it

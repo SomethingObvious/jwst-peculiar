@@ -12,14 +12,14 @@ jobs:
   python:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
-      # The CPU builds, as the tests use a small stand-in for DINO and the CUDA wheels
-      # are a couple of gigabytes. torchvision comes from the same index, since timm
-      # won't import with one built for another torch.
+      # Install the CPU builds because the tests use a small stand-in for DINO and
+      # the CUDA wheels are a couple of gigabytes. torchvision comes from the same
+      # index because timm will not import with a build for another torch version.
       - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
       - run: ruff check jwst_peculiar tests
@@ -28,7 +28,8 @@ jobs:
       - run: basedpyright
       - run: pytest -q
 
-  # The tests alone on each system and on the oldest and newest Python it supports.
+  # Run the tests alone on each operating system and on the oldest and newest
+  # supported Python versions.
   systems:
     strategy:
       fail-fast: false
@@ -37,14 +38,14 @@ jobs:
         python: ["3.11", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
       - if: runner.os != 'macOS'
         run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-      # not editable, so a module left out of the package fails here
+      # Install non-editably so a module left out of the package fails here.
       - run: pip install . pytest
       - run: pytest -q
       - run: jwst-peculiar --help
@@ -55,8 +56,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -66,3 +67,9 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
+      - run: npm run build
+      - name: Check viewer_static is up to date
+        working-directory: .
+        run: |
+          git diff --exit-code -- jwst_peculiar/viewer_static
+          test -z "$(git status --porcelain -- jwst_peculiar/viewer_static)"

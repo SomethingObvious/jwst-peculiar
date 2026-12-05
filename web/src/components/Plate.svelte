@@ -21,7 +21,8 @@
   let canvas: HTMLCanvasElement | undefined = $state();
   let cw = $state(0);
   let ch = $state(0);
-  // Zoom relative to fit and the view centre as a fraction of the image, so both carry across tiles.
+  // These store zoom relative to fit and the view centre as a fraction of the image,
+  // so both carry across tiles.
   let rel = $state(1);
   let cfx = $state(0.5);
   let cfy = $state(0.5);
@@ -69,22 +70,28 @@
     if (!canvas || !ctx) {
       return;
     }
-    // the backing store follows the device's pixels, so a stamp stays sharp at 1:1
+    // The backing store follows the device's pixels, so a stamp stays sharp at 1:1.
     const dpr = devicePixelRatio || 1;
-    canvas.width = Math.round(cw * dpr);
-    canvas.height = Math.round(ch * dpr);
+    const bw = Math.round(cw * dpr);
+    const bh = Math.round(ch * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     if (!data) {
       return;
     }
-    // smoothed when shrunk, and square pixels once each one is big enough to see
+    // The image is smoothed when shrunk, and pixels stay square once each one is
+    // big enough to see.
     ctx.imageSmoothingEnabled = zoom < 2;
     const [x, y] = toScreen(0, 0);
     ctx.drawImage(data.bitmap, x, y, W * zoom, H * zoom);
   });
 
-  // Furniture drawn over the canvas, kept to the part of the viewport the image covers.
+  // Furniture drawn over the canvas is kept to the part of the viewport that the
+  // image covers.
   const vis = $derived.by(() => {
     const [x0, y0] = toScreen(0, 0);
     const [x1, y1] = toScreen(W, H);
@@ -97,7 +104,7 @@
       : { l: 0, t: 0, w: cw, h: ch };
   });
   const ticks = $derived(
-    frame?.wcs && data && cw > 0
+    frame?.wcs && !tile.compact && data && cw > 0
       ? edgeTicks(
           vis.w,
           vis.h,
@@ -107,7 +114,8 @@
   );
   const compass = $derived(frame?.compass() ?? null);
   const bar = $derived(frame ? scaleBar(frame.arcsecPerPx / zoom) : null);
-  // The same edges in the frame's coordinates, which sit M outside the viewport.
+  // These are the same edges in the frame's coordinates, which sit M outside the
+  // viewport.
   const L = $derived(M + vis.l);
   const T = $derived(M + vis.t);
   const R = $derived(M + vis.l + vis.w);
@@ -118,9 +126,10 @@
     [L - 0.5, B + 0.5, -1, 1],
     [R + 0.5, B + 0.5, 1, 1],
   ]);
-  // Pointer: one drags to pan, two pinch, and the wheel zooms about the pointer.
+  // One pointer drags to pan, two pointers pinch, and the wheel zooms about the
+  // pointer.
   let drag: { x: number; y: number; cfx: number; cfy: number } | null = null;
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- nothing on screen reads it
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Nothing on screen reads this map.
   const down = new Map<number, [number, number]>();
 
   function local(e: { clientX: number; clientY: number }): [number, number] {
@@ -129,7 +138,10 @@
     return [e.clientX - r.left, e.clientY - r.top];
   }
 
-  /** Zooms by `f`, keeping the image point under viewport point (sx, sy) where it is. */
+  /**
+   * This zooms by `f` and keeps the image point under viewport point (sx, sy) where
+   * it is.
+   */
   function zoomAbout(sx: number, sy: number, f: number) {
     const [ix, iy] = toImage(sx, sy);
     const next = clampRel(rel * f);
@@ -142,7 +154,10 @@
     zoomAbout(cw / 2, ch / 2, f);
   }
 
-  /** Moves the view by a share of the viewport, so (1, 0) shows what was one screen to the right. */
+  /**
+   * This moves the view by a share of the viewport, so (1, 0) shows what was one
+   * screen to the right.
+   */
   export function panBy(dx: number, dy: number) {
     centreAt(cfx + (dx * cw) / zoom / W, cfy + (dy * ch) / zoom / H);
   }
@@ -367,7 +382,8 @@
     .toolbar {
       gap: 6px;
     }
-    /* On a phone every control flows in one wrap, so a group's last row isn't left half empty. */
+    /* On a phone every control flows in one wrap, so a group's last row is not left
+       half empty. */
     .group {
       display: contents;
     }
@@ -385,7 +401,8 @@
     min-height: 0;
     overflow: hidden;
   }
-  /* the Plate theme reads stamps as negatives, as plates were read on a light table */
+  /* The Plate theme reads stamps as negatives, the way plates were read on a light
+     table. */
   :global([data-theme='plate']) canvas {
     filter: grayscale(1) invert(1);
   }

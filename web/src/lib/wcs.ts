@@ -3,7 +3,7 @@ export type WcsCards = Record<string, string | number | boolean | undefined>;
 const D2R = Math.PI / 180;
 const R2D = 180 / Math.PI;
 
-/** A celestial TAN (gnomonic) WCS. Pixels are 1-based FITS pixels. */
+/** Tan represents a celestial TAN (gnomonic) WCS. Pixels are 1-based FITS pixels. */
 export class Tan {
   readonly crpix: [number, number];
   readonly crval: [number, number];
@@ -17,12 +17,17 @@ export class Tan {
     };
     const t1 = String(cards['CTYPE1'] ?? 'RA---TAN');
     const t2 = String(cards['CTYPE2'] ?? 'DEC--TAN');
-    if (!t1.endsWith('-TAN') || !t2.endsWith('-TAN')) {
+    if (!/-TAN(?:-SIP)?$/u.test(t1) || !/-TAN(?:-SIP)?$/u.test(t2)) {
       throw new Error(`WCS is ${t1} ${t2}, but the viewer only reads TAN`);
     }
     this.crpix = [num('CRPIX1', 0), num('CRPIX2', 0)];
     this.crval = [num('CRVAL1', 0), num('CRVAL2', 0)];
-    if (cards['CD1_1'] !== undefined || cards['CD2_2'] !== undefined) {
+    if (
+      cards['CD1_1'] !== undefined ||
+      cards['CD1_2'] !== undefined ||
+      cards['CD2_1'] !== undefined ||
+      cards['CD2_2'] !== undefined
+    ) {
       this.cd = [num('CD1_1', 0), num('CD1_2', 0), num('CD2_1', 0), num('CD2_2', 0)];
     } else {
       const c1 = num('CDELT1', 1);
@@ -62,6 +67,9 @@ export class Tan {
     const dr = dec * D2R;
     const cosc =
       Math.sin(dr) * Math.sin(d0) + Math.cos(dr) * Math.cos(d0) * Math.cos(da);
+    if (cosc <= 0) {
+      return [NaN, NaN];
+    }
     const xi = ((Math.cos(dr) * Math.sin(da)) / cosc) * R2D;
     const eta =
       ((Math.sin(dr) * Math.cos(d0) - Math.cos(dr) * Math.sin(d0) * Math.cos(da)) /
@@ -72,7 +80,10 @@ export class Tan {
   }
 }
 
-/** The mosaic's WCS, or null when it has none or one the viewer can't read. */
+/**
+ * This returns the mosaic's WCS, or null when it has none or one that the viewer
+ * cannot read.
+ */
 export function tanOf(cards: WcsCards | undefined): Tan | null {
   if (!cards) {
     return null;
@@ -86,7 +97,7 @@ export function tanOf(cards: WcsCards | undefined): Tan | null {
 
 type Vec3 = readonly [number, number, number];
 
-// ICRS to galactic rotation, as astropy uses it.
+// This is the ICRS to galactic rotation, the way astropy uses it.
 const GAL: readonly [Vec3, Vec3, Vec3] = [
   [-0.0548755604162154, -0.873437090234885, -0.4838350155487132],
   [0.4941094278755837, -0.4448296299600112, 0.746982244497219],
@@ -121,28 +132,28 @@ function sexa(value: number, places: number, wrap = 0): string {
   return `${String(d).padStart(2, '0')}:${String(m).padStart(2, '0')}:${s}`;
 }
 
-/** RA in degrees as hh:mm:ss.ss */
+/** This formats RA in degrees as hh:mm:ss.ss. */
 export function raHms(ra: number, places = 2): string {
   return sexa((((ra % 360) + 360) % 360) / 15, places, 24);
 }
 
-/** The typographic minus for negative values, a plus otherwise. */
+/** This returns the typographic minus for negative values and a plus otherwise. */
 export function signOf(v: number): string {
   return v < 0 ? '−' : '+';
 }
 
-/** Dec in degrees as +dd:mm:ss.s, with a real minus sign. */
+/** This formats Dec in degrees as +dd:mm:ss.s, with a real minus sign. */
 export function decDms(dec: number, places = 1): string {
   return signOf(dec) + sexa(dec, places);
 }
 
-/** Formats a number with a typographic minus when it is negative. */
+/** This formats a number with a typographic minus when it is negative. */
 export function signed(v: number, digits: number): string {
   const s = Math.abs(v).toFixed(digits);
   return v < 0 && Number(s) !== 0 ? signOf(v) + s : s;
 }
 
-/** Angular separation in degrees. */
+/** This computes angular separation in degrees. */
 export function separation(
   ra1: number,
   dec1: number,

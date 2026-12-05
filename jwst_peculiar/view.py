@@ -1,7 +1,7 @@
 """`view`: open a list of objects in the web viewer, to judge and label them.
 
 A row with a `tile` takes its picture from the compact list's tiles, so one list can
-mix both kinds.
+mix both kinds, and a `description` column shows in the viewer beside each object.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import TYPE_CHECKING, Any
 
 from astropy.wcs import WCS
@@ -45,15 +46,28 @@ class ObjectTile:
     compact: bool
 
 
-def _entry(rank: int, row: pd.Series[Any], meta: dict[str, Any]) -> dict[str, Any]:
+def _rank(row: pd.Series[Any], default: int) -> int:
+    val = row.get("rank")
+    return int(val) if val is not None and np.isfinite(float(val)) else default
+
+
+def _entry(
+    rank: int, row: pd.Series[Any], meta: dict[str, Any], *, compact: bool = False
+) -> dict[str, Any]:
     # the stamp's square on the field, which is the middle colour band's grid
     x, y = WCS(meta["wcs"]).all_world2pix(row.ra, row.dec, 0)
     h = float(row.half) / float(meta["pixel_scale_arcsec"])
     score = row.get("score", row.get("similarity"))
+    about = row.get("description")
     return {
+        **({"description": about} if isinstance(about, str) and about else {}),
+        **({"compact": True} if compact else {}),
         "key": row.id,
         "rank": rank,
-        "score": None if score is None else float(score),
+        # JSON has no NaN, so a blank score goes out as null
+        "score": None
+        if score is None or not np.isfinite(float(score))
+        else float(score),
         "mosaic": row.field,
         "x0": round(float(x) - h, 2),
         "y0": round(float(y) - h, 2),
@@ -71,6 +85,10 @@ class ObjectBundle:
         self.run_dir = cfg.out
         self.root = cfg.out / "fields"
         shown = pd.read_csv(listing, dtype={"field": str})
+        for col in ("id", "field", "ra", "dec", "half"):
+            if col not in shown or shown[col].isna().any():
+                msg = f"Every row of {listing.name} needs {col}."
+                raise SystemExit(msg)
         tile = shown.get("tile", pd.Series(np.nan, index=shown.index))
         small = tile.notna().to_numpy()
         self._compact = (
@@ -84,20 +102,35 @@ class ObjectBundle:
             if not small[shown.field.to_numpy() == f].all():
                 ids = pd.read_csv(self.root / f / "objects.csv", usecols=["label"])
                 rows.update({f"{f}:{lab}": i for i, lab in enumerate(ids.label)})
+        missing = [
+            k for k, s in zip(shown.id, small, strict=True) if not s and k not in rows
+        ]
+        if missing:
+            msg = f"{listing.name} lists {missing[0]}, which isn't in {self.root}."
+            raise SystemExit(msg)
         self.tiles = [
             ObjectTile(k, f, int(n) if s else rows[k], compact=bool(s))
             for k, f, n, s in zip(shown.id, shown.field, tile, small, strict=True)
         ]
+        self.tile_keys = frozenset(t.key for t in self.tiles)
         entries = [
-            _entry(i + 1, r, mosaics[r.field])
-            for i, (_, r) in enumerate(shown.iterrows())
+            _entry(
+                _rank(shown.iloc[i], i + 1),
+                shown.iloc[i],
+                mosaics[shown.field.iloc[i]],
+                compact=bool(small[i]),
+            )
+            for i in range(len(shown))
         ]
         self._stamps: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        run_id = f"{cfg.name} {listing.stem}"
         self.index: dict[str, Any] = {
             "version": 1,
             "writable": writable,
             "run": {
-                "name": f"{cfg.name} {listing.stem}",
+                "id": run_id,
+                "name": run_id,
                 "created": datetime.fromtimestamp(
                     listing.stat().st_mtime, UTC
                 ).isoformat(),
@@ -106,15 +139,29 @@ class ObjectBundle:
             "tiles": entries,
         }
 
+    def close(self) -> None:
+        """Close any memory-mapped stamp arrays opened for this list."""
+        with self._lock:
+            arrays = [*self._stamps.values(), self._compact]
+            self._stamps.clear()
+            self._compact = None
+        for arr in arrays:
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                mm.close()
+
     def _png(self, i: int) -> bytes:
         tile = self.tiles[i]
         if tile.compact and self._compact is not None:
             stamp = self._compact[tile.row]
         else:
-            if tile.field not in self._stamps:
-                path = self.root / tile.field / "stamps.npy"
-                self._stamps[tile.field] = np.load(path, mmap_mode="r")
-            stamp = self._stamps[tile.field][tile.row]
+            with self._lock:
+                stamps = self._stamps.get(tile.field)
+                if stamps is None:
+                    path = self.root / tile.field / "stamps.npy"
+                    stamps = np.load(path, mmap_mode="r")
+                    self._stamps[tile.field] = stamps
+            stamp = stamps[tile.row]
         # the stamp's first row is its lowest, and the viewer wants the top row first
         out = io.BytesIO()
         Image.fromarray(np.asarray(stamp[::-1])).save(out, "png")
@@ -126,11 +173,14 @@ class ObjectBundle:
         if path in ("index.json", "verdicts.json"):
             data = self.index if path == "index.json" else read_verdicts(self.run_dir)
             return json.dumps(data).encode(), "application/json"
-        if folder == "mosaics" and name.removesuffix(".png") in self.index["mosaics"]:
-            png = self.root / name.removesuffix(".png") / "field.png"
-            return png.read_bytes(), "image/png"
-        stem = Path(name).stem
-        if folder != "tiles" or not stem.isdigit() or int(stem) >= len(self.tiles):
+        if folder == "mosaics" and name.endswith(".png"):
+            field = name[:-4]
+            if field in self.index["mosaics"]:
+                return (self.root / field / "field.png").read_bytes(), "image/png"
+        if folder != "tiles" or not name.endswith(".png"):
+            raise FileNotFoundError(path)
+        stem = name[:-4]
+        if not stem.isascii() or not stem.isdigit() or int(stem) >= len(self.tiles):
             raise FileNotFoundError(path)
         return self._png(int(stem)), "image/png"
 
@@ -214,7 +264,13 @@ def add_site_meta(bundle: ObjectBundle, out_dir: Path, site_url: str) -> None:
         "isAccessibleForFree": True,
         "image": url + "social.png",
     }
-    page = page.replace("  </head>", _head_tags(url, run["name"], ld), 1)
+    page = re.sub(
+        r"[ \t]*</head>",
+        lambda _: _head_tags(url, run["name"], ld),
+        page,
+        count=1,
+        flags=re.IGNORECASE,
+    )
     (out_dir / "index.html").write_text(page, encoding="utf-8")
     (out_dir / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -256,6 +312,8 @@ def _head_tags(url: str, name: str, ld: dict[str, Any]) -> str:
 
 def _social_card(bundle: ObjectBundle, path: Path) -> None:
     """Save a 1200 by 630 crop of the top object's field preview, centred on it."""
+    if not bundle.index["tiles"]:
+        return
     top = bundle.index["tiles"][0]
     preview, _ = bundle.read(f"mosaics/{top['mosaic']}.png")
     with Image.open(io.BytesIO(preview)) as src:
@@ -278,8 +336,8 @@ def _card_box(
     cy = (h_field - top["y0"] - top["size"] / 2) * scale
     # Half the field's height keeps the card on the field, clear of gaps between
     # detectors, and still shows plenty of sky around the object.
-    h = min(height // 2, round(width * 630 / 1200))
-    w = round(h * 1200 / 630)
+    h = max(1, min(height // 2, round(width * 630 / 1200)))
+    w = max(1, min(width, round(h * 1200 / 630)))
     # Kept off blank columns and rows, like the gap between NIRCam's modules.
     left = _card_start(lit.mean(axis=0), cx, w)
     upper = _card_start(lit.mean(axis=1), cy, h)
@@ -295,7 +353,10 @@ def lit_span(
     lit: npt.NDArray[np.floating[Any]], centre: float, length: int
 ) -> tuple[int, int]:
     """Find the run of indices around `centre` that is lit, 5 at a time."""
-    good = np.convolve(lit, np.ones(5) / 5, mode="same") >= 0.25 * np.median(lit)
+    nz = lit[lit > 0]
+    if not len(nz):
+        return 0, len(lit)
+    good = np.convolve(lit, np.ones(5) / 5, mode="same") >= 0.25 * np.median(nz)
     i = min(max(int(centre), 0), len(lit) - 1)
     if not good[i]:
         return 0, len(lit)
@@ -313,7 +374,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     p.add_argument(
         "--list",
         default="rank.csv",
-        help="a list in the run folder, rank.csv by default, or compact.csv",
+        help="a list in the run folder, rank.csv by default, or compact.csv, "
+        "colour.csv, sample.csv or like.csv",
     )
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", dest="browser", action="store_false")
@@ -336,10 +398,13 @@ def main(cfg: Config, argv: list[str]) -> int:
     bundle = ObjectBundle(cfg, listing, writable=a.export is None)
     if a.name:
         bundle.index["run"]["name"] = a.name
-    if a.export is not None:
-        export(bundle, a.export, app)
-        if a.site_url:
-            add_site_meta(bundle, a.export, a.site_url)
-    else:
-        serve(bundle, port=a.port, browser=a.browser)
+    try:
+        if a.export is not None:
+            export(bundle, a.export, app)
+            if a.site_url:
+                add_site_meta(bundle, a.export, a.site_url)
+        else:
+            serve(bundle, port=a.port, browser=a.browser)
+    finally:
+        bundle.close()
     return 0

@@ -20,3 +20,13 @@ def test_a_path_the_output_cannot_encode_prints_escaped_not_crashing(
     out.flush()
     said = out.buffer.getvalue()
     assert b"list in C:\\\\u65e5\\u672c\\rank.csv" in said
+
+
+@pytest.mark.parametrize("step", ["cut", "run"])
+def test_step_help_works_without_a_config(
+    capsys: pytest.CaptureFixture[str], step: str
+) -> None:
+    with pytest.raises(SystemExit) as done:
+        cli.main([step, "--help"])
+    assert done.value.code == 0
+    assert "--workers" in capsys.readouterr().out

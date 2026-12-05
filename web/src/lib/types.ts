@@ -27,6 +27,10 @@ export interface TileInfo {
   size: number;
   ra: number;
   dec: number;
+  /** From the list's description column, when it has one. */
+  description?: string;
+  /** True for a 2x2 four-panel compact tile, where each panel spans `size`. */
+  compact?: boolean;
 }
 
 export interface Bundle {

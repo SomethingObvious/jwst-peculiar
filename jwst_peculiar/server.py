@@ -49,6 +49,7 @@ def serve(bundle: ObjectBundle, *, port: int, browser: bool) -> None:
         pass
     finally:
         server.server_close()
+        bundle.close()
 
 
 def open_server(bundle: ObjectBundle, port: int) -> Server:
@@ -123,9 +124,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if "\\" in path or ":" in path:
             raise FileNotFoundError(path)
         if path.startswith("run/"):
+            sub = path[4:]
             # List files are named by rank, so another list on this port reuses the
             # names and a cached copy would show the wrong object.
-            return (*self.bundle.read(path[4:]), False)
+            if sub == "verdicts.json":
+                with self.lock:
+                    return (*self.bundle.read(sub), False)
+            return (*self.bundle.read(sub), False)
         target = (APP_DIR / path).resolve()
         if not target.is_relative_to(APP_DIR) or not target.is_file():
             raise FileNotFoundError(path)
@@ -180,7 +185,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(max(0, min(length, 1 << 20))))
         key = str(body["key"])
-        if key not in {t.key for t in self.bundle.tiles}:
+        if key not in self.bundle.tile_keys:
             msg = f"{key} isn't in this list"
             raise KeyError(msg)
         star = body.get("star", False)

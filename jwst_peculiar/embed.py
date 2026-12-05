@@ -7,6 +7,7 @@ so an embedding doesn't depend on which way the object faces.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 from huggingface_hub import constants, try_to_load_from_cache
@@ -26,8 +27,12 @@ if TYPE_CHECKING:
 
 BATCH = 32
 ENCODERS = {
-    size: f"hf_hub:mwalmsley/zoobot-encoder-convnext_{size}"
-    for size in ("nano", "small", "base")
+    **{
+        size: f"hf_hub:mwalmsley/zoobot-encoder-convnext_{size}"
+        for size in ("nano", "small", "base")
+    },
+    "euclid-mae": "hf_hub:mwalmsley/euclid-dr1-mae",
+    "greyscale": "hf_hub:mwalmsley/zoobot-encoder-greyscale-convnext_nano",
 }
 
 
@@ -87,7 +92,12 @@ def _over_views(
 ) -> torch.Tensor:
     # the mean of f over each stamp's four turns and their mirror images
     out = []
-    with torch.inference_mode():
+    amp = (
+        torch.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda"
+        else nullcontext()
+    )
+    with torch.inference_mode(), amp:
         # once even with no stamps, so a tile with no objects gets (0, d) rows
         for i in range(0, max(len(stamps), 1), BATCH):
             # a copy, as the stamps are a read-only memory map
@@ -108,6 +118,68 @@ def embed(
     ).numpy()
 
 
+def _resolve_band_device(
+    model: torch.nn.Module | None, device: torch.device | str | None
+) -> torch.device:
+    if isinstance(device, torch.device):
+        return device
+    if isinstance(device, str):
+        return resolve_device(device)
+    if model is not None:
+        param = next(model.parameters(), None)
+        return param.device if param is not None else torch.device("cpu")
+    return resolve_device("auto")
+
+
+def _over_views_single(
+    band: npt.NDArray[np.generic],
+    net: torch.nn.Module,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    out: list[torch.Tensor] = []
+    scale = 255.0 if np.issubdtype(band.dtype, np.integer) else 1.0
+    amp = (
+        torch.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda"
+        else nullcontext()
+    )
+    with torch.inference_mode(), amp:
+        for i in range(0, max(len(band), 1), BATCH):
+            chunk = np.array(band[i : i + BATCH], dtype=np.float32) / scale
+            x = torch.from_numpy(chunk).to(device).unsqueeze(1)
+            turns = [torch.rot90(x, k, (2, 3)) for k in range(4)]
+            views = turns + [v.flip(3) for v in turns]
+            out.append(torch.stack([net(v).float() for v in views]).mean(0).cpu())
+    return torch.cat(out)
+
+
+def embed_per_band(
+    bands_array: npt.NDArray[np.generic],
+    *,
+    model: torch.nn.Module | None = None,
+    device: torch.device | str | None = None,
+) -> npt.NDArray[np.float32]:
+    """Embed (n, n_bands, H, W) greyscale stamps per band as unit vectors."""
+    expected_dims = 4
+    if bands_array.ndim != expected_dims:
+        msg = f"Expected (N_obj, N_bands, H, W) array, got shape {bands_array.shape}."
+        raise ValueError(msg)
+    target = _resolve_band_device(model, device)
+    net = (
+        load_encoder("greyscale", target) if model is None else model.eval().to(target)
+    )
+    parts = [
+        torch.nn.functional.normalize(
+            _over_views_single(bands_array[:, b], net, device=target), dim=1
+        )
+        for b in range(bands_array.shape[1])
+    ]
+    if not parts:
+        return np.zeros((bands_array.shape[0], 0), dtype=np.float32)
+    return torch.cat(parts, dim=1).numpy().astype(np.float32, copy=False)
+
+
 def classifier() -> torch.nn.Sequential:
     """Return Zoobot nano's shape with a one-unit head, as artefact models are saved."""
     net = timm.create_model("convnext_nano", pretrained=False, num_classes=0)
@@ -119,15 +191,35 @@ def artefact_chances(
 ) -> tuple[npt.NDArray[np.float32], float]:
     """Return each tile's mean chance of being an artefact, and the cut saved with them.
 
-    `tiles` holds the same candidates drawn each way the file has a model for.
+    `tiles` holds the same candidates drawn each way the file has a model for. A
+    file can hold several models for one drawing, as `peak`, `peak.1` and so on,
+    trained alike from different seeds, and they're averaged.
+
+    Returns:
+        Mean artefact probabilities per tile and the saved threshold.
+
+    Raises:
+        SystemExit: If the checkpoint has no models matching the keys of `tiles`.
     """
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    pairs = [
+        (key, drawn)
+        for which, drawn in tiles.items()
+        for key in saved
+        if key.split(".")[0] == which
+    ]
+    if not pairs:
+        msg = f"{path} has no models matching {sorted(tiles)}."
+        raise SystemExit(msg)
+    net = classifier().eval().to(device)
+
+    # sigmoid in fp32 so bf16 autocast doesn't quantize probabilities
+    def chance(v: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(net(v).float())
+
     out = []
-    for which, drawn in tiles.items():
-        net = classifier()
-        net.load_state_dict(saved[which])
-        net.eval().to(device)
-        chance = torch.nn.Sequential(net, torch.nn.Sigmoid())
+    for key, drawn in pairs:
+        net.load_state_dict(saved[key])
         out.append(_over_views(drawn, chance, device=device)[:, 0])
     return torch.stack(out).mean(0).numpy(), float(saved["cut"])
 

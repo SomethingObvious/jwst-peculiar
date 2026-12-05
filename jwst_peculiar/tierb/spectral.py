@@ -1,0 +1,718 @@
+"""Engine 2: OmniSpectra alignment, frozen readout, and SED Bayes factors."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F  # noqa: N812 standard PyTorch functional alias
+from torch.utils.checkpoint import checkpoint
+from typing_extensions import override
+
+if TYPE_CHECKING:
+    import numpy.typing as npt
+
+    Floats = npt.NDArray[np.float64]
+
+SLIT_FWHM_CAP_ARCSEC = 0.20
+OIII_5007_REST_UM = 0.5007
+NIRSPEC_RED_EDGE_UM = 5.25
+OIII_MAX_REDSHIFT = NIRSPEC_RED_EDGE_UM / OIII_5007_REST_UM - 1.0  # ~9.485 / 9.59 guard
+HEII_1640_REST_UM = 0.1640
+LYA_1216_REST_UM = 0.1216
+BALMER_BREAK_REST_UM = 0.3646
+BD_TROUGH_CENTERS_UM = (1.40, 1.68, 1.90, 2.30, 2.70, 3.30)
+BD_TEFF_GRID_K = (500.0, 750.0, 1000.0, 1300.0)
+SIGLIP_INIT_LOG_TEMP = math.log(10.0)
+SIGLIP_INIT_BIAS = -5.0
+MIN_CHI2_DENOM = 1e-24
+MIN_VEC_NORM = 1e-12
+MIN_SED_BANDS = 3
+MAX_READOUT_HEADS = 16
+MAX_READOUT_HEAD_DIM = 96
+MIN_READOUT_HEAD_DIM = 16
+SED_CHUNK_SIZE = 4096
+SED_CLASS_KEYS = (
+    "lrd",
+    "brown_dwarf",
+    "lrd_vs_bd",
+    "dropout_z10",
+    "balmer_break",
+    "oiii",
+    "pop3_heii",
+)
+
+SpecRopeTable = tuple[torch.Tensor, torch.Tensor]
+
+
+@dataclass(frozen=True)
+class SpectralConfig:
+    """Architecture config for OmniSpectra continuous log-lambda encoder."""
+
+    depth: int = 6
+    embed_dim: int = 384
+    num_heads: int = 6
+    mlp_dim: int = 1024
+    out_dim: int = 512
+    grad_checkpointing: bool = False
+    max_seq_len: int = 1024
+
+
+SPECTRAL_PRESETS: dict[str, SpectralConfig] = {
+    "tiny": SpectralConfig(depth=2, embed_dim=64, num_heads=4, mlp_dim=192, out_dim=64),
+    "omni_12m": SpectralConfig(
+        depth=6, embed_dim=384, num_heads=6, mlp_dim=1024, out_dim=512
+    ),
+}
+
+
+@dataclass(frozen=True)
+class _SedChunkContext:
+    safe_f: Floats
+    ivar: Floats
+    y2: Floats
+    log_n: Floats
+
+
+def clamp_effective_fwhm(fwhm_src_arcsec: float) -> float:
+    """Clamp source FWHM to NIRSpec 0.20-arcsec MSA shutter width."""
+    return min(max(float(fwhm_src_arcsec), 0.02), SLIT_FWHM_CAP_ARCSEC)
+
+
+def _precompute_log_lambda_rope(log_lam: torch.Tensor, head_dim: int) -> SpecRopeTable:
+    """Precompute ascending FP32 log-spaced rotary tables spanning R~2700."""
+    half = head_dim // 2
+    freqs = torch.exp(
+        torch.linspace(
+            math.log(1.0),
+            math.log(3000.0),
+            half,
+            device=log_lam.device,
+            dtype=torch.float32,
+        )
+    )
+    ang = log_lam.float()[:, :, None] * freqs[None, None, :]
+    return torch.cos(ang)[:, None, :, :], torch.sin(ang)[:, None, :, :]
+
+
+def _apply_log_lambda_rope(x: torch.Tensor, rope: SpecRopeTable) -> torch.Tensor:
+    cos, sin = rope
+    half = cos.shape[-1]
+    d_h = x.shape[-1]
+    x_f = x.float()
+    x1, x2 = x_f[..., :half], x_f[..., half : 2 * half]
+    rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    out = torch.cat([rot, x_f[..., 2 * half :]], dim=-1) if 2 * half < d_h else rot
+    return out.to(dtype=x.dtype)
+
+
+class _SpecBlock(nn.Module):
+    def __init__(self, cfg: SpectralConfig) -> None:
+        super().__init__()
+        self.num_heads = cfg.num_heads
+        self.head_dim = cfg.embed_dim // cfg.num_heads
+        self.n1 = nn.LayerNorm(cfg.embed_dim)
+        self.qkv = nn.Linear(cfg.embed_dim, 3 * cfg.embed_dim, bias=False)
+        self.proj = nn.Linear(cfg.embed_dim, cfg.embed_dim, bias=False)
+        self.n2 = nn.LayerNorm(cfg.embed_dim)
+        self.w12 = nn.Linear(cfg.embed_dim, 2 * cfg.mlp_dim, bias=False)
+        self.w3 = nn.Linear(cfg.mlp_dim, cfg.embed_dim, bias=False)
+
+    @override
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: SpecRopeTable,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, seq, dim = x.shape
+        qkv = self.qkv(self.n1(x)).view(bsz, seq, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = _apply_log_lambda_rope(q.transpose(1, 2), rope)
+        k = _apply_log_lambda_rope(k.transpose(1, 2), rope)
+        attn = F.scaled_dot_product_attention(
+            q, k, v.transpose(1, 2), attn_mask=valid_mask[:, None, None, :]
+        )
+        h = x + self.proj(attn.transpose(1, 2).reshape(bsz, seq, dim))
+        g, u = self.w12(self.n2(h)).chunk(2, dim=-1)
+        return cast("torch.Tensor", h + self.w3(F.silu(g) * u))
+
+
+def _downsample_long_seq(
+    h: torch.Tensor,
+    log_lam: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    max_seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pool long grating spectra (T > max_seq_len) with valid-aware strided avg."""
+    bsz, seq, dim = h.shape
+    stride = math.ceil(seq / max(1, max_seq_len))
+    pad = (stride - (seq % stride)) % stride
+    if pad > 0:
+        h = F.pad(h, (0, 0, 0, pad))
+        log_lam = F.pad(log_lam, (0, pad))
+        valid = F.pad(valid, (0, pad), value=False)
+    v_win = valid.view(bsz, -1, stride)
+    w_f = v_win.float()
+    cnt = w_f.sum(dim=2).clamp(min=1.0)
+    h_pool = (h.view(bsz, -1, stride, dim) * w_f.to(dtype=h.dtype)[..., None]).sum(
+        dim=2
+    ) / cnt.to(dtype=h.dtype)[..., None]
+    return (
+        h_pool,
+        (log_lam.view(bsz, -1, stride) * w_f).sum(dim=2) / cnt,
+        v_win.any(dim=2),
+    )
+
+
+class OmniSpectraEncoder(nn.Module):
+    """Wavelength-native 1D NIRSpec encoder with continuous log-lambda RoPE."""
+
+    def __init__(self, cfg: SpectralConfig | None = None) -> None:
+        super().__init__()
+        self.cfg = SpectralConfig() if cfg is None else cfg
+        self.grad_checkpointing = self.cfg.grad_checkpointing
+        self.head_dim = self.cfg.embed_dim // self.cfg.num_heads
+        self.in_proj = nn.Sequential(
+            nn.Linear(5, self.cfg.embed_dim),
+            nn.GELU(),
+            nn.Linear(self.cfg.embed_dim, self.cfg.embed_dim),
+        )
+        self.blocks = nn.ModuleList([
+            _SpecBlock(self.cfg) for _ in range(self.cfg.depth)
+        ])
+        self.norm = nn.LayerNorm(self.cfg.embed_dim)
+        self.out_proj = nn.Linear(self.cfg.embed_dim, self.cfg.out_dim)
+
+    def _prepare_tokens(
+        self,
+        flux: torch.Tensor,
+        ivar: torch.Tensor,
+        *,
+        lam_um: torch.Tensor,
+        res_r: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        flux_f, ivar_f = flux.float(), ivar.float()
+        lam_f, res_f = lam_um.float(), res_r.float()
+        valid = (
+            torch.isfinite(flux_f)
+            & torch.isfinite(ivar_f)
+            & (ivar_f > 0.0)
+            & torch.isfinite(lam_f)
+            & (lam_f > 0.0)
+            & torch.isfinite(res_f)
+            & (res_f > 0.0)
+        )
+        sigma = torch.rsqrt(torch.where(valid, ivar_f, 1.0).clamp(min=1e-30))
+        med_sig = (
+            torch
+            .nanmedian(torch.where(valid, sigma, float("nan")), dim=-1, keepdim=True)
+            .values.nan_to_num(nan=1.0)
+            .clamp(min=1e-12)
+        )
+        log_lam = torch.where(
+            valid, torch.log(torch.where(valid, lam_f, 1.0).clamp(min=0.1)), 0.0
+        )
+        feats = torch.stack(
+            [
+                torch.where(
+                    valid,
+                    torch.asinh(torch.where(valid, flux_f, 0.0) / (3.0 * med_sig)),
+                    0.0,
+                ),
+                torch.where(
+                    valid,
+                    torch.log((sigma / med_sig).clamp(min=1e-6)).clamp(-6.0, 6.0),
+                    0.0,
+                ),
+                log_lam,
+                torch.where(
+                    valid,
+                    torch.log(torch.where(valid, res_f, 100.0).clamp(min=10.0)),
+                    0.0,
+                ),
+                valid.float(),
+            ],
+            dim=-1,
+        ).to(dtype=cast("nn.Linear", self.in_proj[0]).weight.dtype)
+        return cast("torch.Tensor", self.in_proj(feats)), log_lam, valid
+
+    @override
+    def forward(
+        self,
+        flux: torch.Tensor,
+        ivar: torch.Tensor,
+        *,
+        lam_um: torch.Tensor,
+        res_r: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode variable-grid NIRSpec spectra into unit-normalized embeddings."""
+        h, log_lam, valid = self._prepare_tokens(flux, ivar, lam_um=lam_um, res_r=res_r)
+        if h.shape[1] > self.cfg.max_seq_len:
+            h, log_lam, valid = _downsample_long_seq(
+                h, log_lam, valid, max_seq_len=self.cfg.max_seq_len
+            )
+        row_has_valid = valid.any(dim=-1, keepdim=True)
+        safe_valid = valid.clone()
+        safe_valid[:, 0] |= ~row_has_valid.squeeze(-1)
+        rope = _precompute_log_lambda_rope(log_lam, self.head_dim)
+        for blk in self.blocks:
+            if self.grad_checkpointing and self.training:
+                h = cast(
+                    "torch.Tensor",
+                    checkpoint(blk, h, rope, safe_valid, use_reentrant=False),
+                )
+            else:
+                h = blk(h, rope, safe_valid)
+        h = self.norm(h)
+        w = valid.to(dtype=h.dtype).unsqueeze(-1)
+        pooled = (h * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
+        out = F.normalize(self.out_proj(pooled), dim=-1)
+        return torch.where(row_has_valid, out, torch.zeros_like(out))
+
+
+def _choose_readout_heads(in_dim: int) -> int:
+    for heads in range(MAX_READOUT_HEADS, 0, -1):
+        head_dim = in_dim // heads
+        if (
+            in_dim % heads == 0
+            and MIN_READOUT_HEAD_DIM <= head_dim <= MAX_READOUT_HEAD_DIM
+        ):
+            return heads
+    for heads in range(1, in_dim + 1):
+        if in_dim % heads == 0 and in_dim // heads <= MAX_READOUT_HEAD_DIM:
+            return heads
+    return 1
+
+
+class FrozenInlineSpectralReadout(nn.Module):
+    """100% frozen Engine 1 inline multi-layer attentive readout (0.00% drift)."""
+
+    def __init__(self, in_dim: int, out_dim: int = 512, num_layers: int = 3) -> None:
+        super().__init__()
+        self.num_heads = _choose_readout_heads(in_dim)
+        self.head_dim = in_dim // self.num_heads
+        self.layer_weights = nn.Parameter(torch.zeros(num_layers))
+        self.query = nn.Parameter(
+            torch.randn(1, self.num_heads, 1, self.head_dim) * 0.02
+        )
+        self.norm = nn.LayerNorm(in_dim)
+        self.kv_proj = nn.Linear(in_dim, 2 * in_dim, bias=False)
+        self.out_proj = nn.Linear(in_dim, in_dim, bias=False)
+        self.head = nn.Sequential(
+            nn.Linear(in_dim, in_dim),
+            nn.GELU(),
+            nn.Linear(in_dim, out_dim),
+        )
+
+    def _fuse_layers(self, layer_tokens: list[torch.Tensor]) -> torch.Tensor:
+        dt = self.layer_weights.dtype
+        weights = torch.softmax(self.layer_weights, dim=0)
+        fused = sum(
+            w * tok.detach().to(dtype=dt)
+            for w, tok in zip(weights, layer_tokens, strict=True)
+        )
+        return cast("torch.Tensor", self.norm(cast("torch.Tensor", fused)))
+
+    @override
+    def forward(
+        self, layer_tokens: list[torch.Tensor], pad_valid: torch.Tensor
+    ) -> torch.Tensor:
+        """Pool frozen Engine 1 layer tokens inline into normalized spectral space."""
+        h = self._fuse_layers(layer_tokens)
+        bsz, seq, dim = h.shape
+        k, v = (
+            self
+            .kv_proj(h)
+            .view(bsz, seq, 2, self.num_heads, self.head_dim)
+            .unbind(dim=2)
+        )
+        q = self.query.to(dtype=h.dtype).expand(bsz, -1, -1, -1)
+        row_has_valid = pad_valid.any(dim=-1, keepdim=True)
+        safe_valid = pad_valid.clone()
+        safe_valid[:, 0] |= ~row_has_valid.squeeze(-1)
+        attn = F.scaled_dot_product_attention(
+            q,
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attn_mask=safe_valid[:, None, None, :],
+        )
+        out = F.normalize(
+            self.head(self.out_proj(attn.transpose(1, 2).reshape(bsz, dim))), dim=-1
+        )
+        return torch.where(row_has_valid, out, torch.zeros_like(out))
+
+
+def ipsw_siglip_loss(
+    z_img: torch.Tensor,
+    z_spec: torch.Tensor,
+    *,
+    sample_weights: torch.Tensor | None = None,
+    log_temp: torch.Tensor | float = SIGLIP_INIT_LOG_TEMP,
+    bias: torch.Tensor | float = SIGLIP_INIT_BIAS,
+) -> torch.Tensor:
+    """Inverse-propensity-weighted SigLIP loss aligning frozen image & spectra."""
+    lt = (
+        log_temp.to(device=z_img.device, dtype=torch.float32)
+        if isinstance(log_temp, torch.Tensor)
+        else torch.tensor(log_temp, device=z_img.device, dtype=torch.float32)
+    )
+    b_val = (
+        bias.to(device=z_img.device, dtype=torch.float32)
+        if isinstance(bias, torch.Tensor)
+        else torch.tensor(bias, device=z_img.device, dtype=torch.float32)
+    )
+    scale = torch.exp(lt.clamp(max=math.log(100.0)))
+    logits = scale * (z_img.float() @ z_spec.float().T) + b_val
+    bsz = z_img.shape[0]
+    labels = 2.0 * torch.eye(bsz, device=z_img.device, dtype=torch.float32) - 1.0
+    row_loss = (-F.logsigmoid(labels * logits)).sum(dim=1)
+    if sample_weights is None:
+        return row_loss.mean()
+    w = sample_weights.to(device=z_img.device, dtype=torch.float32).clamp(min=0.0)
+    return (w * row_loss).sum() / w.sum().clamp(min=1e-6)
+
+
+def _retrieve_chunk(
+    qc: npt.NDArray[np.float32],
+    r_unit: npt.NDArray[np.float32],
+    *,
+    orig_idx: npt.NDArray[np.intp],
+    take: int,
+) -> tuple[npt.NDArray[np.intp], Floats, Floats]:
+    n_ref = len(orig_idx)
+    q_norms = np.linalg.norm(qc, axis=1)
+    q_ok = (
+        np.all(np.isfinite(qc), axis=1)
+        & np.isfinite(q_norms)
+        & (q_norms > MIN_VEC_NORM)
+    )
+    q_unit = (
+        np.where(q_ok[:, None], qc, np.float32(0.0))
+        / np.where(q_ok, q_norms, np.float32(1.0))[:, None]
+    )
+    sims = q_unit @ r_unit.T
+    part = (
+        np.argpartition(sims, kth=n_ref - take, axis=1)[:, -take:]
+        if take < n_ref
+        else np.broadcast_to(np.arange(n_ref, dtype=np.intp), (len(qc), n_ref))
+    )
+    rows = np.arange(len(qc))[:, None]
+    top_s = sims[rows, part]
+    order = np.argsort(-top_s, axis=1)
+    sim_sorted = top_s[rows, order].astype(np.float64)
+    ood = np.where(q_ok, 1.0 - np.mean(sim_sorted, axis=1), 1.0)
+    return orig_idx[part[rows, order]].astype(np.intp), sim_sorted, ood
+
+
+def _prepare_ref_gallery(
+    z_ref_spec: npt.NDArray[np.floating[Any]],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.intp]]:
+    r_raw = np.asarray(z_ref_spec, dtype=np.float32)
+    if len(r_raw) == 0:
+        return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.intp)
+    r_norms = np.linalg.norm(r_raw, axis=1)
+    r_ok = (
+        np.all(np.isfinite(r_raw), axis=1)
+        & np.isfinite(r_norms)
+        & (r_norms > MIN_VEC_NORM)
+    )
+    orig_idx = np.flatnonzero(r_ok).astype(np.intp)
+    r_unit = (r_raw[r_ok] / r_norms[r_ok, None]).astype(np.float32, copy=False)
+    return r_unit, orig_idx
+
+
+def nonparametric_nirspec_retrieval(
+    z_query: npt.NDArray[np.floating[Any]],
+    z_ref_spec: npt.NDArray[np.floating[Any]],
+    *,
+    k: int = 20,
+    batch_size: int = 2048,
+) -> tuple[npt.NDArray[np.intp], Floats, Floats]:
+    """Retrieve Top-K real grade==3 NIRSpec analogs and return (idx, sim, ood_score)."""
+    q_raw = np.asarray(z_query, dtype=np.float32)
+    r_unit, orig_idx = _prepare_ref_gallery(z_ref_spec)
+    n_q, n_ref = len(q_raw), len(orig_idx)
+    if n_ref == 0:
+        return (
+            np.empty((n_q, 0), dtype=np.intp),
+            np.empty((n_q, 0), dtype=np.float64),
+            np.ones(n_q, dtype=np.float64),
+        )
+    take = min(max(1, k), n_ref)
+    out_idx = np.empty((n_q, take), dtype=np.intp)
+    out_sim = np.empty((n_q, take), dtype=np.float64)
+    out_ood = np.ones(n_q, dtype=np.float64)
+    step = max(1, batch_size)
+    for start in range(0, n_q, step):
+        stop = min(start + step, n_q)
+        out_idx[start:stop], out_sim[start:stop], out_ood[start:stop] = _retrieve_chunk(
+            q_raw[start:stop], r_unit, orig_idx=orig_idx, take=take
+        )
+    return out_idx, out_sim, out_ood
+
+
+def _brown_dwarf_template(lam_um: Floats, teff_k: float) -> Floats:
+    x_bb = np.clip(14388.0 / (lam_um * teff_k), 0.1, 40.0)
+    base = 1.0 / (np.power(lam_um, 3.0) * np.expm1(x_bb))
+    for c_trough in BD_TROUGH_CENTERS_UM:
+        base *= 1.0 - 0.80 * np.exp(-0.5 * ((lam_um - c_trough) / 0.15) ** 2)
+    scale = max(float(np.max(base)), 1e-12)
+    return np.maximum(base / scale, 1e-4)
+
+
+def _lrd_vshape_template(lam_um: Floats, z: float) -> Floats:
+    rest = lam_um / (1.0 + z)
+    return np.where(
+        rest < BALMER_BREAK_REST_UM,
+        (rest / BALMER_BREAK_REST_UM) ** (-0.3),
+        (rest / BALMER_BREAK_REST_UM) ** 2.2,
+    )
+
+
+def _dropout_template(lam_um: Floats, z: float) -> Floats:
+    lam_break = LYA_1216_REST_UM * (1.0 + z)
+    return np.where(lam_um < lam_break, 1e-3, (lam_um / lam_break) ** (-0.2))
+
+
+def _balmer_break_template(lam_um: Floats, z: float) -> Floats:
+    lam_bb = BALMER_BREAK_REST_UM * (1.0 + z)
+    return np.where(lam_um < lam_bb, 0.12, 1.0 * (lam_um / lam_bb) ** 0.3)
+
+
+def _line_masks_for_rest(
+    lam: Floats,
+    dlam: Floats,
+    *,
+    lam_rest_um: float,
+    z_grid: Floats,
+) -> list[Floats]:
+    z_min, z_max = float(np.min(z_grid)), float(np.max(z_grid))
+    z_filters = (lam / lam_rest_um) - 1.0
+    z_in = z_filters[(z_filters >= z_min) & (z_filters <= z_max)]
+    z_all = np.concatenate([z_grid, z_in])
+    masks: list[Floats] = []
+    seen: set[bytes] = set()
+    for z in z_all:
+        obs = lam_rest_um * (1.0 + float(z))
+        hit = (np.abs(lam - obs) <= 0.55 * dlam).astype(np.float64)
+        key = hit.tobytes()
+        if float(np.sum(hit)) >= 1.0 and key not in seen:
+            seen.add(key)
+            masks.append(hit)
+    return masks
+
+
+def _line_templates_from_masks(masks: list[Floats], dlam: Floats) -> Floats:
+    if not masks:
+        return np.empty((0, len(dlam)), dtype=np.float64)
+    dlam_safe = np.maximum(dlam, 1e-4)
+    raw = np.vstack(masks) / dlam_safe[None, :]
+    scale = np.maximum(np.max(raw, axis=1, keepdims=True), MIN_CHI2_DENOM)
+    return np.asarray(raw / scale, dtype=np.float64)
+
+
+def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
+    oiii_masks = _line_masks_for_rest(
+        lam,
+        dlam,
+        lam_rest_um=OIII_5007_REST_UM,
+        z_grid=np.linspace(2.0, OIII_MAX_REDSHIFT, 40),
+    )
+    heii_masks = _line_masks_for_rest(
+        lam,
+        dlam,
+        lam_rest_um=HEII_1640_REST_UM,
+        z_grid=np.linspace(5.0, 15.0, 50),
+    )
+    return {
+        "null": np.vstack([
+            np.power(lam / 2.0, beta) for beta in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)
+        ]),
+        "brown_dwarf": np.vstack([
+            _brown_dwarf_template(lam, t_eff) for t_eff in BD_TEFF_GRID_K
+        ]),
+        "lrd": np.vstack([_lrd_vshape_template(lam, z) for z in (4.5, 6.0, 7.5, 9.0)]),
+        "dropout_z10": np.vstack([
+            _dropout_template(lam, z) for z in (10.5, 12.0, 14.0, 16.0)
+        ]),
+        "balmer_break": np.vstack([
+            _balmer_break_template(lam, z) for z in (3.5, 5.0, 6.5, 8.0)
+        ]),
+        "oiii_lines": _line_templates_from_masks(oiii_masks, dlam),
+        "heii_lines": _line_templates_from_masks(heii_masks, dlam),
+    }
+
+
+def _logsumexp_mean(log_z: Floats) -> Floats:
+    if log_z.shape[1] == 0:
+        return np.full(log_z.shape[0], -np.inf, dtype=np.float64)
+    m_max = np.max(log_z, axis=1)
+    finite = np.isfinite(m_max)
+    safe_max = np.where(finite, m_max, 0.0)[:, None]
+    shifted = np.where(finite[:, None], log_z - safe_max, -np.inf)
+    sum_exp = np.sum(np.exp(shifted), axis=1)
+    ok = finite & (sum_exp > 0.0)
+    return np.where(
+        ok,
+        np.where(ok, m_max, 0.0)
+        + np.log(np.maximum(sum_exp, 1e-300))
+        - math.log(log_z.shape[1]),
+        -np.inf,
+    )
+
+
+def _one_param_log_evidence(ctx: _SedChunkContext, templates: Floats) -> Floats:
+    if templates.shape[0] == 0:
+        return np.full(len(ctx.y2), -np.inf, dtype=np.float64)
+    s_tt = ctx.ivar @ (templates**2).T
+    s_ty = (ctx.ivar * ctx.safe_f) @ templates.T
+    ok = s_tt > MIN_CHI2_DENOM
+    c_hat = np.where(ok, np.maximum(0.0, s_ty / np.where(ok, s_tt, 1.0)), 0.0)
+    chi2 = np.where(
+        ok,
+        np.maximum(0.0, ctx.y2[:, None] - 2.0 * c_hat * s_ty + (c_hat**2) * s_tt),
+        np.inf,
+    )
+    log_z = -0.5 * chi2 - 0.5 * ctx.log_n[:, None]
+    return _logsumexp_mean(log_z)
+
+
+def _kkt_boundary_chi2(
+    y2: Floats, diag: tuple[Floats, Floats], rhs: tuple[Floats, Floats]
+) -> Floats:
+    a_tt, b_ll = diag
+    r_t, r_l = rhs
+    c_b = np.maximum(0.0, r_t / np.where(a_tt > MIN_CHI2_DENOM, a_tt, 1.0))
+    a_b = np.maximum(0.0, r_l / np.where(b_ll > MIN_CHI2_DENOM, b_ll, 1.0))
+    return np.minimum(
+        np.maximum(0.0, y2 - 2.0 * c_b * r_t + (c_b**2) * a_tt),
+        np.maximum(0.0, y2 - 2.0 * a_b * r_l + (a_b**2) * b_ll),
+    )
+
+
+def _solve_kkt_two_param(
+    y2: Floats,
+    gram: tuple[Floats, Floats, Floats],
+    rhs: tuple[Floats, Floats],
+) -> Floats:
+    a_tt, b_ll, c_tl = gram
+    r_t, r_l = rhs
+    det = a_tt * b_ll - c_tl * c_tl
+    valid_2x2 = (
+        (a_tt > MIN_CHI2_DENOM) & (b_ll > MIN_CHI2_DENOM) & (det > 1e-12 * a_tt * b_ll)
+    )
+    safe_det = np.where(valid_2x2, det, 1.0)
+    c_unc = (b_ll * r_t - c_tl * r_l) / safe_det
+    a_unc = (a_tt * r_l - c_tl * r_t) / safe_det
+    q_int = np.maximum(0.0, y2 - c_unc * r_t - a_unc * r_l)
+    q_bnd = _kkt_boundary_chi2(y2, (a_tt, b_ll), rhs)
+    return np.where(
+        valid_2x2, np.where((c_unc >= 0.0) & (a_unc >= 0.0), q_int, q_bnd), np.inf
+    )
+
+
+def _two_param_line_log_evidence(
+    ctx: _SedChunkContext,
+    cont_tpls: Floats,
+    line_tpls: Floats,
+) -> Floats:
+    n_obj = len(ctx.y2)
+    m_c, m_l = cont_tpls.shape[0], line_tpls.shape[0]
+    if m_c == 0 or m_l == 0:
+        return np.full(n_obj, -np.inf, dtype=np.float64)
+    wf = ctx.ivar * ctx.safe_f
+    a_tt = (ctx.ivar @ (cont_tpls**2).T)[:, :, None]
+    b_ll = (ctx.ivar @ (line_tpls**2).T)[:, None, :]
+    cross = (cont_tpls[:, None, :] * line_tpls[None, :, :]).reshape(m_c * m_l, -1)
+    c_tl = (ctx.ivar @ cross.T).reshape(n_obj, m_c, m_l)
+    r_t = (wf @ cont_tpls.T)[:, :, None]
+    r_l = (wf @ line_tpls.T)[:, None, :]
+    chi2 = _solve_kkt_two_param(
+        ctx.y2[:, None, None], (a_tt, b_ll, c_tl), (r_t, r_l)
+    ).reshape(n_obj, m_c * m_l)
+    log_z = -0.5 * chi2 - ctx.log_n[:, None]
+    return _logsumexp_mean(log_z)
+
+
+def _safe_log_bf(alt: Floats, base: Floats, eligible: npt.NDArray[np.bool_]) -> Floats:
+    ok = eligible & np.isfinite(alt) & np.isfinite(base)
+    return np.where(ok, np.where(ok, alt, 0.0) - np.where(ok, base, 0.0), 0.0)
+
+
+def _build_sed_chunk_ctx(
+    f_chunk: Floats, e_chunk: Floats
+) -> tuple[_SedChunkContext, npt.NDArray[np.bool_]]:
+    valid = np.isfinite(f_chunk) & np.isfinite(e_chunk) & (e_chunk > 0.0)
+    n_valid = np.sum(valid, axis=1)
+    safe_f = np.where(valid, f_chunk, 0.0)
+    safe_e = np.where(valid, e_chunk, 1.0)
+    ivar = np.where(valid, 1.0 / np.maximum(safe_e**2, MIN_CHI2_DENOM), 0.0)
+    ctx = _SedChunkContext(
+        safe_f=safe_f,
+        ivar=ivar,
+        y2=np.sum(ivar * (safe_f**2), axis=1),
+        log_n=np.log(np.maximum(n_valid.astype(np.float64), 2.0)),
+    )
+    return ctx, n_valid >= MIN_SED_BANDS
+
+
+def _score_sed_chunk(
+    f_chunk: Floats, e_chunk: Floats, bank: dict[str, Floats]
+) -> dict[str, Floats]:
+    ctx, eligible = _build_sed_chunk_ctx(f_chunk, e_chunk)
+    z_null = _one_param_log_evidence(ctx, bank["null"])
+    z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
+    z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
+    return {
+        "lrd": _safe_log_bf(z_lrd, z_null, eligible),
+        "brown_dwarf": _safe_log_bf(z_bd, z_null, eligible),
+        "lrd_vs_bd": _safe_log_bf(z_lrd, z_bd, eligible),
+        "dropout_z10": _safe_log_bf(
+            _one_param_log_evidence(ctx, bank["dropout_z10"]), z_null, eligible
+        ),
+        "balmer_break": _safe_log_bf(
+            _one_param_log_evidence(ctx, bank["balmer_break"]), z_null, eligible
+        ),
+        "oiii": _safe_log_bf(
+            _two_param_line_log_evidence(ctx, bank["null"], bank["oiii_lines"]),
+            z_null,
+            eligible,
+        ),
+        "pop3_heii": _safe_log_bf(
+            _two_param_line_log_evidence(ctx, bank["null"], bank["heii_lines"]),
+            z_null,
+            eligible,
+        ),
+    }
+
+
+def analytical_sed_bayes_factors(
+    flux: npt.NDArray[np.floating[Any]],
+    err: npt.NDArray[np.floating[Any]],
+    *,
+    lam_um: npt.NDArray[np.floating[Any]],
+    dlam_um: npt.NDArray[np.floating[Any]],
+    chunk_size: int = SED_CHUNK_SIZE,
+) -> dict[str, Floats]:
+    """Compute 0-CU vectorized analytical photometric SED log Bayes factors."""
+    f_arr, e_arr = np.asarray(flux, dtype=np.float64), np.asarray(err, dtype=np.float64)
+    bank = _sed_template_bank(
+        np.asarray(lam_um, dtype=np.float64), np.asarray(dlam_um, dtype=np.float64)
+    )
+    n_obj = len(f_arr)
+    out: dict[str, Floats] = {
+        k: np.zeros(n_obj, dtype=np.float64) for k in SED_CLASS_KEYS
+    }
+    step = max(1, chunk_size)
+    for start in range(0, n_obj, step):
+        stop = min(start + step, n_obj)
+        res = _score_sed_chunk(f_arr[start:stop], e_arr[start:stop], bank)
+        for key in SED_CLASS_KEYS:
+            out[key][start:stop] = res[key]
+    return out

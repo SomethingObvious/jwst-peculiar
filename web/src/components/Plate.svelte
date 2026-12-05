@@ -71,8 +71,12 @@
     }
     // the backing store follows the device's pixels, so a stamp stays sharp at 1:1
     const dpr = devicePixelRatio || 1;
-    canvas.width = Math.round(cw * dpr);
-    canvas.height = Math.round(ch * dpr);
+    const bw = Math.round(cw * dpr);
+    const bh = Math.round(ch * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     if (!data) {
@@ -97,7 +101,7 @@
       : { l: 0, t: 0, w: cw, h: ch };
   });
   const ticks = $derived(
-    frame?.wcs && data && cw > 0
+    frame?.wcs && !tile.compact && data && cw > 0
       ? edgeTicks(
           vis.w,
           vis.h,

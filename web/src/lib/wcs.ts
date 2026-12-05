@@ -17,12 +17,17 @@ export class Tan {
     };
     const t1 = String(cards['CTYPE1'] ?? 'RA---TAN');
     const t2 = String(cards['CTYPE2'] ?? 'DEC--TAN');
-    if (!t1.endsWith('-TAN') || !t2.endsWith('-TAN')) {
+    if (!/-TAN(?:-SIP)?$/u.test(t1) || !/-TAN(?:-SIP)?$/u.test(t2)) {
       throw new Error(`WCS is ${t1} ${t2}, but the viewer only reads TAN`);
     }
     this.crpix = [num('CRPIX1', 0), num('CRPIX2', 0)];
     this.crval = [num('CRVAL1', 0), num('CRVAL2', 0)];
-    if (cards['CD1_1'] !== undefined || cards['CD2_2'] !== undefined) {
+    if (
+      cards['CD1_1'] !== undefined ||
+      cards['CD1_2'] !== undefined ||
+      cards['CD2_1'] !== undefined ||
+      cards['CD2_2'] !== undefined
+    ) {
       this.cd = [num('CD1_1', 0), num('CD1_2', 0), num('CD2_1', 0), num('CD2_2', 0)];
     } else {
       const c1 = num('CDELT1', 1);
@@ -62,6 +67,9 @@ export class Tan {
     const dr = dec * D2R;
     const cosc =
       Math.sin(dr) * Math.sin(d0) + Math.cos(dr) * Math.cos(d0) * Math.cos(da);
+    if (cosc <= 0) {
+      return [NaN, NaN];
+    }
     const xi = ((Math.cos(dr) * Math.sin(da)) / cosc) * R2D;
     const eta =
       ((Math.sin(dr) * Math.cos(d0) - Math.cos(dr) * Math.sin(d0) * Math.cos(da)) /

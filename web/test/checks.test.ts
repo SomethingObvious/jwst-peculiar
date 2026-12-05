@@ -55,7 +55,7 @@ describe('a mosaic without a WCS', () => {
 
   it('keeps its mosaic pixels but has no sky or compass', () => {
     const f = new TileFrame(tile, {} as MosaicInfo, null, 10, 10);
-    expect(f.toMosaic(0.5, 0.5)).toEqual([100, 209]);
+    expect(f.toMosaic(0.5, 0.5)).toEqual([100.5, 209.5]);
     expect(f.toSky(0.5, 0.5)).toBeNull();
     expect(f.compass()).toBeNull();
   });

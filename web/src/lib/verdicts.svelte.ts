@@ -23,12 +23,7 @@ async function reason(res: Response): Promise<string> {
   return text.trim().slice(0, 200) || `the server answered ${String(res.status)}`;
 }
 
-interface Pending {
-  key: string;
-  verdict: Verdict | null;
-  star: boolean;
-  note: string;
-}
+type Pending = Omit<VerdictRecord, 'updated'> & { key: string };
 
 function readJson(key: string): unknown {
   try {
@@ -48,17 +43,12 @@ function writeJson(key: string, value: unknown): boolean {
   }
 }
 
-const now = () => new Date().toISOString().replace(/\.\d+Z$/u, 'Z');
-
+const now = () => new Date().toISOString();
+const EMPTY: VerdictRecord = { verdict: null, star: false, note: '', updated: '' };
 const isVerdict = (x: unknown): x is Verdict => VERDICTS.some((d) => d.id === x);
 
 /** A record as it arrives from a file or the server, before it is checked. */
-interface Incoming {
-  verdict?: string | null;
-  star?: boolean;
-  note?: string;
-  updated?: string;
-}
+type Incoming = Partial<Omit<VerdictRecord, 'verdict'>> & { verdict?: string | null };
 
 function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
@@ -110,8 +100,11 @@ function changeOf(r: Record<string, unknown>): Change {
   }
   const star = r['star'];
   if (star !== undefined) {
-    // A spreadsheet saves true as TRUE.
-    out.star = star === true || (typeof star === 'string' && /^true$/iu.test(star));
+    // verdicts.csv writes 1/0, Export writes true/false, and a spreadsheet may save TRUE.
+    out.star =
+      star === true ||
+      star === 1 ||
+      (typeof star === 'string' && /^(?:true|1)$/iu.test(star.trim()));
   }
   if (typeof r['note'] === 'string') {
     out.note = r['note'];
@@ -178,6 +171,8 @@ export class Verdicts {
   private readonly known: Set<string>;
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- only read on unload, never by the UI
   private queue = new Map<string, Pending>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- snapshot before optimistic edits, for rollback on server refusal
+  private confirmed = new Map<string, VerdictRecord | undefined>();
   // Saves another run of the same name left under the same key, kept so they survive.
   private foreign: Pending[] = [];
   private flushing = false;
@@ -216,12 +211,10 @@ export class Verdicts {
       const pending = (readJson(this.pendingKey) as Pending[] | null) ?? [];
       this.foreign = pending.filter((p) => !this.known.has(p.key));
       for (const p of pending.filter((x) => this.known.has(x.key))) {
-        this.map.set(p.key, {
-          verdict: p.verdict,
-          star: p.star,
-          note: p.note,
-          updated: now(),
-        });
+        if (!this.confirmed.has(p.key)) {
+          this.confirmed.set(p.key, this.map.get(p.key));
+        }
+        this.map.set(p.key, { ...p, updated: now() });
         this.queue.set(p.key, p);
       }
       if (this.queue.size) {
@@ -270,35 +263,58 @@ export class Verdicts {
     return n;
   }
 
-  update(key: string, change: Change) {
-    const prev = this.map.get(key) ?? {
-      verdict: null,
-      star: false,
-      note: '',
-      updated: '',
-    };
-    const next: VerdictRecord = { ...prev, ...change, updated: now() };
-    if (
+  private applyChange(key: string, change: Change, stamp: string): boolean {
+    const prev = this.map.get(key) ?? EMPTY;
+    const next: VerdictRecord = { ...prev, ...change, updated: stamp };
+    const same =
       next.verdict === prev.verdict &&
       next.star === prev.star &&
-      next.note === prev.note
-    ) {
-      return;
+      next.note === prev.note;
+    if (!Object.keys(change).length || same) {
+      return false;
+    }
+    if (this.writable && !this.confirmed.has(key)) {
+      this.confirmed.set(key, this.map.get(key));
     }
     this.map.set(key, next);
     if (this.writable) {
-      this.queue.set(key, {
-        key,
-        verdict: next.verdict,
-        star: next.star,
-        note: next.note,
-      });
+      const { verdict, star, note } = next;
+      this.queue.set(key, { key, verdict, star, note });
+    }
+    return true;
+  }
+
+  private commit() {
+    if (this.writable) {
       this.persistPending();
       void this.flush();
     } else {
       // Another tab's save may not have reached this one as an event yet.
       this.mergeLocal();
       this.storageOk = writeJson(this.localKey, Object.fromEntries(this.map));
+    }
+  }
+
+  private settle(key: string, item: Pending, refused: boolean) {
+    // Only drop it if nothing newer for this key arrived while the request was out.
+    if (this.queue.get(key) !== item) {
+      return;
+    }
+    this.queue.delete(key);
+    if (refused) {
+      const prior = this.confirmed.get(key);
+      if (prior) {
+        this.map.set(key, prior);
+      } else {
+        this.map.delete(key);
+      }
+    }
+    this.confirmed.delete(key);
+  }
+
+  update(key: string, change: Change) {
+    if (this.applyChange(key, change, now())) {
+      this.commit();
     }
   }
 
@@ -318,12 +334,8 @@ export class Verdicts {
       return;
     }
     this.flushing = true;
-    if (this.timer) {
-      clearTimeout(this.timer);
-    }
-    if (this.tick) {
-      clearInterval(this.tick);
-    }
+    clearTimeout(this.timer ?? undefined);
+    clearInterval(this.tick ?? undefined);
     let rejected: { key: string; error: string } | null = null;
     try {
       let next = this.queue.entries().next();
@@ -335,10 +347,7 @@ export class Verdicts {
         if (answer.refused !== undefined) {
           rejected = { key, error: answer.refused };
         }
-        // Only drop it if nothing newer for this key arrived while the request was out.
-        if (this.queue.get(key) === item) {
-          this.queue.delete(key);
-        }
+        this.settle(key, item, answer.refused !== undefined);
         this.persistPending();
         this.backoff = 1;
         this.state = rejected
@@ -351,25 +360,19 @@ export class Verdicts {
       this.backoff = Math.min(30, this.backoff * 2);
       const error = err instanceof Error ? err.message : String(err);
       let left = wait;
-      this.state = {
+      const retrying = (): SaveState => ({
         kind: 'retrying',
         pending: this.queue.size,
         inSeconds: left,
         error,
-      };
+      });
+      this.state = retrying();
       this.tick = setInterval(() => {
         left = Math.max(0, left - 1);
-        this.state = {
-          kind: 'retrying',
-          pending: this.queue.size,
-          inSeconds: left,
-          error,
-        };
+        this.state = retrying();
       }, 1000);
       this.timer = setTimeout(() => {
-        if (this.tick) {
-          clearInterval(this.tick);
-        }
+        clearInterval(this.tick ?? undefined);
         void this.flush();
       }, wait * 1000);
     } finally {
@@ -435,9 +438,18 @@ export class Verdicts {
   /** Reads a CSV from Export or a verdicts.json, and counts what it took and left out. */
   importText(text: string): { taken: number; skipped: number } {
     const { changes, skipped } = readImport(text, this.known);
+    const stamp = now();
+    let taken = 0;
+    let changed = false;
     for (const [key, change] of changes) {
-      this.update(key, change);
+      if (Object.keys(change).length) {
+        taken++;
+        changed = this.applyChange(key, change, stamp) || changed;
+      }
     }
-    return { taken: changes.length, skipped };
+    if (changed) {
+      this.commit();
+    }
+    return { taken, skipped: skipped + (changes.length - taken) };
   }
 }

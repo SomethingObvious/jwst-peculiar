@@ -48,6 +48,10 @@ export class TileCache {
     const p = loadTile(this.base, index, stop.signal).then(
       (data) => {
         finish();
+        if (stop.signal.aborted) {
+          data.bitmap.close();
+          throw new DOMException('stopped', 'AbortError');
+        }
         this.done.set(index, data);
         this.trim(index);
         return data;
@@ -90,12 +94,13 @@ export class TileCache {
   }
 
   private trim(justLoaded: number) {
-    for (const k of this.done.keys()) {
+    for (const [k, data] of this.done) {
       if (this.done.size <= this.capacity) {
         break;
       }
       if (k !== justLoaded && !this.keep.has(k)) {
         this.done.delete(k);
+        data.bitmap.close();
       }
     }
   }

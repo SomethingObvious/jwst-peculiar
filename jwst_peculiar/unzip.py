@@ -12,11 +12,22 @@ import shutil
 
 
 def decompress_dir(base_dir: Path) -> int:
-    """Expand each x.gz in `base_dir` to x and delete x.gz."""
-    gz_paths = sorted(base_dir.glob("*.gz"))
+    """Expand each .fits.gz in `base_dir` to .fits and delete the .gz."""
+    if not base_dir.is_dir():
+        msg = f"{base_dir} isn't a folder."
+        raise SystemExit(msg)
+    gz_paths = sorted(
+        p
+        for p in base_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith(".fits.gz")
+    )
+    expanded = 0
     for gz_path in gz_paths:
-        print(f"expanding {gz_path.name}", flush=True)
         out_path = gz_path.with_suffix("")
+        if out_path.exists():
+            print(f"keeping existing {out_path.name}", flush=True)
+            continue
+        print(f"expanding {gz_path.name}", flush=True)
         # under another name until it's whole, so a broken archive or a Ctrl+C
         # doesn't leave half a FITS file that cut would open
         part = out_path.with_name(out_path.name + ".part")
@@ -28,7 +39,8 @@ def decompress_dir(base_dir: Path) -> int:
             raise
         part.replace(out_path)
         gz_path.unlink()
-    return len(gz_paths)
+        expanded += 1
+    return expanded
 
 
 def main(argv: list[str]) -> int:

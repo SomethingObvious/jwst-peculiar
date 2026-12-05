@@ -43,19 +43,70 @@ describe('Tan', () => {
     expect(l).toBeCloseTo(284.9938224656199, 4);
     expect(b).toBeCloseTo(-23.69871978177526, 4);
   });
+  it('accepts TAN-SIP, off-diagonal CD matrices, and guards opposite-hemisphere sky', () => {
+    const sip = new Tan({
+      CTYPE1: 'RA---TAN-SIP',
+      CTYPE2: 'DEC--TAN-SIP',
+      CRPIX1: 50,
+      CRPIX2: 50,
+      CRVAL1: 10,
+      CRVAL2: 20,
+      CD1_2: -1e-5,
+      CD2_1: 1e-5,
+    });
+    expect(sip.pix2world(50, 50)).toEqual([10, 20]);
+    const [x, y] = sip.world2pix(190, -20);
+    expect(Number.isNaN(x)).toBe(true);
+    expect(Number.isNaN(y)).toBe(true);
+  });
 });
 
 describe('TileFrame', () => {
-  const tile = { x0: 100, y0: 200, size: 10 } as TileInfo;
-  const f = new TileFrame(tile, {} as MosaicInfo, new Tan({}), 10, 10);
+  const wcs = new Tan({
+    CTYPE1: 'RA---TAN',
+    CTYPE2: 'DEC--TAN',
+    CRPIX1: 106,
+    CRPIX2: 206,
+    CRVAL1: 150,
+    CRVAL2: 2,
+    CD1_1: -0.03 / 3600,
+    CD2_2: 0.03 / 3600,
+  });
+  const tile = {
+    x0: 100,
+    y0: 200,
+    size: 10,
+    ra: 150,
+    dec: 2,
+  } as TileInfo;
+  const mosaic = { pixel_scale_arcsec: 0.03 } as MosaicInfo;
+  const f = new TileFrame(tile, mosaic, wcs, 10, 10);
 
   it("maps the top image row to the tile's highest mosaic row", () => {
-    expect(f.toMosaic(0.5, 0.5)).toEqual([100, 209]);
-    expect(f.toMosaic(9.5, 9.5)).toEqual([109, 200]);
+    expect(f.toMosaic(0, 0)).toEqual([100, 210]);
+    expect(f.toMosaic(5, 5)).toEqual([105, 205]);
+    expect(f.toMosaic(10, 10)).toEqual([110, 200]);
   });
 
-  it('round-trips mosaic pixels', () => {
+  it('round-trips mosaic pixels and maps image centre to tile RA/Dec', () => {
     expect(f.fromMosaic(...f.toMosaic(3.25, 7.75))).toEqual([3.25, 7.75]);
+    const sky = f.toSky(f.width / 2, f.height / 2);
+    expect(sky).not.toBeNull();
+    expect(sky?.[0]).toBeCloseTo(tile.ra, 10);
+    expect(sky?.[1]).toBeCloseTo(tile.dec, 10);
+  });
+
+  it('scales compact four-panel tiles to one panel width (112 px = size)', () => {
+    const compact = {
+      x0: 60,
+      y0: 160,
+      size: 80,
+      ra: 150,
+      dec: 2,
+      compact: true,
+    } as TileInfo;
+    const cf = new TileFrame(compact, mosaic, wcs, 224, 224);
+    expect(cf.arcsecPerPx * 112).toBeCloseTo(2.4, 10);
   });
 });
 

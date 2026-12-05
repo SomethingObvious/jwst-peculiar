@@ -1,0 +1,913 @@
+"""Tier B cloud FIFO streamer, atomic checkpoint guard, and Stage 0/1/2 runner."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import shutil
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+import urllib.request
+
+import numpy as np
+from safetensors.torch import save_file
+import torch
+
+from jwst_peculiar.tierb.backbone import (
+    BACKBONE_PRESETS,
+    FP32MasterEMA,
+    JWSTFoundationBackbone,
+    PackedBandInputs,
+    apply_d4_transform,
+    engine1_total_loss,
+    unified_physical_rope_coords,
+)
+from jwst_peculiar.tierb.eval_ceiling import evaluate_detectability_ceiling
+from jwst_peculiar.tierb.harmonize import (
+    BAND_REGISTRY,
+    ResampleSpec,
+    band_optical_meta,
+    canonical_surface_brightness,
+    pack_sanitized_pair,
+    resample_affine_area,
+    unpack_sanitized_pair,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+DEFAULT_FIFO_SLOTS = 8
+MAX_WALL_SECONDS = 11.0 * 3600.0
+CKPT_INTERVAL_SECONDS = 35.0 * 60.0
+UPLOAD_JOIN_TIMEOUT = 180.0
+FP24_REL_BAR = 1e-4
+BF16_REL_BAR = 1e-2
+SMOKE_SHARDS = 6
+SENTINEL_COUNT = 3
+SW_NUM_TOKENS = 64
+SPATIAL_NUM_TOKENS = 192
+PATCH_SIDE = 8
+CEILING_PT_KS_MAX = 0.10
+CEILING_ARC_KS_MAX = 0.12
+CEILING_SED_AUC_MIN = 0.80
+CEILING_WHT_TOL = 1e-2
+CEILING_POS_COS_MIN = 0.95
+CEILING_PAIR_BITS_MIN = 4.0
+ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
+VALID_STAGE0_GATES = frozenset({"0.1", "0.2", "0.3", "0.4", "0.5"})
+
+
+@dataclass(frozen=True)
+class TrainOptions:
+    """Optional runtime controls for Engine 1 training and checkpoint sync."""
+
+    lr: float = 2e-4
+    batch_size: int = 2
+    grad_accum_steps: int = 1
+    sync_dir: Path | None = None
+    hf_repo: str | None = None
+    batch_iter: Iterator[PackedBandInputs] | None = None
+    log_interval: int = 10
+    device: torch.device | None = None
+
+
+def _move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
+    nb = device.type == "cuda"
+    return PackedBandInputs(
+        flux_ref=packed.flux_ref.to(device=device, non_blocking=nb),
+        wht_cal=packed.wht_cal.to(device=device, non_blocking=nb),
+        m_opt=packed.m_opt.to(device=device, non_blocking=nb),
+        batch_idx=packed.batch_idx.to(device=device, non_blocking=nb),
+        stream_id=packed.stream_id.to(device=device, non_blocking=nb),
+        band_slot=packed.band_slot.to(device=device, non_blocking=nb),
+        batch_size=packed.batch_size,
+    )
+
+
+def _download_direct(url: str, dst: Path) -> None:
+    tmp = dst.with_name(f"{dst.name}.tmp")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    headers = {"User-Agent": "jwst-tierb/1.0"}
+    if url.startswith("https://huggingface.co/"):
+        tok = os.environ.get("HF_TOKEN")
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310 validated https/file shard URL
+    try:
+        with (
+            urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 validated https/file shard URL
+            tmp.open("wb") as out,
+        ):
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+        tmp.replace(dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _put_stop_aware(
+    buf: queue.Queue[Path | BaseException | None],
+    stop: threading.Event,
+    item: Path | BaseException | None,
+) -> bool:
+    while not stop.is_set():
+        try:
+            buf.put(item, timeout=0.2)
+        except queue.Full:
+            continue
+        else:
+            return True
+    return False
+
+
+def _drain_fifo_queue(buf: queue.Queue[Path | BaseException | None]) -> None:
+    while True:
+        try:
+            rem = buf.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(rem, Path):
+            with contextlib.suppress(OSError):
+                rem.unlink(missing_ok=True)
+
+
+def _fifo_producer(
+    shard_urls: list[tuple[str, str]],
+    *,
+    fifo_dir: Path,
+    fetch: Callable[[str, Path], None],
+    state: tuple[queue.Queue[Path | BaseException | None], threading.Event],
+) -> None:
+    buf, stop = state
+    try:
+        for seq, (name, url) in enumerate(shard_urls):
+            if stop.is_set():
+                break
+            dst = fifo_dir / f"{seq:08d}_{Path(name).name}"
+            fetch(url, dst)
+            if not _put_stop_aware(buf, stop, dst):
+                with contextlib.suppress(OSError):
+                    dst.unlink(missing_ok=True)
+                break
+    except BaseException as exc:  # noqa: BLE001 propagate worker failure cleanly
+        _put_stop_aware(buf, stop, exc)
+    finally:
+        _put_stop_aware(buf, stop, None)
+
+
+def stream_shards_fifo(
+    shard_urls: list[tuple[str, str]],
+    *,
+    fifo_dir: Path,
+    max_slots: int = DEFAULT_FIFO_SLOTS,
+    downloader: Callable[[str, Path], None] | None = None,
+) -> Iterator[Path]:
+    """Stream shards into a bounded FIFO dir, yielding each path and unlinking after."""
+    fetch = _download_direct if downloader is None else downloader
+    fifo_dir.mkdir(parents=True, exist_ok=True)
+    buf: queue.Queue[Path | BaseException | None] = queue.Queue(maxsize=max_slots)
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=_fifo_producer,
+        args=(shard_urls,),
+        kwargs={"fifo_dir": fifo_dir, "fetch": fetch, "state": (buf, stop)},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        while (item := buf.get()) is not None:
+            if isinstance(item, BaseException):
+                raise item
+            try:
+                yield item
+            finally:
+                with contextlib.suppress(OSError):
+                    item.unlink(missing_ok=True)
+    finally:
+        stop.set()
+        _drain_fifo_queue(buf)
+        worker.join(timeout=5.0)
+        _drain_fifo_queue(buf)
+
+
+class AtomicCheckpointSyncer:
+    """Atomic local staging + async remote backup + mandatory join before unassign."""
+
+    def __init__(
+        self,
+        local_dir: Path,
+        *,
+        sync_fn: Callable[[Path], None] | None = None,
+        interval_s: float = CKPT_INTERVAL_SECONDS,
+        max_wall_s: float = MAX_WALL_SECONDS,
+    ) -> None:
+        self.local_dir = local_dir
+        self.sync_fn = sync_fn
+        self.interval_s = interval_s
+        self.max_wall_s = max_wall_s
+        self.t_start = time.monotonic()
+        self.t_last_ckpt = self.t_start
+        self._thread: threading.Thread | None = None
+        self._sync_error: BaseException | None = None
+
+    def should_checkpoint(self) -> bool:
+        """Return True when the 35-minute checkpoint cadence has elapsed."""
+        return (time.monotonic() - self.t_last_ckpt) >= self.interval_s
+
+    def wall_expired(self) -> bool:
+        """Return True when the 11.0-hour graceful exit ceiling is reached."""
+        return (time.monotonic() - self.t_start) >= self.max_wall_s
+
+    def _run_sync(self, dst: Path) -> None:
+        if self.sync_fn is None:
+            return
+        try:
+            self.sync_fn(dst)
+        except BaseException as exc:  # noqa: BLE001 propagate sync error on join
+            self._sync_error = exc
+
+    def save_atomic(self, writer: Callable[[Path], None]) -> Path:
+        """Write checkpoint to temp file, atomically replace latest, and sync."""
+        self.local_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.local_dir / "ckpt_latest.tmp"
+        dst = self.local_dir / "ckpt_latest.pt"
+        try:
+            writer(tmp)
+            self.wait_sync()
+            tmp.replace(dst)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
+        self.t_last_ckpt = time.monotonic()
+        if self.sync_fn is not None:
+            self._sync_error = None
+            self._thread = threading.Thread(
+                target=self._run_sync, args=(dst,), daemon=True
+            )
+            self._thread.start()
+        return dst
+
+    def wait_sync(self, timeout_s: float = UPLOAD_JOIN_TIMEOUT) -> None:
+        """Join any in-flight background checkpoint upload before runtime.unassign()."""
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                msg = f"Background checkpoint sync timed out after {timeout_s:.1f}s."
+                raise TimeoutError(msg)
+            self._thread = None
+        if self._sync_error is not None:
+            err = self._sync_error
+            self._sync_error = None
+            raise err
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _make_remote_sync_fn(
+    sync_dir: Path | None, hf_repo: str | None
+) -> Callable[[Path], None] | None:
+    if sync_dir is None and hf_repo is None:
+        return None
+    created: set[str] = set()
+
+    def _sync(src: Path) -> None:
+        if sync_dir is not None:
+            _atomic_copy(src, sync_dir / src.name)
+        if hf_repo is not None:
+            from huggingface_hub import (  # noqa: PLC0415 optional hub dependency
+                HfApi,
+            )
+
+            api = HfApi(token=os.environ.get("HF_TOKEN"))
+            if hf_repo not in created:
+                api.create_repo(
+                    repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+                )
+                created.add(hf_repo)
+            api.upload_file(
+                path_or_fileobj=str(src),
+                path_in_repo=src.name,
+                repo_id=hf_repo,
+                repo_type="model",
+            )
+
+    return _sync
+
+
+def _restore_checkpoint_from_sync(
+    local_dir: Path, sync_dir: Path | None, hf_repo: str | None = None
+) -> None:
+    local_ckpt = local_dir / "ckpt_latest.pt"
+    if local_ckpt.exists():
+        return
+    if sync_dir is not None:
+        remote_ckpt = sync_dir / "ckpt_latest.pt"
+        if remote_ckpt.exists():
+            _atomic_copy(remote_ckpt, local_ckpt)
+            return
+    if hf_repo is not None:
+        from huggingface_hub import (  # noqa: PLC0415 optional hub dependency
+            hf_hub_download,
+        )
+
+        with contextlib.suppress(Exception):
+            dl = Path(
+                hf_hub_download(
+                    repo_id=hf_repo,
+                    filename="ckpt_latest.pt",
+                    repo_type="model",
+                    token=os.environ.get("HF_TOKEN"),
+                )
+            )
+            _atomic_copy(dl, local_ckpt)
+
+
+def safe_colab_unassign(syncer: AtomicCheckpointSyncer | None = None) -> None:
+    """Join checkpoint upload and immediately release hosted Colab runtime."""
+    try:
+        if syncer is not None:
+            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+    except BaseException as exc:  # noqa: BLE001 always proceed to runtime.unassign()
+        sys.stderr.write(f"[tierb.cloud] sync failed before unassign: {exc}\n")
+        sys.stderr.flush()
+    finally:
+        try:
+            from google.colab import (  # type: ignore[import-not-found]  # noqa: PLC0415 optional colab runtime
+                runtime,
+            )
+
+            runtime.unassign()
+        except (ImportError, AttributeError, RuntimeError):
+            pass
+
+
+def export_inference_safetensors(model: JWSTFoundationBackbone, dst: Path) -> Path:
+    """Export inference-only BF16 safetensors milestone for HF PRO & laptop sync."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tensors = {
+        k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        for k, v in model.state_dict().items()
+    }
+    tmp = dst.with_name(f"{dst.name}.tmp")
+    try:
+        save_file(tensors, str(tmp))
+        tmp.replace(dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    return dst
+
+
+def _max_rel_err(
+    rec: np.ndarray[Any, Any], ref: np.ndarray[Any, Any], floor: float
+) -> float:
+    return float(np.max(np.abs(rec - ref) / np.maximum(np.abs(ref), floor)))
+
+
+def _codec_report(
+    cut: tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]],
+    rec: tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]],
+) -> dict[str, Any]:
+    cut_f, cut_w = cut
+    rec_f, rec_w = rec
+    ok = rec_w > 0.0
+    rel_f = _max_rel_err(rec_f[ok], cut_f[ok], 1e-6)
+    rel_w = _max_rel_err(rec_w[ok], cut_w[ok], 1e-12)
+    masked = cut_w == 0.0
+    bad = int((~np.isfinite(rec_f)).sum() + (~np.isfinite(rec_w)).sum())
+    sentinel_ok = (
+        int(masked.sum()) >= SENTINEL_COUNT
+        and bool(np.all(rec_w[masked] == 0.0))
+        and bool(np.all(rec_f[masked] == 0.0))
+    )
+    passed = rel_f < FP24_REL_BAR and rel_w < BF16_REL_BAR and bad == 0 and sentinel_ok
+    return {
+        "fp24_max_rel_err": rel_f,
+        "bf16_wht_max_rel_err": rel_w,
+        "non_finite_count": bad,
+        "sentinel_masked_ok": sentinel_ok,
+        "pass": passed,
+    }
+
+
+def _smoke_harmonize_codec() -> dict[str, Any]:
+    raw_f = np.random.default_rng(7).normal(0.0, 2.0, (96, 96)).astype(np.float32)
+    raw_w = np.full((96, 96), 4.0, dtype=np.float32)
+    raw_f[48, 48], raw_f[48, 49], raw_w[48, 50] = np.nan, np.inf, 0.0
+    f_ref, w_ref = canonical_surface_brightness(
+        raw_f, raw_w, unit="mjy/sr", pix_area_arcsec2=0.03**2
+    )
+    spec = ResampleSpec(src_pix_arcsec=0.03, dst_pix_arcsec=0.03, dst_size=64)
+    cut_f, cut_w, _ = resample_affine_area(f_ref, w_ref, spec)
+    rec_f, rec_w = unpack_sanitized_pair(pack_sanitized_pair(cut_f, cut_w))
+    return _codec_report((cut_f, cut_w), (rec_f, rec_w))
+
+
+def _copy_local_shard(url: str, dst: Path) -> None:
+    dst.write_bytes(Path(url).read_bytes())
+
+
+def _smoke_fifo_streamer(work_dir: Path) -> dict[str, Any]:
+    src_dir, fifo_dir = work_dir / "src_shards", work_dir / "fifo"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    urls: list[tuple[str, str]] = []
+    for idx in range(SMOKE_SHARDS):
+        p = src_dir / f"shard_{idx:03d}.bin"
+        p.write_bytes(bytes([idx]) * 4096)
+        urls.append((p.name, str(p)))
+    seen, max_live = 0, 0
+    for shard in stream_shards_fifo(
+        urls, fifo_dir=fifo_dir, max_slots=2, downloader=_copy_local_shard
+    ):
+        if shard.exists():
+            seen += 1
+        max_live = max(max_live, len(list(fifo_dir.glob("*.bin"))))
+    leftover = len(list(fifo_dir.glob("*.bin")))
+    return {
+        "shards_streamed": seen,
+        "max_live_slots": max_live,
+        "leftover_files": leftover,
+        "pass": seen == SMOKE_SHARDS and leftover == 0,
+    }
+
+
+def _make_dummy_packed(
+    device: torch.device, *, d4_k: int = 0, batch_size: int = 2
+) -> PackedBandInputs:
+    n_valid = batch_size * 3
+    flux = apply_d4_transform(torch.randn((n_valid, 64, 64), device=device) * 4.0, d4_k)
+    wht = apply_d4_transform(torch.ones((n_valid, 64, 64), device=device) * 2.0, d4_k)
+    meta_np = np.stack(
+        [
+            band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.7, is_wide=False),
+            band_optical_meta("f444w", pix_arcsec=0.03, sigma_med=0.7, is_wide=False),
+            band_optical_meta("f444w", pix_arcsec=0.09, sigma_med=0.7, is_wide=True),
+        ]
+        * batch_size,
+        axis=0,
+    )
+    meta = torch.from_numpy(meta_np).to(device=device)
+    b_idx = torch.arange(batch_size, device=device).repeat_interleave(3)
+    s_id = torch.tensor([0, 1, 2] * batch_size, device=device)
+    slot = torch.tensor([0, 1, 1] * batch_size, device=device)
+    return PackedBandInputs(flux, wht, meta, b_idx, s_id, slot, batch_size)
+
+
+def _expand_sw_pix_mask(sp_mask: torch.Tensor) -> torch.Tensor:
+    patch = sp_mask[:, :SW_NUM_TOKENS].view(-1, PATCH_SIDE, PATCH_SIDE)
+    expanded = patch.repeat_interleave(PATCH_SIDE, dim=1).repeat_interleave(
+        PATCH_SIDE, dim=2
+    )
+    return expanded.to(dtype=torch.float32)
+
+
+def _forward_engine1_loss(
+    student: JWSTFoundationBackbone,
+    teacher: JWSTFoundationBackbone,
+    packed: PackedBandInputs,
+    *,
+    device: torch.device,
+    step: int,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    sp_mask = torch.zeros(
+        (packed.batch_size, SPATIAL_NUM_TOKENS), device=device, dtype=torch.bool
+    )
+    sp_mask[:, (step % 4) :: 4] = True
+    coords = unified_physical_rope_coords(device, torch.float32)
+    sw_idx = torch.nonzero(packed.stream_id == 0, as_tuple=False).flatten()
+    sw_b = packed.batch_idx[sw_idx]
+    pix_mask = _expand_sw_pix_mask(sp_mask)[sw_b]
+    use_bf16 = device.type == "cuda" and bool(torch.cuda.is_bf16_supported())
+    with torch.amp.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=use_bf16,
+    ):
+        s_tok, _, pad_valid = student.forward_tokens(
+            packed, spatial_mask=sp_mask, return_readouts=False
+        )
+        with torch.no_grad():
+            t_tok, _, _ = teacher.forward_tokens(
+                packed, spatial_mask=None, return_readouts=False
+            )
+        s_pred = student.predict_jepa(s_tok, sp_mask, pad_valid)
+        u_pred = student.decoder(
+            s_tok[sw_b],
+            coords,
+            packed.m_opt[sw_idx],
+            stream_id=0,
+            pad_valid=pad_valid[sw_b],
+        )
+        return engine1_total_loss(
+            s_tok,
+            t_tok,
+            spatial_mask=sp_mask,
+            u_phys_pred=u_pred,
+            target_flux_wht=(
+                packed.flux_ref[sw_idx],
+                packed.wht_cal[sw_idx],
+                pix_mask,
+            ),
+            pad_valid=pad_valid,
+            s_pred=s_pred,
+        )
+
+
+@dataclass(frozen=True)
+class _TrainState:
+    student: JWSTFoundationBackbone
+    teacher: JWSTFoundationBackbone
+    ema: FP32MasterEMA
+    opt: torch.optim.Optimizer
+    start_step: int
+
+
+def _train_one_step(
+    state: _TrainState,
+    *,
+    device: torch.device,
+    step: int,
+    options: TrainOptions | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    opts = TrainOptions() if options is None else options
+    accum = max(1, opts.grad_accum_steps)
+    state.opt.zero_grad(set_to_none=True)
+    loss_acc = torch.zeros((), device=device, dtype=torch.float32)
+    last_stats: dict[str, Any] = {}
+    for micro in range(accum):
+        packed = (
+            _move_packed(next(opts.batch_iter), device)
+            if opts.batch_iter is not None
+            else _make_dummy_packed(
+                device, d4_k=(step + micro) % 8, batch_size=opts.batch_size
+            )
+        )
+        loss, last_stats = _forward_engine1_loss(
+            state.student, state.teacher, packed, device=device, step=step + micro
+        )
+        (loss / float(accum)).backward()  # type: ignore[no-untyped-call]
+        loss_acc = loss_acc + loss.detach().float() / float(accum)
+    torch.nn.utils.clip_grad_norm_(state.student.parameters(), 1.0)
+    state.opt.step()
+    return loss_acc, last_stats
+
+
+def _make_state_writer(step: int, state: _TrainState) -> Callable[[Path], None]:
+    def _write(path: Path) -> None:
+        torch.save(
+            {
+                "step": step,
+                "student": state.student.state_dict(),
+                "opt": state.opt.state_dict(),
+                "ema_shadow": state.ema.state_dict(),
+            },
+            path,
+        )
+
+    return _write
+
+
+def _configure_cuda_tf32(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def _init_training_state(
+    preset: str,
+    *,
+    work_dir: Path,
+    lr: float,
+    device: torch.device,
+) -> _TrainState:
+    _configure_cuda_tf32(device)
+    cfg = BACKBONE_PRESETS[preset]
+    student = JWSTFoundationBackbone(cfg).to(device)
+    teacher = JWSTFoundationBackbone(cfg).to(device)
+    teacher.eval().requires_grad_(requires_grad=False)
+    opt = torch.optim.AdamW(
+        student.parameters(), lr=lr, weight_decay=0.05, fused=(device.type == "cuda")
+    )
+    start_step = 0
+    ema_state: dict[str, Any] | None = None
+    ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
+    if ckpt.exists():
+        st = torch.load(ckpt, map_location=device, weights_only=True)
+        student.load_state_dict(st["student"])
+        opt.load_state_dict(st["opt"])
+        start_step = int(st["step"])
+        ema_state = st.get("ema_shadow")
+    ema = FP32MasterEMA(student, decay=0.9998)
+    if ema_state is not None:
+        ema.load_state_dict(ema_state)
+        ema.to(device)
+    ema.copy_to(teacher)
+    return _TrainState(student, teacher, ema, opt, start_step)
+
+
+def _weights_exact_parity(state_a: _TrainState, state_b: _TrainState) -> bool:
+    t_ok = all(
+        torch.equal(p_a.detach(), p_b.detach())
+        for p_a, p_b in zip(
+            state_a.teacher.parameters(), state_b.teacher.parameters(), strict=True
+        )
+    )
+    e_ok = all(
+        torch.equal(v_a, state_b.ema.shadow[k]) for k, v_a in state_a.ema.shadow.items()
+    )
+    return t_ok and e_ok
+
+
+def _smoke_backbone_and_resume(
+    work_dir: Path,
+    *,
+    preset: str,
+    device: torch.device,
+    syncer: AtomicCheckpointSyncer,
+) -> dict[str, Any]:
+    torch.manual_seed(0)
+    state = _init_training_state(preset, work_dir=work_dir, lr=1e-4, device=device)
+    t0 = time.perf_counter()
+    loss_t, raw_stats = _train_one_step(state, device=device, step=0)
+    state.ema.update(state.student)
+    state.ema.copy_to(state.teacher)
+    syncer.save_atomic(_make_state_writer(1, state))
+    syncer.wait_sync()
+    reloaded = _init_training_state(preset, work_dir=work_dir, lr=1e-4, device=device)
+    loss2_val = float(_train_one_step(reloaded, device=device, step=1)[0])
+    loss_val = float(loss_t)
+    ckpt_ok = reloaded.start_step == 1
+    resume_ok = _weights_exact_parity(state, reloaded) and math.isfinite(loss2_val)
+    passed = math.isfinite(loss_val) and ckpt_ok and resume_ok and bool(BAND_REGISTRY)
+    return {
+        "preset": preset,
+        "device": str(device),
+        "step_sec": round(time.perf_counter() - t0, 3),
+        "loss": loss_val,
+        "resumed_loss": loss2_val,
+        "stats": {k: float(v) for k, v in raw_stats.items()},
+        "ckpt_ok": ckpt_ok,
+        "resume_ok": resume_ok,
+        "pass": passed,
+    }
+
+
+def _parse_stage0_gates(gates: str) -> set[str]:
+    cleaned = gates.strip().lower()
+    if cleaned in {"", "all"}:
+        return set(ALL_STAGE0_GATES)
+    selected = {part.strip() for part in cleaned.split(",") if part.strip()}
+    unknown = selected - VALID_STAGE0_GATES
+    if unknown:
+        msg = f"Unknown Stage 0 gate(s): {sorted(unknown)}."
+        raise ValueError(msg)
+    return selected
+
+
+def _ceiling_passes(ceil: dict[str, Any]) -> bool:
+    inv = ceil.get("physics_invariants", {})
+    sed = ceil.get("sed_class_aurocs", {})
+    man = ceil.get("manifold_and_zhulong", {})
+    sed_ok = bool(sed) and all(
+        math.isfinite(float(v)) and float(v) >= CEILING_SED_AUC_MIN
+        for v in sed.values()
+    )
+    ks_ok = (
+        float(ceil.get("point_null_ks", 1.0)) < CEILING_PT_KS_MAX
+        and float(ceil.get("arc_null_ks", 1.0)) < CEILING_ARC_KS_MAX
+    )
+    inv_ok = (
+        abs(float(inv.get("wht_1e4x_loss_ratio", 0.0)) - 1.0) < CEILING_WHT_TOL
+        and float(inv.get("fp32_ema_update_frac", 0.0)) == 1.0
+        and float(inv.get("dual_agn_preserved", 0.0)) == 1.0
+        and float(inv.get("spike_adjacent_pos_cos", 0.0)) > CEILING_POS_COS_MIN
+        and float(inv.get("tied_evt_constant_max", 1.0)) == 0.0
+    )
+    man_ok = float(man.get("zhulong_eb_pair_bits", 0.0)) > CEILING_PAIR_BITS_MIN
+    return sed_ok and ks_ok and inv_ok and man_ok
+
+
+def run_stage0_gates(
+    work_dir: Path,
+    *,
+    preset: str = "tiny",
+    unassign: bool = False,
+    gates: str = "all",
+) -> dict[str, Any]:
+    """Execute Stage 0 smoke gates with guaranteed sync join and optional unassign."""
+    syncer = AtomicCheckpointSyncer(work_dir / "ckpts")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    selected = _parse_stage0_gates(gates)
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        report: dict[str, Any] = {}
+        if "0.2" in selected:
+            report["gate_0_2_harmonize_codec"] = _smoke_harmonize_codec()
+        if "0.3" in selected:
+            report["gate_0_3_fifo_streamer"] = _smoke_fifo_streamer(work_dir)
+        if "0.4" in selected:
+            report["gate_0_4_backbone_resume"] = _smoke_backbone_and_resume(
+                work_dir, preset=preset, device=device, syncer=syncer
+            )
+        if "0.5" in selected:
+            ceil = evaluate_detectability_ceiling(
+                seed=42, snr_grid=(3.0, 5.0, 7.0), n_trials=40
+            )
+            ceil["pass"] = _ceiling_passes(ceil)
+            report["gate_0_5_detectability_ceiling"] = ceil
+        (work_dir / "stage0_report.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        return report
+    finally:
+        try:
+            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+        finally:
+            if unassign:
+                safe_colab_unassign(None)
+
+
+def _run_training_loop(
+    state: _TrainState,
+    syncer: AtomicCheckpointSyncer,
+    *,
+    max_steps: int,
+    device: torch.device,
+    opts: TrainOptions,
+) -> tuple[int, torch.Tensor]:
+    completed = state.start_step
+    last_loss = torch.zeros((), device=device, dtype=torch.float32)
+    for step in range(state.start_step, max_steps):
+        if syncer.wall_expired():
+            if completed > state.start_step:
+                syncer.save_atomic(_make_state_writer(completed, state))
+            break
+        try:
+            last_loss, _ = _train_one_step(
+                state, device=device, step=step, options=opts
+            )
+        except StopIteration:
+            if completed > state.start_step:
+                syncer.save_atomic(_make_state_writer(completed, state))
+            break
+        state.ema.update(state.student)
+        state.ema.copy_to(state.teacher)
+        completed = step + 1
+        if syncer.should_checkpoint() or completed == max_steps:
+            syncer.save_atomic(_make_state_writer(completed, state))
+    return completed, last_loss
+
+
+def train_steps(
+    *,
+    preset: str,
+    work_dir: Path,
+    max_steps: int,
+    unassign: bool = False,
+    options: TrainOptions | None = None,
+) -> dict[str, Any]:
+    """Run resumable Engine 1 training loop with atomic 35-min checkpoints."""
+    opts = TrainOptions() if options is None else options
+    sync_fn = _make_remote_sync_fn(opts.sync_dir, opts.hf_repo)
+    syncer = AtomicCheckpointSyncer(work_dir / "ckpts", sync_fn=sync_fn)
+    device = (
+        opts.device
+        if opts.device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    try:
+        _restore_checkpoint_from_sync(work_dir / "ckpts", opts.sync_dir, opts.hf_repo)
+        state = _init_training_state(
+            preset, work_dir=work_dir, lr=opts.lr, device=device
+        )
+        completed, last_loss = _run_training_loop(
+            state, syncer, max_steps=max_steps, device=device, opts=opts
+        )
+        mile = export_inference_safetensors(
+            state.teacher, work_dir / "milestones" / f"{preset}_bf16.safetensors"
+        )
+        if sync_fn is not None:
+            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+            sync_fn(mile)
+        return {
+            "preset": preset,
+            "steps_completed": completed,
+            "last_loss": float(last_loss),
+            "milestone": str(mile),
+        }
+    finally:
+        close_fn = getattr(opts.batch_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+        try:
+            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+        finally:
+            if unassign:
+                safe_colab_unassign(None)
+
+
+def _stage0_report_ok(out: dict[str, Any]) -> bool:
+    return bool(out) and all(bool(gate.get("pass", False)) for gate in out.values())
+
+
+def _resolve_shard_manifest(
+    manifest: Path | None, hf_shard_repo: str | None
+) -> Path | None:
+    if manifest is not None or not hf_shard_repo:
+        return manifest
+    from huggingface_hub import (  # noqa: PLC0415 optional hub dependency
+        hf_hub_download,
+    )
+
+    return Path(
+        hf_hub_download(
+            repo_id=hf_shard_repo,
+            filename="shard_manifest.json",
+            repo_type="dataset",
+            token=os.environ.get("HF_TOKEN"),
+        )
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for Tier B Colab Stage 0 smoke and Stage 1/2 training."""
+    parser = argparse.ArgumentParser(description="Tier B Colab cloud runner.")
+    parser.add_argument("mode", choices=("stage0", "train"))
+    parser.add_argument(
+        "--preset", choices=tuple(BACKBONE_PRESETS), default="vit_l_plus"
+    )
+    parser.add_argument("--work-dir", type=Path, default=Path("/content/tierb_run"))
+    parser.add_argument("--max-steps", type=int, default=100)
+    parser.add_argument("--gates", type=str, default="all")
+    parser.add_argument("--sync-dir", type=Path, default=None)
+    parser.add_argument("--hf-repo", type=str, default=None)
+    parser.add_argument("--shard-manifest", type=Path, default=None)
+    parser.add_argument("--hf-shard-repo", type=str, default=None)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--unassign", action="store_true")
+    args = parser.parse_args(argv)
+    if args.mode == "stage0":
+        out = run_stage0_gates(
+            args.work_dir,
+            preset=args.preset,
+            unassign=args.unassign,
+            gates=args.gates,
+        )
+        ok = _stage0_report_ok(out)
+    else:
+        batch_iter = None
+        manifest_p = _resolve_shard_manifest(args.shard_manifest, args.hf_shard_repo)
+        if manifest_p is not None:
+            from jwst_peculiar.tierb.harvest import (  # noqa: PLC0415 avoid harvest circular import
+                iter_packed_shard_batches,
+            )
+
+            batch_iter = iter_packed_shard_batches(
+                manifest_p,
+                fifo_dir=args.work_dir / "fifo",
+                batch_size=args.batch_size,
+            )
+        opts = TrainOptions(
+            batch_size=args.batch_size,
+            grad_accum_steps=args.grad_accum_steps,
+            sync_dir=args.sync_dir,
+            hf_repo=args.hf_repo,
+            batch_iter=batch_iter,
+        )
+        out = train_steps(
+            preset=args.preset,
+            work_dir=args.work_dir,
+            max_steps=args.max_steps,
+            unassign=args.unassign,
+            options=opts,
+        )
+        ok = bool(np.isfinite(float(out["last_loss"])))
+    sys.stdout.write(json.dumps(out, indent=2) + "\n")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

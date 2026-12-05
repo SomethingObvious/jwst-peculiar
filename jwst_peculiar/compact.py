@@ -8,6 +8,7 @@ then drops what the config's artefact models call artefacts.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import warnings
 
@@ -24,13 +25,18 @@ from scipy.spatial import cKDTree
 from scipy.special import logsumexp
 from sklearn.mixture import GaussianMixture
 
+from jwst_peculiar.axes import fit_xd_gmm, score_xd_gmm
 from jwst_peculiar.config import (
     COMPACT_TESTS,
+    COMPACT_VERSION,
     Settings,
     current,
     model_file,
+    read_config,
     sky_wcs,
+    split_tile,
     to_mjy_sr,
+    written,
 )
 from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
@@ -46,7 +52,6 @@ from jwst_peculiar.rank import Sky
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     import numpy.typing as npt
 
@@ -67,6 +72,10 @@ RED_SEEN, RED_CENTRED = 2.0, 0.3
 # far brighter in the fourth, and a dropout isn't seen in the first.
 BLUE_RISE, BLUE_SEEN = 10**-0.12, 3.0
 SHARP_SIG, SHARP_FLOOR = 3.0, 5.0
+# the star limits come from bright Gaia stars, and fainter point sources on the same
+# mosaic run up to about 0.03 sharper, so without this scatter in the error every point
+# source past S/N 300 reads as sharper than any star
+SHARP_SCATTER = 0.015
 # sharp also: 0.05" over 0.1" flux in both long bands, where stars and little red dots
 # keep to 0.22 to 0.50, a pixel-sharp dot has 0.67 or more and a point between a moving
 # source's dots under 0.15
@@ -100,6 +109,54 @@ TILE, CUTOUT = 112, 2.4
 DEPTH = 4
 # an snr tile's panels run from 0 to 100 sigma
 SNR_TOP = 100.0
+# cold_point: a brown dwarf near 400 K shows in the reddest band alone, so one_band and
+# pixel take it for a hot pixel. Its S/N, dark short bands and shape there are the range
+# 98% of dwarfs planted at F444W 24 to 27 fall in, and the brightest segment from 0.15"
+# to 1.5" out may give it 4 times its own 0.1" flux over distance squared in arcsec,
+# which drops 8% of the planted dwarfs it would rescue and 10 of the 13 real ones on
+# PRIMER-COSMOS graded as junk
+COLD_SN, COLD_DARK = 8.0, 2.0
+COLD_CORE, COLD_INNER = (0.31, 0.41), (0.5, 0.8)
+COLD_SELF, COLD_REACH, COLD_LIGHT = 0.15, 1.5, 4.0
+# instrumental tests that disqualify candidates from every soft-routed lane
+HARD_INSTRUMENT_TESTS = (
+    "flag_edge",
+    "flag_pixel",
+    "flag_gaia",
+    "flag_sharp",
+    "flag_line",
+    "flag_blob",
+)
+# astrophysical soft flags routed into sidecar lists instead of silent drops
+SOFT_LANES: dict[str, str] = {
+    "blue": "flag_blue",
+    "single_band": "flag_one_band",
+    "vshape": "flag_dark_middle",
+    "movers": "flag_row",
+    "blends": "flag_piece",
+}
+
+
+def soft_lane_mask(t: pd.DataFrame, lane: str) -> Bools:
+    """Select rows failing only the soft flag for `lane` and no hard test."""
+    if lane not in SOFT_LANES:
+        msg = f"Unknown soft lane {lane!r}. Choose from {sorted(SOFT_LANES)}."
+        raise ValueError(msg)
+    target = SOFT_LANES[lane]
+    if target not in t.columns or t.empty:
+        return np.zeros(len(t), bool)
+    want = t[target].to_numpy(bool)
+    hard_cols = [c for c in HARD_INSTRUMENT_TESTS if c in t.columns]
+    hard_fail = (
+        t[hard_cols].to_numpy(bool).any(axis=1) if hard_cols else np.zeros(len(t), bool)
+    )
+    other_cols = [c for k, c in SOFT_LANES.items() if k != lane and c in t.columns]
+    other_fail = (
+        t[other_cols].to_numpy(bool).any(axis=1)
+        if other_cols
+        else np.zeros(len(t), bool)
+    )
+    return np.asarray(want & ~hard_fail & ~other_fail, bool)
 
 
 def has_bands(cfg: Config) -> bool:
@@ -108,27 +165,34 @@ def has_bands(cfg: Config) -> bool:
 
 
 def is_candidate(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
-    """Return which segments are small and bright enough to be compact candidates."""
+    """Return which segments are compact or unstamped faint-resolved candidates."""
     a, area = t.a_arcsec.to_numpy(float), t.area.to_numpy(float)
+    sn = t.sn.to_numpy(float)
     small = (a <= s.compact_a) | (area < s.compact_area)
-    # the reddest band's own finds never get a stamp, and a bright point's wings make it
-    # look big, so being a point is enough for those
+    # detection-image segments missed by `cut`'s stamp rule join from S/N >= compact_sn;
+    # the reddest band's own finds stay gated on being small or a red point
     red = t.label.to_numpy(int) >= OFFSET
-    small |= red & red_point(t, s=s)
-    return small & (t.sn.to_numpy(float) >= s.compact_sn)
+    stamped = (area >= s.stamp_area) & (sn > s.stamp_sn) & (a > s.stamp_a)
+    small |= (~red & ~stamped) | (red & red_point(t, s=s))
+    return np.asarray(small & (sn >= s.compact_sn), bool)
+
+
+def _concentration(t: pd.DataFrame, b: str) -> Floats:
+    f10, f25 = t[f"f_{b}_10"].to_numpy(float), t[f"f_{b}_25"].to_numpy(float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(np.where((f10 > 0) & (f25 > 0), f10 / f25, np.nan), float)
 
 
 def red_point(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which segments are as concentrated as a star in the reddest band."""
-    b = s.compact_bands[-1]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        c = t[f"f_{b}_10"].to_numpy(float) / t[f"f_{b}_25"].to_numpy(float)
+    c = _concentration(t, s.compact_bands[-1])
     return np.asarray((c >= RED_POINT) & (c <= 1), bool)
 
 
 def _snr(t: pd.DataFrame, band: str) -> Floats:
     f, e = t[f"f_{band}_10"].to_numpy(float), t[f"e_{band}_10"].to_numpy(float)
-    return np.asarray(f / e, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(np.where(e > 0, f / e, np.nan), float)
 
 
 def blue(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
@@ -143,11 +207,13 @@ def blue(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
 def faint_red(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which candidates peak in the reddest band and show in the next."""
     z = np.column_stack([_snr(t, b) for b in s.compact_bands])
+    zf = np.where(np.isfinite(z), z, -np.inf)
     nxt = s.compact_bands[2]
     inner, outer = t[f"f_{nxt}_10"].to_numpy(float), t[f"f_{nxt}_25"].to_numpy(float)
     centred = inner >= RED_CENTRED * outer
     return np.asarray(
-        (z.argmax(axis=1) == len(s.compact_bands) - 1)
+        np.isfinite(z[:, -1])
+        & (zf.argmax(axis=1) == len(s.compact_bands) - 1)
         & (z[:, 2] >= RED_SEEN)
         & centred,
         bool,
@@ -157,15 +223,17 @@ def faint_red(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
 def one_band(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which candidates show in only one band, or are a one-band peak."""
     z = np.column_stack([_snr(t, b) for b in s.compact_bands])
+    zf = np.where(np.isfinite(z), z, -np.inf)
     red = faint_red(t, s=s)
-    top, rest = z.max(axis=1), np.sort(z, axis=1)[:, -2]
+    top, rest = zf.max(axis=1), np.sort(zf, axis=1)[:, -2]
     peak = (top >= PEAK_SN) & (rest < np.maximum(PEAK_FLOOR, top / PEAK_SHARE)) & ~red
     seen = (z >= DETECTED).sum(axis=1) + (red & (z[:, 2] < DETECTED))
     return np.asarray((seen < MIN_BANDS) | peak, bool)
 
 
-def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Bools]:
-    # sigma the 0.1" over 0.25" flux ratio is over a star's, and where that counts
+def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Floats, Bools]:
+    # how far the 0.1" over 0.25" flux ratio is over a star's, its measured error,
+    # and where that counts
     f1, f2 = t[f"f_{b}_10"].to_numpy(float), t[f"f_{b}_25"].to_numpy(float)
     e1, e2 = t[f"e_{b}_10"].to_numpy(float), t[f"e_{b}_25"].to_numpy(float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -173,16 +241,22 @@ def _sharpness(t: pd.DataFrame, b: str, top: float) -> tuple[Floats, Bools]:
         ring, e_ring = f2 - f1, np.sqrt(np.maximum(e2**2 - e1**2, 0))
         err = np.sqrt(ring**2 * e1**2 + f1**2 * e_ring**2) / f2**2
         ok = (f1 / e1 >= SHARP_FLOOR) & (f2 > 0) & (err > 0)
-        return np.where(ok, (f1 / f2 - top) / err, 0.0), ok
+        return np.where(ok, f1 / f2 - top, 0.0), np.where(ok, err, 0.0), ok
+
+
+def _combined(over: Floats, err: Floats, ok: Bools) -> Floats:
+    # the scatter is one offset shared by every band, so it doesn't average down
+    spread = np.hypot(np.sqrt((err**2).sum(axis=0)), ok.sum(axis=0) * SHARP_SCATTER)
+    return np.asarray(over.sum(axis=0) / np.maximum(spread, SHARP_SCATTER), float)
 
 
 def sharp(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which candidates have their light gathered unlike any star's."""
     pairs = zip(s.compact_bands, s.psf_sharpest, strict=True)
     got = [_sharpness(t, b, top) for b, top in pairs]
-    z = np.array([g[0] for g in got])
-    n = np.array([g[1] for g in got]).sum(axis=0)
-    combined = z.sum(axis=0) / np.sqrt(np.maximum(n, 1))
+    over, err = np.array([g[0] for g in got]), np.array([g[1] for g in got])
+    z = over / np.hypot(err, SHARP_SCATTER)
+    combined = _combined(over, err, np.array([g[2] for g in got]))
     high, low = np.ones(len(t), bool), np.ones(len(t), bool)
     for b in s.compact_bands[2:]:
         f05, f10 = t[f"f_{b}_05"].to_numpy(float), t[f"f_{b}_10"].to_numpy(float)
@@ -205,19 +279,50 @@ def one_pair(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
 def dark_middle(t: pd.DataFrame, *, s: Settings = DEFAULT) -> Bools:
     """Return which candidates have a dark band between two bright ones."""
     z = np.array([_snr(t, b) for b in s.compact_bands])
+    zf = np.where(np.isfinite(z), z, -np.inf)
     out = np.zeros(len(t), bool)
     for i in range(1, len(z) - 1):
-        bluer, redder = z[:i].max(axis=0), z[i + 1 :].max(axis=0)
+        bluer, redder = zf[:i].max(axis=0), zf[i + 1 :].max(axis=0)
         out |= (z[i] < DARK) & (bluer >= DARK_SEEN) & (redder >= DARK_SEEN)
     return out
 
 
+def _wing_light(t: pd.DataFrame, segments: pd.DataFrame, band: str) -> Floats:
+    # the most any segment from COLD_SELF to COLD_REACH out gives each row in `band`,
+    # its 0.25" flux over distance squared in arcsec
+    out = np.zeros(len(t))
+    if not len(t) or not len(segments):
+        return out
+    mid = mid_sky(t)
+    pts, at = sky_xy(segments.ra, segments.dec, mid), sky_xy(t.ra, t.dec, mid)
+    flux = np.nan_to_num(segments[f"f_{band}_25"].to_numpy(float)).clip(0)
+    for i, near in enumerate(cKDTree(pts).query_ball_point(at, COLD_REACH)):
+        d = np.hypot(*(pts[near] - at[i]).T)
+        far = d > COLD_SELF
+        out[i] = (flux[near][far] / d[far] ** 2).max(initial=0.0)
+    return out
+
+
+def cold_point(
+    t: pd.DataFrame, segments: pd.DataFrame, *, s: Settings = DEFAULT
+) -> Bools:
+    """Return which candidates look like a cold brown dwarf clear of anything bright."""
+    b = s.compact_bands[-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f05, f10, f25 = (t[f"f_{b}_{ap}"].to_numpy(float) for ap in ("05", "10", "25"))
+        core, inner = f05 / f10, f10 / f25
+    dark = np.maximum(_snr(t, s.compact_bands[0]), _snr(t, s.compact_bands[1]))
+    ok = (_snr(t, b) >= COLD_SN) & (dark < COLD_DARK)
+    ok &= (core >= COLD_CORE[0]) & (core <= COLD_CORE[1])
+    ok &= (inner >= COLD_INNER[0]) & (inner <= COLD_INNER[1])
+    rows = np.flatnonzero(ok)
+    ok[rows] = _wing_light(t.iloc[rows], segments, b) <= COLD_LIGHT * f10[rows]
+    return np.asarray(ok, bool)
+
+
 def point_sources(segments: pd.DataFrame, *, s: Settings = DEFAULT) -> pd.DataFrame:
     """Return the bright segments as concentrated as a star in the middle two bands."""
-    c150, c277 = (
-        np.asarray(segments[f"f_{b}_10"] / segments[f"f_{b}_25"], float)
-        for b in s.compact_bands[1:3]
-    )
+    c150, c277 = (_concentration(segments, b) for b in s.compact_bands[1:3])
     keep = (segments.sn.to_numpy(float) >= POINT_SN) & (c150 >= POINT_F150W)
     keep &= (c150 <= 1) & (c277 >= POINT_F277W[0]) & (c277 <= POINT_F277W[1])
     return pd.DataFrame(segments.loc[keep, ["ra", "dec"]])
@@ -247,9 +352,14 @@ def listed_star(
     sxy = sky_xy(halo.ra, halo.dec, mid)
     dseg, j = cKDTree(sky_xy(segments.ra, segments.dec, mid)).query(sxy)
     flux = np.where(dseg < POINT, segments[f"f_{b[2]}_25"].to_numpy(float)[j], np.nan)
-    mine = np.maximum(t[f"f_{b[2]}_25"].to_numpy(float), 0)
+    # include the reddest band so pure-F444W dwarfs aren't floored at zero in F277W
+    mine = np.maximum(
+        np.nan_to_num(t[f"f_{b[2]}_25"].to_numpy(float), nan=0.0).clip(0.0),
+        np.nan_to_num(t[f"f_{b[3]}_25"].to_numpy(float), nan=0.0).clip(0.0),
+    )
     for i, near in enumerate(cKDTree(sxy).query_ball_point(txy, HALO_REACH)):
-        out[i] |= bool(np.any(flux[near] > HALO_RATIO * mine[i]))
+        if mine[i] > 0:
+            out[i] |= bool(np.any(flux[near] > HALO_RATIO * mine[i]))
     return out
 
 
@@ -295,6 +405,17 @@ def _within(  # noqa: PLR0913 the floor is optional and keyword only
     return out
 
 
+def _neg_near(t: pd.DataFrame, band: Band, near: float) -> Bools:
+    neg = ((band.data < -NEG_SIG * band.rms) & (band.rms > 0)).astype(np.float32)
+    if not len(t) or not neg.any():
+        return np.zeros(len(t), bool)
+    xy = np.column_stack(band.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float)))
+    hit = aperture_photometry(neg, CircularAperture(xy, near / band.scale))[
+        "aperture_sum"
+    ]
+    return np.asarray(np.asarray(hit, float) > 0, bool)
+
+
 def bad_pixel(
     t: pd.DataFrame,
     bands: dict[str, Band],
@@ -310,10 +431,7 @@ def bad_pixel(
         reach = APERTURE + BLOCK * band.scale
         # the ranking reads only the 0.1" flux of the two shorter bands
         near = (APERTURE if i >= 2 else INNER) + BLOCK * band.scale  # noqa: PLR2004 the two longer bands
-        yy, xx = np.nonzero(np.nan_to_num(band.data) < -NEG_SIG * band.rms)
-        sky = band.wcs.pixel_to_world(xx, yy)
-        ra, dec = np.asarray(sky.ra.deg, float), np.asarray(sky.dec.deg, float)
-        out |= _within(t, ra, dec, r=near)
+        out |= _neg_near(t, band, near)
         hit = _lone_near(t, band, lone.loc[lone.band == b], reach=reach)
         if i == 3:  # noqa: PLR2004 the reddest band
             # a faint red source's own peak shows in the reddest band alone
@@ -375,7 +493,7 @@ def _brightest_line(band: Band, x: Floats, y: Floats, *, r: Floats) -> Floats:
         left = _medians(band, xb + sign * rx + sx, yb + sign * ry + sy)
         right = _medians(band, xb + sign * rx - sx, yb + sign * ry - sy)
         arms.append(mid - np.fmax(left, right))
-    line = np.fmin(*arms)
+    line = np.minimum(*arms)
     return np.asarray(np.max(np.where(np.isfinite(line), line, -np.inf), axis=1), float)
 
 
@@ -384,13 +502,16 @@ def _on_line(band: Band, x: Floats, y: Floats) -> Bools:
     r = np.arange(LINE_IN / band.scale, LINE_OUT / band.scale)
     best = _brightest_line(band, x, y, r=r)
     ny, nx = band.data.shape
-    cx = np.clip(np.rint(x).astype(int), 0, nx - 1)
-    cy = np.clip(np.rint(y).astype(int), 0, ny - 1)
-    rms = band.rms[cy, cx]
+    ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
+    inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+    cx, cy = np.clip(ix, 0, nx - 1), np.clip(iy, 0, ny - 1)
+    rms = np.where(inside, band.rms[cy, cx], np.nan)
     noise = MEDIAN_NOISE * np.sqrt(2) * rms / np.sqrt(len(r))
     # NaN off the image, so a band that misses the candidate never flags it
-    centre = np.maximum(band.data[cy, cx], rms)
-    return np.asarray((best > LINE_SIG * noise) & (best > LINE_SHARE * centre), bool)
+    centre = np.maximum(np.where(inside, band.data[cy, cx], np.nan), rms)
+    return np.asarray(
+        inside & (best > LINE_SIG * noise) & (best > LINE_SHARE * centre), bool
+    )
 
 
 def on_line(t: pd.DataFrame, bands: dict[str, Band], batch: int = 200) -> Bools:
@@ -449,7 +570,7 @@ def _merged(
 
 def _band_peaks(t: pd.DataFrame, band: Band) -> list[tuple[Floats, Floats]]:
     # each candidate's peaks within ROW_OUT, offset in arcsec on the sky, and how strong
-    sm = np.asarray(gaussian_filter(np.nan_to_num(band.data), 1.0), float)
+    sm = np.asarray(gaussian_filter(np.nan_to_num(band.data), 1.0), np.float32)
     top = sm == maximum_filter(sm, 3)
     to_sky = np.asarray(band.wcs.pixel_scale_matrix, float).T * 3600
     xs, ys = band.pixels(t.ra.to_numpy(float), t.dec.to_numpy(float))
@@ -463,7 +584,7 @@ def _band_peaks(t: pd.DataFrame, band: Band) -> list[tuple[Floats, Floats]]:
 
 
 def _peaks(
-    sm: Floats, top: Bools, at: tuple[float, float], *, scale: float
+    sm: npt.NDArray[np.float32], top: Bools, at: tuple[float, float], *, scale: float
 ) -> tuple[Floats, Floats]:
     # pixel offsets and significance of the peaks at ROW_SIG around `at`
     n = int(np.ceil(ROW_OUT / scale)) + 2
@@ -473,14 +594,19 @@ def _peaks(
     if not (n <= x0 < nx - n and n <= y0 < ny - n):
         return none
     win = sm[y0 - n : y0 + n + 1, x0 - n : x0 + n + 1]
-    noise = 1.4826 * np.median(np.abs(win - np.median(win)))
+    med = float(np.median(win))
+    noise = float(1.4826 * np.median(np.abs(win - med)))
     # a window mostly blank has no noise to measure peaks by
     if noise <= 0:
         return none
+    over = win - med
     yy, xx = np.nonzero(
-        top[y0 - n : y0 + n + 1, x0 - n : x0 + n + 1] & (win > ROW_SIG * noise)
+        top[y0 - n : y0 + n + 1, x0 - n : x0 + n + 1] & (over > ROW_SIG * noise)
     )
-    return np.c_[xx + x0 - n - at[0], yy + y0 - n - at[1]], win[yy, xx] / noise
+    return (
+        np.c_[xx + x0 - n - at[0], yy + y0 - n - at[1]],
+        over[yy, xx].astype(float) / noise,
+    )
 
 
 def compact_flags(  # noqa: PLR0913 every test needs its own input
@@ -498,16 +624,17 @@ def compact_flags(  # noqa: PLR0913 every test needs its own input
     t["flag_uncovered"] = ~t.cover.to_numpy(bool)
     t["flag_edge"] = near_edge(t, bands, s=s)
     t["flag_line"] = on_line(t, bands)
-    t["flag_one_band"] = one_band(t, s=s)
+    cold = cold_point(t, segments, s=s)
+    t["flag_one_band"] = one_band(t, s=s) & ~cold
     t["flag_blue"] = blue(t, s=s)
     t["flag_sharp"] = sharp(t, s=s)
     t["flag_one_pair"] = one_pair(t, s=s)
     t["flag_dark_middle"] = dark_middle(t, s=s)
     t["flag_listed_star"] = listed_star(t, known_stars(cfg), segments, s=s)
-    roll = bands[cfg.detect].roll
+    roll = bands[cfg.ref_band()].roll
     t["flag_gaia"] = on_spikes(t.assign(half=POINT), gaia, roll=roll, square=False)
     t["flag_piece"] = piece(t, objects)
-    t["flag_pixel"] = bad_pixel(t, bands, lone, s=s)
+    t["flag_pixel"] = bad_pixel(t, bands, lone, s=s) & ~cold
     t["flag_row"] = in_a_row(t, bands, s=s)
 
 
@@ -515,8 +642,11 @@ def _mags(t: pd.DataFrame, ap: str, bands: tuple[str, ...]) -> tuple[Floats, Flo
     # asinh magnitudes and their errors, which stay finite for faint and negative fluxes
     f = t[[f"f_{b}_{ap}" for b in bands]].to_numpy(float)
     e = t[[f"e_{b}_{ap}" for b in bands]].to_numpy(float)
-    m = -1.0857 * (np.arcsinh(f / (2 * e)) + np.log(e))
-    return m, 1.0857 * e / np.sqrt(f**2 + 4 * e**2)
+    good = e > 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        m = np.where(good, -1.0857 * (np.arcsinh(f / (2 * e)) + np.log(e)), np.nan)
+        s = np.where(good, 1.0857 * e / np.sqrt(f**2 + 4 * e**2), np.nan)
+    return m, s
 
 
 def features(t: pd.DataFrame, *, s: Settings = DEFAULT) -> tuple[Floats, Floats]:
@@ -558,14 +688,25 @@ def _stretch(a: Floats, scale: float) -> Floats:
     return np.asarray(np.clip(np.arcsinh(10 * a / scale) / np.arcsinh(10), 0, 1), float)
 
 
-def _panel(hdu: tuple[Any, Any, float], at: Any) -> Floats:  # noqa: ANN401 astropy has no types
-    data, wcs, factor = hdu
+def _cutout(hdu: tuple[Any, Any, float], at: Any) -> npt.NDArray[np.float32]:  # noqa: ANN401 astropy has no types
+    data, wcs, _ = hdu
     cut = Cutout2D(data, at, CUTOUT * u.arcsec, wcs=wcs, mode="partial", fill_value=0)
-    a = np.nan_to_num(np.asarray(cut.data, np.float32))
+    return np.asarray(cut.data, np.float32)
+
+
+def _peak_panel(raw: npt.NDArray[np.float32], factor: float) -> Floats:
+    a = np.nan_to_num(raw)
     if factor != 1:
-        a *= np.float32(factor)
+        a = a * np.float32(factor)
     small = Image.fromarray(a - np.median(a))
     return np.asarray(small.resize((TILE, TILE), Image.Resampling.BILINEAR), float)
+
+
+def _peak_tile(img: list[Floats]) -> npt.NDArray[np.uint8]:
+    mid = slice(TILE // 2 - TILE // 12, TILE // 2 + TILE // 12)
+    peak = [max(float(np.max(v[mid, mid])), 1e-6) for v in img]
+    rgb = _stretch(np.stack([img[3], img[2], img[1]], -1), max(peak[1:]))
+    return _arrange([_stretch(v, p) for v, p in zip(img, peak, strict=True)], rgb)
 
 
 def tile(
@@ -573,11 +714,7 @@ def tile(
 ) -> npt.NDArray[np.uint8]:
     """Cut a 2.4" four-panel tile, its first row lowest like the stamps."""
     at = SkyCoord(ra * u.deg, dec * u.deg)
-    img = [_panel(h, at) for h in hdus]
-    mid = slice(TILE // 2 - TILE // 12, TILE // 2 + TILE // 12)
-    peak = [max(float(np.max(v[mid, mid])), 1e-6) for v in img]
-    rgb = _stretch(np.stack([img[3], img[2], img[1]], -1), max(peak[1:]))
-    return _arrange([_stretch(v, p) for v, p in zip(img, peak, strict=True)], rgb)
+    return _peak_tile([_peak_panel(_cutout(h, at), h[2]) for h in hdus])
 
 
 def _arrange(img: list[Floats], rgb: Floats) -> npt.NDArray[np.uint8]:
@@ -587,10 +724,7 @@ def _arrange(img: list[Floats], rgb: Floats) -> npt.NDArray[np.uint8]:
     return np.asarray(np.rint(255 * out), np.uint8)
 
 
-def _snr_panel(hdu: tuple[Any, Any, float], at: Any) -> Floats:  # noqa: ANN401 astropy has no types
-    data, wcs, _ = hdu
-    cut = Cutout2D(data, at, CUTOUT * u.arcsec, wcs=wcs, mode="partial", fill_value=0)
-    raw = np.asarray(cut.data, np.float32)
+def _snr_panel(raw: npt.NDArray[np.float32]) -> Floats:
     # uncovered sky and the cutout's own fill are 0 or NaN, and aren't sky to measure
     real = np.isfinite(raw) & (raw != 0)
     a = np.nan_to_num(raw)
@@ -608,8 +742,19 @@ def snr_tile(
 ) -> npt.NDArray[np.uint8]:
     """Cut a tile laid out like `tile`, each panel drawn by its signal to noise."""
     at = SkyCoord(ra * u.deg, dec * u.deg)
-    img = [_snr_panel(h, at) for h in hdus]
+    img = [_snr_panel(_cutout(h, at)) for h in hdus]
     return _arrange(img, np.stack([img[3], img[2], img[1]], -1))
+
+
+def _both_tiles(
+    hdus: list[tuple[Any, Any, float]], ra: float, dec: float
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+    at = SkyCoord(ra * u.deg, dec * u.deg)
+    cuts = [_cutout(h, at) for h in hdus]
+    peak = _peak_tile([_peak_panel(c, h[2]) for c, h in zip(cuts, hdus, strict=True)])
+    snr_img = [_snr_panel(c) for c in cuts]
+    snr = _arrange(snr_img, np.stack([snr_img[3], snr_img[2], snr_img[1]], -1))
+    return peak, snr
 
 
 def load(cfg: Config) -> pd.DataFrame:
@@ -628,9 +773,35 @@ def load(cfg: Config) -> pd.DataFrame:
         msg = "No field has any compact candidates."
         raise SystemExit(msg)
     t = pd.concat(cats, ignore_index=True)
-    current(t, COMPACT_TESTS, cfg.out)
+    current(t, COMPACT_TESTS, cfg.out, version=COMPACT_VERSION)
     t["id"] = t.field + ":" + t.label.astype(str)
     return t
+
+
+def _mosaic_rows(top: pd.DataFrame) -> dict[str, npt.NDArray[np.int_]]:
+    mosaics = top.field.map(lambda f: split_tile(str(f))[0])
+    return {
+        str(name): np.asarray(rows, int)
+        for name, rows in top.groupby(mosaics).indices.items()
+    }
+
+
+def _open_hdus(
+    cfg: Config, name: str
+) -> tuple[list[FitsHDUList], list[tuple[Any, Any, float]]]:
+    opened: list[FitsHDUList] = [
+        fits.open(cfg.band_path(name, b), memmap=True)
+        for b in cfg.settings.compact_bands
+    ]
+    hdus = [
+        (
+            h[cfg.hdu].data,
+            sky_wcs(h[cfg.hdu].header),
+            to_mjy_sr(h[cfg.hdu].header) or 1.0,
+        )
+        for h in opened
+    ]
+    return opened, hdus
 
 
 def stamps(
@@ -638,22 +809,11 @@ def stamps(
     top: pd.DataFrame,
     draw: Callable[[list[tuple[Any, Any, float]], float, float], Any] = tile,
 ) -> npt.NDArray[np.uint8]:
-    """Cut a tile for every listed candidate, a field at a time."""
+    """Cut a tile for every listed candidate, a mosaic at a time."""
     out = np.zeros((len(top), 2 * TILE, 2 * TILE, 3), np.uint8)
-    for name, rows in top.groupby("field").indices.items():
-        opened: list[FitsHDUList] = [
-            fits.open(cfg.band_path(str(name), b), memmap=True)
-            for b in cfg.settings.compact_bands
-        ]
+    for name, rows in _mosaic_rows(top).items():
+        opened, hdus = _open_hdus(cfg, name)
         try:
-            hdus = [
-                (
-                    h[cfg.hdu].data,
-                    sky_wcs(h[cfg.hdu].header),
-                    to_mjy_sr(h[cfg.hdu].header) or 1.0,
-                )
-                for h in opened
-            ]
             for i in rows:
                 out[i] = draw(hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i]))
         finally:
@@ -662,21 +822,106 @@ def stamps(
     return out
 
 
-def ranked(t: pd.DataFrame, n: int, *, s: Settings = DEFAULT) -> pd.DataFrame:
+def _stamps_both(
+    cfg: Config, top: pd.DataFrame
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+    shape = (len(top), 2 * TILE, 2 * TILE, 3)
+    peak, snr = np.zeros(shape, np.uint8), np.zeros(shape, np.uint8)
+    for name, rows in _mosaic_rows(top).items():
+        opened, hdus = _open_hdus(cfg, name)
+        try:
+            for i in rows:
+                peak[i], snr[i] = _both_tiles(
+                    hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i])
+                )
+        finally:
+            for h in opened:
+                h.close()
+    return peak, snr
+
+
+def _score_features(
+    x: Floats,
+    xe: Floats,
+    *,
+    ref_xy: tuple[Floats, Floats] | None = None,
+    use_xd: bool = False,
+) -> Floats:
+    if use_xd:
+        ok = np.isfinite(x).any(axis=1)
+        score = np.where(ok, 0.0, -np.inf)
+        rx, rxe = ref_xy if ref_xy is not None else (x, xe)
+        rok = np.isfinite(rx).any(axis=1)
+        if ok.any() and rok.sum() > 1:
+            n_comp = min(COMPONENTS, max(1, int(rok.sum()) // 10))
+            fits_ = [
+                score_xd_gmm(
+                    x[ok],
+                    xe[ok],
+                    *fit_xd_gmm(rx[rok], rxe[rok], n_components=n_comp, seed=seed),
+                )
+                for seed in range(FITS)
+            ]
+            score[ok] = np.mean(fits_, axis=0)
+        return score
+    ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
+    score = np.where(ok, 0.0, -np.inf)
+    rx = ref_xy[0] if ref_xy is not None else x
+    rok = np.isfinite(rx).all(axis=1)
+    if ok.any() and rok.sum() > 1:
+        fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
+        score[ok] = np.mean(fits_, axis=0)
+    return score
+
+
+def ranked(
+    t: pd.DataFrame,
+    n: int,
+    *,
+    s: Settings = DEFAULT,
+    ref: pd.DataFrame | None = None,
+    use_xd: bool = False,
+) -> pd.DataFrame:
     """Return the `n` rarest unflagged candidates, rarest first."""
     keep = t.loc[~s.flagged(t)].reset_index(drop=True)
-    keep["score"] = 0.0
+    score = np.zeros(len(keep))
     # a mixture needs two candidates to fit
-    if len(keep) > 1:
+    if len(keep) > 1 or (len(keep) == 1 and ref is not None and len(ref) > 1):
         x, xe = features(keep, s=s)
-        fits_ = [rarity(fit(x, seed), x, xe) for seed in range(FITS)]
-        keep["score"] = np.mean(fits_, axis=0)
+        ref_xy = features(ref, s=s) if ref is not None and len(ref) > 1 else None
+        score = _score_features(x, xe, ref_xy=ref_xy, use_xd=use_xd)
+    keep["score"] = score
     cols = ["id", "field", "label", "ra", "dec", "sn", "a_arcsec", "score"]
     best = keep.sort_values("score", ascending=False).head(n)[cols]
     k = len(best)
     return best.reset_index(drop=True).assign(
         half=CUTOUT / 2, rank=range(1, k + 1), tile=range(k)
     )
+
+
+def _write_lanes(
+    cfg: Config,
+    t: pd.DataFrame,
+    *,
+    ref: pd.DataFrame | None = None,
+    use_xd: bool = False,
+) -> None:
+    s = cfg.settings
+    ref_pool = ref if ref is not None and len(ref) > 1 else t.loc[~s.flagged(t)]
+    ref_xy = features(ref_pool, s=s) if len(ref_pool) > 1 else None
+    cols = ["id", "field", "label", "ra", "dec", "sn", "a_arcsec", "score"]
+    for lane in SOFT_LANES:
+        sub = t.loc[soft_lane_mask(t, lane)].reset_index(drop=True)
+        if sub.empty:
+            continue
+        x, xe = features(sub, s=s)
+        sub["score"] = _score_features(x, xe, ref_xy=ref_xy, use_xd=use_xd)
+        ordered = sub.sort_values(["score", "sn"], ascending=[False, False])[cols]
+        out = ordered.reset_index(drop=True).assign(
+            half=CUTOUT / 2, rank=range(1, len(ordered) + 1)
+        )
+        with written(cfg.out / f"compact_{lane}.csv") as tmp:
+            out.to_csv(tmp, index=False)
 
 
 def one_a_tile(top: pd.DataFrame, n: int) -> list[int]:
@@ -704,31 +949,105 @@ def drop_artefacts(
     ), tiles[keep]
 
 
-def main(cfg: Config, argv: list[str]) -> int:
-    """Rank the unflagged compact candidates and cut tiles for the top of the list."""
+def _score_batch(
+    cfg: Config,
+    batch: pd.DataFrame,
+    *,
+    models: Path,
+    device: Any,  # noqa: ANN401 torch.device
+) -> tuple[pd.DataFrame, npt.NDArray[np.uint8], int]:
+    peak, snr = _stamps_both(cfg, batch)
+    chance, cut = artefact_chances(models, {"peak": peak, "snr": snr}, device=device)
+    good = np.flatnonzero(chance <= cut)
+    kept = batch.iloc[good].assign(artefact=chance[good])
+    return kept, peak[good], len(chance) - len(good)
+
+
+def _screen_artefacts(
+    cfg: Config, pool: pd.DataFrame, *, models: Path, n: int
+) -> tuple[pd.DataFrame, npt.NDArray[np.uint8]]:
+    # expand candidate depth in chunks if artefact rejection leaves fewer than n unique
+    device = resolve_device(cfg.device)
+    kept_rows: list[pd.DataFrame] = []
+    kept_tiles: list[npt.NDArray[np.uint8]] = []
+    start, size, dropped = 0, max(1, n * DEPTH), 0
+    while start < len(pool):
+        batch = pool.iloc[start : start + size]
+        rows, tiles, bad = _score_batch(cfg, batch, models=models, device=device)
+        dropped += bad
+        if len(rows):
+            kept_rows.append(rows)
+            kept_tiles.append(tiles)
+        start += len(batch)
+        if kept_rows:
+            got = pd.concat(kept_rows, ignore_index=True)
+            if len(one_a_tile(got, n)) >= n:
+                break
+        size = max(n * DEPTH, start)
+    print(f"{dropped} of the top {start} look like artefacts")
+    if not kept_rows:
+        empty = pool.iloc[:0].assign(artefact=pd.Series(dtype=float))
+        return empty, np.zeros((0, 2 * TILE, 2 * TILE, 3), np.uint8)
+    return pd.concat(kept_rows, ignore_index=True), np.concatenate(kept_tiles)
+
+
+def _load_reference(path: Path | None) -> pd.DataFrame | None:
+    if path is None:
+        return None
+    ref_cfg = read_config(path)
+    ref_t = load(ref_cfg)
+    return ref_t.loc[~ref_cfg.settings.flagged(ref_t)].reset_index(drop=True)
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="jwst-peculiar compact CONFIG")
     p.add_argument("-n", type=int, default=500, help="how many candidates to list")
-    a = p.parse_args(argv)
+    p.add_argument(
+        "--lanes",
+        action="store_true",
+        help="write compact_<lane>.csv sidecars for each non-empty soft lane",
+    )
+    p.add_argument(
+        "--reference",
+        type=Path,
+        help="another run's config whose unflagged candidates fit the mixture",
+    )
+    p.add_argument(
+        "--xd",
+        action="store_true",
+        help="fit an Extreme-Deconvolution GMM that deconvolves feature errors",
+    )
+    return p.parse_args(argv)
+
+
+def main(cfg: Config, argv: list[str]) -> int:
+    """Rank the unflagged compact candidates and cut tiles for the top of the list."""
+    a = _parse_args(argv)
     if not has_bands(cfg):
         need = ", ".join(cfg.settings.compact_bands)
         msg = f"The compact branch needs {need} in the config's bands."
         raise SystemExit(msg)
-    models = model_file(cfg.artefacts, "artefacts.pt") if cfg.artefacts else None
+    # a new name for each retrain, as older versions download the hub file by name
+    models = model_file(cfg.artefacts, "artefacts-0.20.pt") if cfg.artefacts else None
     if models and not models.is_file():
         msg = f"The config names artefact models at {models}, but there's none."
         raise SystemExit(msg)
     t = load(cfg)
-    top = ranked(t, a.n * DEPTH, s=cfg.settings)
-    tiles = None
+    ref = _load_reference(a.reference)
+    pool = ranked(t, len(t), s=cfg.settings, ref=ref, use_xd=a.xd)
+    if a.lanes:
+        _write_lanes(cfg, t, ref=ref, use_xd=a.xd)
     if models:
-        top, tiles = drop_artefacts(
-            cfg, top, stamps(cfg, top), models=models, n=len(top)
-        )
+        top, tiles = _screen_artefacts(cfg, pool, models=models, n=a.n)
+    else:
+        top, tiles = pool, None
     keep = one_a_tile(top, a.n)
     top = top.iloc[keep].reset_index(drop=True)
     top = top.assign(rank=range(1, len(top) + 1), tile=range(len(top)))
     tiles = stamps(cfg, top) if tiles is None else tiles[keep]
-    np.save(cfg.out / STAMPS, tiles)
-    top.to_csv(cfg.out / LIST, index=False)
+    # both land together, or a list could index the last run's tiles
+    with written(cfg.out / STAMPS) as tiles_to, written(cfg.out / LIST) as list_to:
+        np.save(tiles_to, tiles)
+        top.to_csv(list_to, index=False)
     print(f"{len(t)} compact candidates, list in {cfg.out / LIST}")
     return 0

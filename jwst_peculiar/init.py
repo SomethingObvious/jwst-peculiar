@@ -15,11 +15,19 @@ import re
 from astropy.io import fits
 import yaml
 
-from jwst_peculiar.config import BYTES_PER_PIXEL, HUB, RGB, Settings, tile_side
+from jwst_peculiar.config import (
+    BYTES_PER_PIXEL,
+    HUB,
+    RGB,
+    Settings,
+    band_wavelength,
+    sort_bands,
+    tile_side,
+)
 
 BAND = re.compile(r"f(\d{3,4})[wmn]2?", re.IGNORECASE)
 COMPACT = Settings().compact_bands
-NOISE = re.compile(r"([-_](nircam|clear))+$", re.IGNORECASE)
+NOISE = re.compile(r"([-_](nircam|miri|clear))+$", re.IGNORECASE)
 SEPARATORS = "-_."
 IMAGE_AXES = 2
 # a field needing more than twice this for cut is cut in tiles of about this
@@ -31,8 +39,8 @@ AUXILIARY = re.compile(
 
 
 def _microns(band: str) -> float:
-    # the digits after the f, as the 2 of a wide filter like F150W2 isn't part of them
-    return int(re.sub(r"\D.*", "", band[1:])) / 100
+    w = band_wavelength(band)
+    return w if w is not None else float("inf")
 
 
 def split_name(name: str) -> tuple[str, str, str] | None:
@@ -88,7 +96,11 @@ def _after_band(seen: Seen) -> Seen:
 
 def _scan(folder: Path) -> Seen:
     seen: Seen = defaultdict(lambda: defaultdict(set))
-    for path in sorted([*folder.glob("*.fits"), *folder.glob("*.fits.gz")]):
+    if not folder.is_dir():
+        return seen
+    for path in sorted(folder.iterdir()):
+        if not path.is_file() or not path.name.lower().endswith((".fits", ".fits.gz")):
+            continue
         got = split_name(path.name)
         if got:
             field, pattern, band = got
@@ -106,7 +118,7 @@ def _image_hdu(path: Path) -> int:
     return 0 if primary.get("NAXIS") == IMAGE_AXES else 1
 
 
-def guess(folder: Path) -> dict[str, object]:
+def guess(folder: Path, *, all_bands: bool = False) -> dict[str, object]:
     """Work out a config's pattern, bands, detect band and colour from file names."""
     seen = _scan(folder)
     if not seen:
@@ -114,17 +126,21 @@ def guess(folder: Path) -> dict[str, object]:
         raise SystemExit(msg)
     pattern = max(seen, key=lambda p: sum(map(len, seen[p].values())))
     fields = seen[pattern]
-    common: list[str] = sorted(set.intersection(*fields.values()), key=_microns)
+    common: list[str] = list(sort_bands(set.intersection(*fields.values())))
     if len(common) < len(RGB):
         msg = f"The fields in {folder} share only {common}, and a colour stamp needs 3."
         raise SystemExit(msg)
     detect, green, blue = colours(common)
-    keep = {detect, green, blue} | {b for b in COMPACT if b in common}
+    keep = (
+        set(common)
+        if all_bands
+        else {detect, green, blue} | {b for b in COMPACT if b in common}
+    )
     out: dict[str, object] = {
         "name": folder.resolve().name,
         "out": f"runs/{folder.resolve().name}",
-        "pattern": f"{folder.name}/{pattern}",
-        "bands": sorted(keep, key=_microns),
+        "pattern": f"{folder.resolve().name}/{pattern}",
+        "bands": list(sort_bands(keep)),
         "detect": detect,
         # reddest first, as with nothing bluer left the third band is the reddest
         "colour": sorted([detect, green, blue], key=_microns, reverse=True),
@@ -169,11 +185,16 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="jwst-peculiar init FOLDER CONFIG")
     p.add_argument("folder", type=Path, help="the folder of mosaics")
     p.add_argument("config", type=Path, help="the config to write, beside the folder")
+    p.add_argument(
+        "--all-bands",
+        action="store_true",
+        help="keep every filter shared by all fields, including medium and MIRI bands",
+    )
     a = p.parse_args(argv)
     if a.config.exists():
         msg = f"{a.config} is already there, so it was left alone."
         raise SystemExit(msg)
-    keys = guess(a.folder)
+    keys = guess(a.folder, all_bands=a.all_bands)
     keys["name"] = a.config.stem
     keys["out"] = f"runs/{a.config.stem}"
     if a.config.resolve().parent != a.folder.resolve().parent:

@@ -27,12 +27,13 @@ Without `fields`, every mosaic the pattern matches in the detect band is a field
 ```
 jwst-peculiar init mosaics survey.yaml               a config from the file names
 jwst-peculiar check survey.yaml                      what the config finds
-jwst-peculiar run survey.yaml                        check, cut, embed, rank, compact
+jwst-peculiar run survey.yaml                        check, cut, embed, rank, colour, compact
 jwst-peculiar cut survey.yaml                        detect, measure, flag, cut stamps
 jwst-peculiar embed survey.yaml                      Zoobot embeddings of the stamps
 jwst-peculiar rank survey.yaml -n 500                the rarest systems, to rank.csv
 jwst-peculiar rank survey.yaml --sample -n 200       a random batch to label
 jwst-peculiar rank survey.yaml --reference big.yaml  ranked against another run too
+jwst-peculiar rank survey.yaml --colour -n 300       the oddest colours, to colour.csv
 jwst-peculiar like survey.yaml 150.1192,2.2058       the objects most like these
 jwst-peculiar view survey.yaml --list sample.csv     a list in the viewer
 jwst-peculiar label survey.yaml                      fit the classifier to verdicts
@@ -40,7 +41,7 @@ jwst-peculiar compact survey.yaml -n 500             the compact list
 jwst-peculiar view survey.yaml --export site/        a list as a static site
 ```
 
-`check` shows the fields, any missing mosaic, the memory and disk a run needs, the device `embed` will use and whether the Zoobot weights are downloaded, and stops on a misspelled key. `run` does `check`, `cut`, `embed`, `rank` and, with F115W, F150W, F277W and F444W, `compact`, stopping at the first that fails. Options after the config go to `cut`, like `run survey.yaml --redo`.
+`check` shows the fields, any missing mosaic, the memory and disk a run needs, the device `embed` will use and whether the Zoobot weights are downloaded, and stops on a misspelled key. `run` does `check`, `cut`, `embed`, `rank` and, with F115W, F150W, F277W and F444W, `rank --colour` and `compact`, stopping at the first that fails. Options after the config go to `cut`, like `run survey.yaml --redo`.
 
 ## Cut
 
@@ -54,7 +55,9 @@ An object's rarity is one minus the cosine similarity of its embedding to the fi
 
 In `view`, keys `1` to `4` mark an object interesting, artefact, known or ordinary, saved to `verdicts.csv` in the run folder. Once there are 5 of each, `label` fits a classifier, and `rank` then multiplies rarity by its chance that an object is worth a look (`--image-only` turns that off). Known objects count as worth a look and stay off later lists. Label a `--sample` batch, drawn from places 101 to 2,000, now and then so the model sees ordinary objects too.
 
-Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub` for the published one. That was fitted on 2,424 labels from 17 surveys and COSMOS-Web and expects stamps coloured F277W, F150W and F115W, and `init` names it when the bands match. `view --export` writes a static site, and `--site-url` adds a social card and sitemap.
+`--colour` ranks resolved objects by how far their 0.1" colours and long-wave concentrations sit from everyone else's, with the compact list's mixture, and needs F115W, F150W, F277W and F444W. The encoder barely sees colour, so this list finds what rarity misses, mostly dropouts and very red galaxies, and on PRIMER-COSMOS the two lists share about 20 of their first 500. It leaves out point sources, which are the compact list's, and objects under 10 sigma in F277W or F444W. View it with `view survey.yaml --list colour.csv`.
+
+Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub` for the published one. That was fitted on 2,424 labels from 17 surveys and COSMOS-Web and expects stamps coloured F277W, F150W and F115W, and `init` names it when the bands match. `view --export` writes a static site, and `--site-url` adds a social card and sitemap. A list with a `description` column shows each row's text beside its object.
 
 ## Compact
 
@@ -63,7 +66,7 @@ Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub
 - `uncovered` and `edge`: uncovered sky in an aperture, or within 1" in any band.
 - `line`: a thin straight line through it, a trail, stripe or spike.
 - `one_band`: seen in one band only, or a one-band peak. A faint red candidate brightest in F444W and at 2 sigma in F277W counts as seen in both.
-- `sharp`: more flux in 0.1" than a star has (a cosmic ray or hot pixel), or over 60% or under 15% of its 0.1" flux inside 0.05" in both long-wave bands (a long-wave hot pixel or a mover's dots).
+- `sharp`: more flux in 0.1" than a star has, by more than the 0.015 that fainter stars run sharper than the limit (a cosmic ray or hot pixel), or over 60% or under 15% of its 0.1" flux inside 0.05" in both long-wave bands (a long-wave hot pixel or a mover's dots).
 - `one_pair`: seen in only one of NIRCam's two exposure pairs.
 - `dark_middle`: a band under S/N 1 between two at S/N 3.
 - `listed_star` and `gaia`: a known star, or a Gaia star's spikes or halo.
@@ -71,6 +74,8 @@ Until a run fits its own, `rank` uses the config's `label_model`, a file or `hub
 - `piece`: a deblended piece inside a stamped object's stamp.
 - `row`: one of three like dots evenly spaced in a row, a mover.
 - `pixel`: a lone one-band peak over 5% of the candidate's own, as fainter ones are its PSF's ring, or a pixel far below the sky near it.
+
+Neither `one_band` nor `pixel` flags a point that looks like a cold brown dwarf, as one near 400 K shows in F444W alone. That's S/N 8 in F444W and under 2 sigma in F115W and F150W, with 31% to 41% of its 0.1" flux inside 0.05" and 50% to 80% of its 0.25" flux inside 0.1", where no segment 0.15" to 1.5" away gives more than 4 times its own 0.1" flux over distance squared in arcsec.
 
 With `artefacts:` set, two fine-tuned Zoobot models also drop the artefacts the tests miss. `compact` scores four times as many candidates as `-n`, each drawn as the sheets show it and by signal to noise, and lists the first `-n` the models keep, with each one's chance of being an artefact in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with them, 4 to 41 of the top 100 were artefacts, mostly faint stars.
 
@@ -109,6 +114,7 @@ Run `check` first, as it catches most of these.
 - `no compact list` means the config lacks one of F115W, F150W, F277W and F444W. The main list still runs.
 - `the mosaics are in ..., so each band is turned into MJy/sr` is only a note. `which can't be turned into MJy/sr` means a BUNIT like counts, and the colours are then only right if every band has the same unit and pixel size.
 - `cut short or empty` means a download stopped early. Download it again.
+- `cut by a version with other tests` means a test has changed since the run was cut. Cut it again with `--redo`.
 - A field too big for memory needs the `tile` size `check` suggests, and `--workers 1` cuts one field at a time.
 - A step stopped by Ctrl+C or a full disk can be run again, as outputs are written whole and finished fields are skipped.
 - On a remote machine, run `view --no-browser` and forward its port with `ssh -L 8765:127.0.0.1:8765 host`, as the viewer only listens locally. `Port 8765 is taken` means another viewer is open, and this one uses a free port.

@@ -1,0 +1,733 @@
+"""Comprehensive verification suite for Tier B modules and core hardening fixes."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, cast
+
+from astropy.io import fits
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from jwst_peculiar import axes as axes_mod
+from jwst_peculiar import compact as compact_mod
+from jwst_peculiar import discover as discover_mod
+from jwst_peculiar.native_fits import (
+    NativeFitsMAE,
+    masked_wht_loss,
+    pseudo_huber_wht_loss,
+    riemann_asinh_weight,
+)
+from jwst_peculiar.rank import Objects
+from jwst_peculiar.rank import fit as fit_label_model
+from jwst_peculiar.tierb.autopilot import AutopilotConfig, run_autopilot
+from jwst_peculiar.tierb.backbone import (
+    BACKBONE_PRESETS,
+    FP32MasterEMA,
+    JWSTFoundationBackbone,
+    PackedBandInputs,
+    apply_d4_transform,
+    engine1_total_loss,
+    sigreg_loss,
+    unified_physical_rope_coords,
+)
+from jwst_peculiar.tierb.cloud import (
+    AtomicCheckpointSyncer,
+    TrainOptions,
+    run_stage0_gates,
+    stream_shards_fifo,
+    train_steps,
+)
+from jwst_peculiar.tierb.deploy_laptop import (
+    LaptopDeployConfig,
+    estimate_laptop_envelope,
+    mark_chunk_done,
+    open_memmap_output,
+    pending_chunks,
+    run_isolated_pass,
+)
+from jwst_peculiar.tierb.eval_ceiling import evaluate_detectability_ceiling
+from jwst_peculiar.tierb.harmonize import (
+    BAND_REGISTRY,
+    ResampleSpec,
+    SplitManifest,
+    band_optical_meta,
+    calibrate_sky_noise,
+    canonical_surface_brightness,
+    check_psf_guard,
+    constrained_dedup,
+    estimate_effective_gain,
+    native_density_weight,
+    pack_sanitized_pair,
+    resample_affine_area,
+    unpack_sanitized_pair,
+)
+from jwst_peculiar.tierb.harvest import (
+    HarvestConfig,
+    harvest_local_mosaics_to_shards,
+    iter_packed_shard_batches,
+    parse_dja_v7_index,
+    write_shard_manifest,
+)
+from jwst_peculiar.tierb.manifold import (
+    BatchTopKSAE,
+    ConceptPairSurprisal,
+    DeconfoundedReferenceIndex,
+    MidPCResidualModel,
+    NonCircularTensionMLP,
+    PairedArtifactEraser,
+    ReferenceMetadata,
+    artifact_gated_disagreement,
+    shrinkage_mid_pc_residual,
+)
+from jwst_peculiar.tierb.residuals import (
+    RESIDUAL_PRESETS,
+    HeteroscedasticResidualUNet,
+    LocalizationContext,
+    azimuthal_host_subtract,
+    direct_heteroscedastic_nll,
+    make_guarded_checkerboard_masks,
+    whitened_localization_maps,
+)
+from jwst_peculiar.tierb.spectral import (
+    SPECTRAL_PRESETS,
+    FrozenInlineSpectralReadout,
+    OmniSpectraEncoder,
+    analytical_sed_bayes_factors,
+    clamp_effective_fwhm,
+    ipsw_siglip_loss,
+    nonparametric_nirspec_retrieval,
+)
+from jwst_peculiar.triage import evt_surprise, greedy_dpp, split_budget_queue
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_triage_tied_evt_gpd_dpp_and_split_budget() -> None:
+    assert np.all(evt_surprise(np.full(100, 3.5)) == 0.0)
+    s_ties = evt_surprise(np.array([1.0] * 95 + [5.0] * 5))
+    assert float(s_ties[0]) < 1.0
+    assert float(s_ties[-1]) > float(s_ties[0])
+    s_bnd = evt_surprise(np.linspace(0.0, 500.0, 1000))
+    assert float(np.max(s_bnd)) < 25.0
+    assert float(s_bnd[-1]) > float(s_bnd[-20])
+
+    emb = np.random.default_rng(1).normal(0.0, 1.0, size=(500, 8))
+    scores = np.concatenate([np.linspace(0.0, 1.0, 490), np.linspace(2.0, 50.0, 10)])
+    scores[0] = -1000.0
+    groups = np.zeros(500, dtype=np.intp)
+    groups[250:] = 1
+    picked = greedy_dpp(scores, emb, k=10, quality_weight=0.99, group_ids=groups)
+    assert len(set(picked)) == 10
+    assert picked[0] == 499
+    assert int(np.sum(groups[picked] == 1)) <= 8
+
+    exp_s = scores.copy()
+    exp_s[1] = np.inf
+    q = split_budget_queue(
+        exp_s, scores, scores, emb, total=12, group_ids=groups, quality_weight=0.9
+    )
+    assert len(q) == 12
+    assert set(q["lane"]) == {"explore", "exploit", "disagree"}
+
+
+def test_axes_psf_miri_and_sparse_chain() -> None:
+    psf_fn = vars(axes_mod)["_psf_ee_ratio"]
+    ring_fn = vars(axes_mod)["_ring_power"]
+    assert 0.80 < float(psf_fn("f115w")) < 0.95
+    assert float(psf_fn("f115w")) > float(psf_fn("f444w"))
+    gy, gx = np.mgrid[:13, :13]
+    rr = np.hypot(gx - 6.0, gy - 6.0)
+    patch = np.where(np.rint(rr) == 4, 20.0, 0.0)
+    assert float(ring_fn(patch, np.ones_like(patch), r=rr, r_out=5)) > 5.0
+
+    rng = np.random.default_rng(4)
+    n = 120
+    df = pd.DataFrame({
+        "ra": 150.0 + rng.uniform(0.0, 12.0, n) / 3600.0,
+        "dec": 2.0 + rng.uniform(0.0, 12.0, n) / 3600.0,
+        "f_f200w_10": rng.uniform(5.0, 20.0, n),
+        "e_f200w_10": np.ones(n),
+        "f_f444w_10": rng.uniform(5.0, 20.0, n),
+        "e_f444w_10": np.ones(n),
+    })
+    ga = axes_mod.graph_anomalies(df, ("f200w", "f444w"))
+    assert np.isfinite(ga["chain_score"]).all()
+    sed_bb = axes_mod.sed_invariants(df, ("f200w", "f444w"))
+    ext_fn = vars(discover_mod)["_extract_named"]
+    assert "sed_mb_excess" not in ext_fn(sed_bb, ("sed_mb_excess",), np.ones(n, bool))
+
+
+def test_discover_disagree_gates_predicted_artifacts() -> None:
+    emb_art = np.zeros((60, 8), dtype=np.float32)
+    emb_art[:20, 0] = 3.0
+    emb_art[20:40, 1] = 3.0
+    emb_art[40:, 2] = 3.0
+    mdl = fit_label_model(
+        emb_art, np.array([0] * 20 + [1] * 20 + [2] * 20, dtype=np.intp)
+    )
+    tbl = pd.DataFrame({
+        "id": [f"f:{i}" for i in range(60)],
+        "ra": np.linspace(150.0, 150.5, 60),
+        "dec": np.full(60, 2.0),
+        "half": np.full(60, 0.5),
+    })
+    surp = np.concatenate([np.full(20, 20.0), np.full(20, 8.0), np.full(20, 9.0)])
+    build_q = vars(discover_mod)["_build_queue"]
+    q = build_q(list(range(60)), Objects(tbl, emb_art), surp, model=mdl, total=15)
+    dis_rows = q.loc[q["lane"] == "disagree", "index"].to_numpy(int)
+    assert len(dis_rows) > 0
+    assert not np.any(dis_rows < 20)
+
+
+def test_harmonize_radiometry_and_codec() -> None:
+    assert len(BAND_REGISTRY) == 34
+    assert check_psf_guard(0.045, "f115w")
+    assert not check_psf_guard(0.140, "f115w")
+    assert native_density_weight("f770w", 0.03) < 0.1
+    assert native_density_weight("f115w", 0.09) == 1.0
+    f_10, _ = canonical_surface_brightness(
+        np.full((8, 8), 2.0),
+        np.full((8, 8), 5.0),
+        unit="10njy",
+        pix_area_arcsec2=0.03**2,
+    )
+    f_zp, _ = canonical_surface_brightness(
+        np.full((8, 8), 2.0),
+        np.full((8, 8), 5.0),
+        unit="zp",
+        pix_area_arcsec2=0.03**2,
+        zeropoint_ab=28.9,
+    )
+    assert np.allclose(f_10, f_zp, rtol=1e-2)
+
+
+def test_harmonize_resampling_flux_variance_and_sentinels() -> None:
+    img = np.random.default_rng(10).normal(0.0, 1.0, (128, 128))
+    wht = np.full((128, 128), 4.0)
+    img[62:66, 62:66], wht[62:66, 66:70] = np.nan, 0.0
+    spec_dn = ResampleSpec(
+        src_pix_arcsec=0.03, dst_pix_arcsec=0.09, dst_size=32, rot_deg=15.0
+    )
+    cut_f, cut_w, _ = resample_affine_area(img, wht, spec_dn)
+    rec_f, rec_w = unpack_sanitized_pair(pack_sanitized_pair(cut_f, cut_w))
+    assert rec_f.shape == (32, 32)
+    assert np.isfinite(rec_f).all()
+    assert np.isfinite(rec_w).all()
+    assert float(np.min(rec_w)) == 0.0
+
+    up_f, up_w, _ = resample_affine_area(
+        np.ones((64, 64), dtype=np.float64),
+        np.full((64, 64), 4.0, dtype=np.float64),
+        ResampleSpec(
+            src_pix_arcsec=0.11, dst_pix_arcsec=0.03, dst_size=32, rot_deg=25.0
+        ),
+    )
+    assert np.allclose(up_f[4:-4, 4:-4], 1.0, atol=1e-5)
+    assert float(np.median(up_w[4:-4, 4:-4])) <= 6.0
+
+
+def test_harmonize_noise_gain_dedup_and_zero_leakage() -> None:
+    img = np.random.default_rng(12).normal(0.0, 1.0, size=(100, 100))
+    _, alpha, r_k = calibrate_sky_noise(img, np.full((100, 100), 4.0))
+    assert 1.5 < alpha < 2.5
+    assert r_k.shape == (9, 9)
+    assert math.isclose(float(r_k[4, 4]), 1.0, abs_tol=1e-5)
+    f_b = np.linspace(10.0, 200.0, 100)
+    assert (
+        40.0
+        < estimate_effective_gain(f_b, np.sqrt(1.0 + f_b / 50.0), np.ones(100))
+        < 60.0
+    )
+
+    ra = np.array([150.0, 150.0 + 0.24 / 3600.0, 150.0 + 0.02 / 3600.0])
+    mags = np.array([[24.0, 23.5], [24.0, 23.5], [21.0, 20.5]])
+    eids = constrained_dedup(ra, np.full(3, 2.0), np.array([0, 0, 1]), mags=mags)
+    assert eids[0] != eids[1]
+    assert eids[0] == eids[2]
+    manifest = SplitManifest([(150.0, 2.0, 30.0)], lockout_buffer_arcsec=60.0)
+    ra_s = np.array([150.0, 150.0 + 85.0 / 3600.0, 151.0, 151.0 + 5.0 / 3600.0, 151.1])
+    splits = manifest.assign_splits(
+        ra_s,
+        np.full(5, 2.0),
+        np.array([0, 0, 1, 2, 2]),
+        val_tiles={2},
+        entity_ids=np.array([10, 11, 12, 13, 14]),
+    )
+    assert splits.tolist() == [
+        "test_field",
+        "boundary_exclude",
+        "boundary_exclude",
+        "boundary_exclude",
+        "val",
+    ]
+
+
+def _tiny_packed_batch() -> tuple[PackedBandInputs, torch.Tensor]:
+    flux = apply_d4_transform(torch.randn((4, 64, 64)) * 3.0, 5)
+    wht = apply_d4_transform(torch.ones((4, 64, 64)) * 2.0, 5)
+    meta_np = np.stack([
+        band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False),
+        band_optical_meta("f444w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False),
+        band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False),
+        band_optical_meta("f444w", pix_arcsec=0.09, sigma_med=0.5, is_wide=True),
+    ])
+    packed = PackedBandInputs(
+        flux,
+        wht,
+        torch.from_numpy(meta_np),
+        torch.tensor([0, 0, 1, 1]),
+        torch.tensor([0, 1, 0, 2]),
+        torch.tensor([0, 1, 0, 1]),
+        2,
+    )
+    sp_mask = torch.zeros((2, 192), dtype=torch.bool)
+    sp_mask[:, :16] = True
+    return packed, sp_mask
+
+
+def test_engine1_rope_and_sigreg_collapse_guard() -> None:
+    assert torch.isfinite(
+        riemann_asinh_weight(torch.tensor([0.0, 5.0, 50.0, 100.0]))
+    ).all()
+    coords = unified_physical_rope_coords(torch.device("cpu"), torch.float32)
+    assert coords.shape == (224, 2)
+    assert torch.allclose(coords[128:192], coords[0:64] * 3.0)
+    z_ok = torch.randn(128, 32)
+    assert float(sigreg_loss(z_ok * 1e-3)) > 5.0 * float(sigreg_loss(z_ok))
+
+
+def test_engine1_backbone_forward_and_loss() -> None:
+    torch.manual_seed(0)
+    model = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    teacher = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    FP32MasterEMA(model, decay=0.9998).copy_to(teacher)
+    packed, sp_mask = _tiny_packed_batch()
+    tokens, readouts, pad_valid = model.forward_tokens(packed, spatial_mask=sp_mask)
+    assert tokens.shape == (2, 224, 64)
+    assert set(readouts) == {2, 3, 4}
+    assert float(tokens[0, 128:192].detach().abs().max()) == 0.0
+    sw_idx = torch.nonzero(packed.stream_id == 0, as_tuple=False).flatten()
+    u_pred = model.decoder(
+        tokens,
+        unified_physical_rope_coords(torch.device("cpu"), torch.float32),
+        packed.m_opt[sw_idx],
+        stream_id=0,
+        pad_valid=pad_valid,
+    )
+    with torch.no_grad():
+        t_tok = teacher(packed)[1]
+    loss, stats = engine1_total_loss(
+        tokens,
+        t_tok,
+        spatial_mask=sp_mask,
+        u_phys_pred=u_pred,
+        target_flux_wht=(
+            packed.flux_ref[sw_idx],
+            packed.wht_cal[sw_idx],
+            sp_mask[:, :64]
+            .view(2, 8, 8)
+            .repeat_interleave(8, dim=1)
+            .repeat_interleave(8, dim=2)
+            .float(),
+        ),
+        pad_valid=pad_valid,
+        s_pred=model.predict_jepa(tokens, sp_mask, pad_valid=pad_valid),
+    )
+    assert torch.isfinite(loss)
+    assert all(math.isfinite(float(v)) for v in stats.values())
+
+
+def test_pseudo_huber_and_native_fits_nan_masking() -> None:
+    u_g = torch.zeros((1, 1, 8, 8), requires_grad=True)
+    w_z = torch.ones((1, 1, 8, 8))
+    w_z[:, :, :4, :4] = 0.0
+    loss = pseudo_huber_wht_loss(
+        u_g, torch.ones_like(u_g) * 5.0, w_z, pix_mask=torch.ones_like(w_z)
+    )
+    assert torch.all(torch.autograd.grad(loss, [u_g])[0][:, :, :4, :4] == 0.0)
+    mae = NativeFitsMAE(embed_dim=32, depth=1, heads=4)
+    nan_flux = torch.full((1, 3, 16, 16), float("nan"))
+    mae_loss, _ = mae(
+        nan_flux, torch.ones((1, 3, 16, 16)), torch.tensor([1.15, 2.0, 4.44])
+    )
+    assert float(mae_loss.detach()) == 0.0
+    m_loss = masked_wht_loss(
+        u_g,
+        nan_flux[:, :1, :8, :8],
+        w_z,
+        patch_mask=torch.ones((1, 1), dtype=torch.bool),
+        patch_size=8,
+    )
+    assert float(m_loss.detach()) == 0.0
+
+
+def test_engine2_spectral_and_frozen_readout() -> None:
+    assert clamp_effective_fwhm(0.55) == 0.20
+    torch.manual_seed(2)
+    enc = OmniSpectraEncoder(SPECTRAL_PRESETS["tiny"])
+    flux, ivar = torch.randn(4, 32), torch.ones(4, 32) * 5.0
+    flux[0, :4], ivar[0, :4], ivar[1, :] = float("nan"), 0.0, 0.0
+    lam = torch.linspace(0.7, 5.1, 32).unsqueeze(0).expand(4, -1)
+    z_spec = enc(flux, ivar, lam_um=lam, res_r=torch.full((4, 32), 100.0))
+    assert z_spec.shape == (4, 64)
+    assert torch.isfinite(z_spec).all()
+    assert float(z_spec[1].detach().abs().max()) == 0.0
+
+    toks = [torch.randn(4, 20, 64, requires_grad=True) for _ in range(3)]
+    z_img = FrozenInlineSpectralReadout(64, out_dim=64, num_layers=3)(
+        toks, torch.ones(4, 20, dtype=torch.bool)
+    )
+    log_temp = torch.nn.Parameter(torch.tensor(2.3))
+    loss = ipsw_siglip_loss(
+        z_img, z_spec, sample_weights=torch.ones(4), log_temp=log_temp
+    )
+    grads = torch.autograd.grad(loss, [*toks, log_temp], allow_unused=True)
+    assert all(g is None for g in grads[:-1])
+    assert grads[-1] is not None
+
+
+def test_engine2_retrieval_and_sed_nan_resilience() -> None:
+    rng = np.random.default_rng(7)
+    idx, sims, ood = nonparametric_nirspec_retrieval(
+        rng.normal(0.0, 1.0, (4, 16)), rng.normal(0.0, 1.0, (8, 16)), k=2
+    )
+    assert idx.shape == (4, 2)
+    assert sims.shape == (4, 2)
+    assert np.isfinite(ood).all()
+    lam_np = np.array([0.9, 1.15, 1.5, 2.0, 2.77, 3.56, 4.10, 4.44])
+    dlam_np = np.array([0.19, 0.22, 0.32, 0.46, 0.67, 0.79, 0.44, 1.02])
+    f_nan = np.ones((2, 8)) * 10.0
+    f_nan[0, 2] = np.nan
+    bf = analytical_sed_bayes_factors(
+        f_nan, np.ones((2, 8)), lam_um=lam_np, dlam_um=dlam_np
+    )
+    assert {"lrd", "brown_dwarf", "lrd_vs_bd", "dropout_z10", "pop3_heii"} <= set(bf)
+    assert all(np.isfinite(v).all() for v in bf.values())
+
+
+def test_engine3_residuals_vib_and_nll() -> None:
+    score, ctx_m = make_guarded_checkerboard_masks(64, 64, core=8, guard=2)
+    assert int(np.min(score.sum(axis=0))) == 1
+    assert int(np.max(score.sum(axis=0))) == 1
+    assert int(ctx_m.sum()) > int(score.sum())
+
+    unet = HeteroscedasticResidualUNet(RESIDUAL_PRESETS["tiny"])
+    mu, lv, kl = unet(torch.randn(2, 4, 31, 31), torch.randn(2, 6), use_vib=True)
+    assert mu.shape == (2, 31, 31)
+    assert kl.dtype == torch.float32
+    assert float(mu[0, 6:-6, 6:-6].detach().std()) > 1e-4
+    y_nan, m_nll = torch.randn(2, 31, 31), torch.ones(2, 31, 31)
+    y_nan[0, 0, 0], m_nll[0, 0, 0] = float("nan"), 0.0
+    loss = direct_heteroscedastic_nll(
+        y_nan, mu, lv, var_alea=torch.ones(2, 31, 31), mask=m_nll
+    )
+    assert torch.isfinite(loss)
+    assert torch.isfinite(torch.autograd.grad(loss, [mu])[0]).all()
+
+
+def test_engine3_prewhitened_maps_and_masking() -> None:
+    sky = np.random.default_rng(11).normal(0.0, 1.0, size=(3, 64, 64))
+    wht = np.ones((3, 64, 64))
+    sky[0, 18:22, 40:44] += 8.0
+    wht[0, 5, 5] = 0.0
+    rk = np.zeros((9, 9))
+    rk[4, 4] = 1.0
+    maps = whitened_localization_maps(
+        sky,
+        azimuthal_host_subtract(sky, wht),
+        wht,
+        ctx=LocalizationContext(autocorr_9x9=rk, fwhm_px=np.array([1.7, 2.0, 3.0])),
+    )
+    assert float(maps["s_pt"][0, 20, 42]) > 8.0
+    assert float(maps["s_pt"][0, 5, 5]) == 0.0
+    assert float(np.max(np.abs(maps["s_chrom"]))) > 4.0
+
+
+def test_engine4_sae_and_artifact_steering() -> None:
+    torch.manual_seed(3)
+    sae = BatchTopKSAE(in_dim=16, dict_size=64, top_k=8, aux_k=16)
+    x = torch.randn(8, 16) * 5.0
+    rec, acts, loss = sae(x)
+    assert rec.shape == x.shape
+    assert acts.shape == (8, 64)
+    assert torch.isfinite(loss)
+    assert float(cast("torch.Tensor", sae.sigma_ref).item()) > 10.0
+    res = sae.steer_and_score(x, torch.tensor([0, 1, 2]))
+    assert bool(((res.rho_art >= 0.0) & (res.rho_art <= 1.0)).all())
+    assert res.top_idx.shape == (8, 8)
+    gated = artifact_gated_disagreement(np.array([5.0, 5.0]), np.array([0.05, 0.50]))
+    assert float(gated[1]) == 0.0
+
+
+def test_engine4_deconfounded_manifold_and_pair_surprisal() -> None:
+    rng = np.random.default_rng(9)
+    z_ref = rng.normal(0.0, 0.1, (60, 16))
+    z_ref[:, 0] += 1.0
+    u_obs = rng.uniform(0.0, 1.0, (60, 13))
+    u_obs[:, 12] = (np.arange(60) < 5).astype(float)
+    meta = ReferenceMetadata(
+        ra_deg=np.linspace(10.0, 12.0, 60),
+        dec_deg=np.zeros(60),
+        field_ids=np.arange(60) % 3,
+        program_masks=np.left_shift(
+            np.uint64(1), (np.arange(60) % 3).astype(np.uint64)
+        ),
+        u_obs=u_obs,
+    )
+    q_meta = ReferenceMetadata(
+        ra_deg=np.array([15.0, 15.1]),
+        dec_deg=np.zeros(2),
+        field_ids=np.array([9, 9]),
+        program_masks=np.array([1 << 10, 1 << 10], dtype=np.uint64),
+        u_obs=u_obs[:2],
+    )
+    ood = DeconfoundedReferenceIndex(z_ref, meta).query_cohort_ood(
+        z_ref[:2], q_meta, cohort=20, k=5
+    )
+    assert np.isfinite(ood).all()
+    mpc = MidPCResidualModel(pc_lo=2, pc_hi=8).fit(z_ref)
+    assert np.allclose(
+        mpc.score(z_ref[:2]),
+        shrinkage_mid_pc_residual(z_ref, z_ref[:2], pc_lo=2, pc_hi=8),
+    )
+    assert (
+        PairedArtifactEraser(max_rank=2).fit(z_ref[:20], z_ref[:20] + 1.0).sigma_ref
+        > 0.0
+    )
+    assert (
+        ConceptPairSurprisal(8)
+        .fit([[0, 1]] * 20)
+        .score_one([(0, 1.0), (0, 1.0), (1, 1.0)])
+        == 0.0
+    )
+    assert NonCircularTensionMLP(n_splits=3, seed=1).fit_score(
+        z_ref, rng.normal(0.0, 1.0, (60, 3)), groups=np.arange(60) % 6
+    ).shape == (60,)
+
+
+def test_detectability_ceiling_invariants() -> None:
+    ceil = evaluate_detectability_ceiling(
+        seed=42, snr_grid=(4.0, 5.0, 7.0), n_trials=40
+    )
+    assert ceil["point_null_ks"] < 0.05
+    assert ceil["arc_null_ks"] < 0.06
+    assert ceil["point_transient_curve"][1]["efficiency_ratio"] > 0.78
+    assert ceil["einstein_arc_curve"][1]["efficiency_ratio"] > 0.62
+    for auc in ceil["sed_class_aurocs"].values():
+        assert auc >= 0.90
+    inv = ceil["physics_invariants"]
+    assert abs(inv["wht_1e4x_loss_ratio"] - 1.0) < 1e-4
+    assert abs(inv["bright_1000sig_calib_ratio"] - 1.0) < 0.05
+    assert inv["arc_100sig_to_2sig_grad_ratio"] > 1.0
+    assert inv["fp32_ema_update_frac"] == 1.0
+    assert inv["dual_agn_preserved"] == 1.0
+    assert inv["spike_adjacent_pos_cos"] > 0.99
+    assert inv["tied_evt_constant_max"] == 0.0
+    assert ceil["manifold_and_zhulong"]["zhulong_tension_rank"] <= 2.0
+    assert ceil["manifold_and_zhulong"]["zhulong_eb_pair_bits"] > 4.0
+
+
+def test_cloud_stage0_train_fifo_and_sync_errors(tmp_path: Path) -> None:
+    st0 = run_stage0_gates(
+        tmp_path / "s0", preset="tiny", unassign=False, gates="0.2,0.3,0.4"
+    )
+    assert st0["gate_0_2_harmonize_codec"]["pass"]
+    assert st0["gate_0_3_fifo_streamer"]["pass"]
+    assert st0["gate_0_4_backbone_resume"]["pass"]
+
+    sync_dir = tmp_path / "sync"
+    tr = train_steps(
+        preset="tiny",
+        work_dir=tmp_path / "tr",
+        max_steps=2,
+        unassign=False,
+        options=TrainOptions(sync_dir=sync_dir),
+    )
+    assert tr["steps_completed"] == 2
+    assert (sync_dir / "ckpt_latest.pt").exists()
+    assert (tmp_path / "tr" / "milestones" / "tiny_bf16.safetensors").exists()
+
+    src_shards = []
+    for i in range(4):
+        p = tmp_path / f"shard_{i}.bin"
+        p.write_bytes(b"jwst" * 64)
+        src_shards.append((p.name, p.as_uri()))
+    fifo_dir = tmp_path / "fifo"
+    for path in stream_shards_fifo(src_shards, fifo_dir=fifo_dir, max_slots=2):
+        assert path.exists()
+        break
+    assert list(fifo_dir.glob("*")) == []
+
+    def _fail_sync(_p: Path) -> None:
+        msg = "simulated_upload_failure"
+        raise RuntimeError(msg)
+
+    def _write_dummy(p: Path) -> None:
+        p.write_bytes(b"x")
+
+    syncer = AtomicCheckpointSyncer(tmp_path / "err_ckpt", sync_fn=_fail_sync)
+    syncer.save_atomic(_write_dummy)
+    with pytest.raises(RuntimeError, match="simulated_upload_failure"):
+        syncer.wait_sync()
+
+
+def test_laptop_deploy_memmap_and_isolated_pass(tmp_path: Path) -> None:
+    dep = LaptopDeployConfig(work_dir=tmp_path / "dep", n_objects=4500, chunk_size=2000)
+    assert len(pending_chunks(dep, "pass1")) == 3
+    mark_chunk_done(dep.work_dir, "pass1", 0)
+    assert len(pending_chunks(dep, "pass1")) == 2
+    mm_path = tmp_path / "dep" / "out.npy"
+    mm = open_memmap_output(mm_path, (10, 4), np.dtype(np.float32))
+    mm[0] = 1.0
+    mm.flush()
+    del mm
+    loaded = np.load(mm_path)
+    assert loaded.shape == (10, 4)
+    assert float(loaded[0, 0]) == 1.0
+    with pytest.raises(ValueError, match="shape"):
+        open_memmap_output(mm_path, (8, 4), np.dtype(np.float32))
+    assert run_isolated_pass("json.tool", ["--help"]) == 0
+    env = estimate_laptop_envelope(200_000, model_preset="jwst_vit_1b")
+    assert env["throttled_hours_raw_fits"] < 48.0
+    assert env["peak_vram_gb_with_vlm"] < 6.0
+
+
+def test_compact_gap_rule_includes_unstamped_faint_resolved() -> None:
+    df = pd.DataFrame({
+        "label": [1, 2, 3, compact_mod.OFFSET + 1],
+        "a_arcsec": [0.18, 0.18, 0.08, 0.25],
+        "area": [80.0, 80.0, 20.0, 120.0],
+        "sn": [22.0, 55.0, 15.0, 25.0],
+        "f_f444w_10": [10.0, 10.0, 10.0, 2.0],
+        "f_f444w_25": [30.0, 30.0, 15.0, 20.0],
+    })
+    # row 0: gap (S/N 22, unstamped) -> True; row 1: stamped -> False;
+    # row 2: compact -> True; row 3: red-only big non-point -> False
+    assert compact_mod.is_candidate(df).tolist() == [True, False, True, False]
+
+
+def _write_synth_fits_pair(
+    root: Path, band: str, *, ra0: float, dec0: float
+) -> tuple[Path, Path]:
+    rng = np.random.default_rng(abs(hash(band)) % (2**31))
+    hdr = fits.Header({
+        "NAXIS": 2,
+        "NAXIS1": 160,
+        "NAXIS2": 160,
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": 80.0,
+        "CRPIX2": 80.0,
+        "CRVAL1": ra0,
+        "CRVAL2": dec0,
+        "CDELT1": -0.03 / 3600.0,
+        "CDELT2": 0.03 / 3600.0,
+        "BUNIT": "MJy/sr",
+    })
+    sci_p, wht_p = root / f"{band}_sci.fits", root / f"{band}_wht.fits"
+    fits.PrimaryHDU(rng.normal(0.0, 0.5, (160, 160)).astype(np.float32), hdr).writeto(
+        sci_p, overwrite=True
+    )
+    fits.PrimaryHDU(np.full((160, 160), 4.0, dtype=np.float32), hdr).writeto(
+        wht_p, overwrite=True
+    )
+    return sci_p, wht_p
+
+
+def test_dja_index_parser_and_end_to_end_shard_training(tmp_path: Path) -> None:
+    html = (
+        '<a href="https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/'
+        'testf-grizli-v7.4-f115w-clear_drc_sci.fits.gz">a</a>'
+        '<a href="https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/'
+        'testf-grizli-v7.4-f115w-clear_drc_wht.fits.gz">b</a>'
+        '<a href="https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/'
+        'testf-grizli-v7.4-f444w-clear_drz_sci.fits.gz">c</a>'
+        '<a href="https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/'
+        'testf-grizli-v7.4-f444w-clear_drz_wht.fits.gz">d</a>'
+        '<a href="https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/'
+        'testf-grizli-v7.4_phot_apcorr.fits">e</a>'
+    )
+    parsed = parse_dja_v7_index(html)
+    assert "testf" in parsed
+    assert set(parsed["testf"].bands) == {"f115w", "f444w"}
+    assert parsed["testf"].phot_url is not None
+
+    fits_dir = tmp_path / "fits"
+    fits_dir.mkdir()
+    pairs = {
+        b: _write_synth_fits_pair(fits_dir, b, ra0=60.0, dec0=10.0)
+        for b in ("f115w", "f444w")
+    }
+    ra = np.array([60.0 + (i - 3) * 0.25 / 3600.0 for i in range(6)], dtype=np.float64)
+    dec = np.full(6, 10.0, dtype=np.float64)
+    # Blind lockout at (60.0, 10.0) must produce 0 train/val shards
+    locked = harvest_local_mosaics_to_shards(
+        "locked",
+        pairs,
+        (ra, dec),
+        cfg=HarvestConfig(out_dir=tmp_path / "locked_out"),
+        manifest=SplitManifest([(60.0, 10.0, 60.0)], lockout_buffer_arcsec=60.0),
+    )
+    assert locked == {"train": [], "val": []}
+
+    shards = harvest_local_mosaics_to_shards(
+        "openf",
+        pairs,
+        (ra, dec),
+        cfg=HarvestConfig(out_dir=tmp_path / "shards", samples_per_shard=4),
+    )
+    assert len(shards["train"]) >= 1
+    manifest_p = write_shard_manifest(tmp_path / "shards", shards)
+    b_iter = iter_packed_shard_batches(
+        manifest_p, fifo_dir=tmp_path / "fifo", batch_size=2, split="train"
+    )
+    tr = train_steps(
+        preset="tiny",
+        work_dir=tmp_path / "real_tr",
+        max_steps=2,
+        unassign=False,
+        options=TrainOptions(
+            batch_size=2, batch_iter=b_iter, device=torch.device("cpu")
+        ),
+    )
+    assert tr["steps_completed"] == 2
+    assert math.isfinite(float(tr["last_loss"]))
+
+
+def test_autopilot_queue_runner_local(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    git = shutil.which("git")
+    assert git is not None
+    repo = tmp_path / "repo"
+    (repo / "colab" / "tierb").mkdir(parents=True)
+
+    def _run_git(*args: str) -> None:
+        subprocess.run(  # noqa: S603 test fixture git command
+            [git, *args], cwd=repo, check=True, capture_output=True
+        )
+
+    _run_git("init")
+    _run_git("config", "user.email", "test@example.com")
+    _run_git("config", "user.name", "Test")
+    (repo / "colab" / "tierb" / "queue.json").write_text(
+        '{"jobs": [{"id": "echo_ok", "requires_gpu": false, '
+        '"cmd": ["-c", "print(42)"]}]}',
+        encoding="utf-8",
+    )
+    _run_git("add", ".")
+    _run_git("commit", "-m", "init")
+    cfg = AutopilotConfig(
+        repo_dir=repo,
+        hf_repo="",
+        work_dir=tmp_path / "ap_work",
+        retry_wait_sec=1,
+        poll_sec=1,
+    )
+    assert run_autopilot(cfg, token="") == 0
+    assert (tmp_path / "ap_work" / "status.json").exists()

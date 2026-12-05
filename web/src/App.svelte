@@ -317,14 +317,23 @@
     }
     const r = parseRank(goto);
     const i = r === null ? -1 : bundle.tiles.findIndex((t) => t.rank === r);
-    const ranks = bundle.tiles.map((t) => t.rank);
     if (i >= 0) {
       select(i);
       goto = null;
     } else if (r === null) {
       gotoMsg = 'Type a whole number, like 12.';
     } else {
-      gotoMsg = `No object has rank ${String(r)}. The lowest is ${String(Math.min(...ranks))} and the highest ${String(Math.max(...ranks))}.`;
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const t of bundle.tiles) {
+        if (t.rank < lo) {
+          lo = t.rank;
+        }
+        if (t.rank > hi) {
+          hi = t.rank;
+        }
+      }
+      gotoMsg = `No object has rank ${String(r)}. The lowest is ${String(lo)} and the highest ${String(hi)}.`;
     }
   }
 
@@ -576,7 +585,7 @@
         <span class="step" role="group" aria-label="Step Through the List">
           <button
             class="ctl"
-            disabled={pos === 0}
+            disabled={order.length === 0 || pos === 0}
             onclick={() => {
               step(-1);
             }}

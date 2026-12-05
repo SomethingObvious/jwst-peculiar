@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { readImport } from '../src/lib/verdicts.svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Verdicts, readImport } from '../src/lib/verdicts.svelte';
+import type { Bundle } from '../src/lib/types';
 
 const known = new Set(['a.png', 'b.png']);
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe('readImport', () => {
   it('only changes the columns a CSV has', () => {
@@ -13,6 +18,20 @@ describe('readImport', () => {
       ],
       skipped: 1,
     });
+  });
+
+  it('accepts 1 as a truthy star in CSV and JSON', () => {
+    expect(readImport('key,star\na.png,1\nb.png,0\n', known).changes).toEqual([
+      ['a.png', { star: true }],
+      ['b.png', { star: false }],
+    ]);
+    expect(
+      readImport(JSON.stringify({ 'a.png': { star: 1 }, 'b.png': { star: 0 } }), known)
+        .changes,
+    ).toEqual([
+      ['a.png', { star: true }],
+      ['b.png', { star: false }],
+    ]);
   });
 
   it('clears an empty verdict and leaves one it does not know', () => {
@@ -38,5 +57,82 @@ describe('readImport', () => {
     expect(() => readImport('key,rank\na.png,1\n', known)).toThrow(
       /needs a key column/u,
     );
+  });
+});
+
+describe('Verdicts', () => {
+  const makeBundle = (writable: boolean): Bundle => ({
+    version: 1,
+    writable,
+    run: { id: 'run-1', name: 'Run 1', created: '2026-01-01T00:00:00Z' },
+    mosaics: {},
+    tiles: [
+      {
+        key: 'a.png',
+        rank: 1,
+        score: 1,
+        mosaic: 'm',
+        x0: 0,
+        y0: 0,
+        size: 10,
+        ra: 0,
+        dec: 0,
+      },
+      {
+        key: 'b.png',
+        rank: 2,
+        score: 0.5,
+        mosaic: 'm',
+        x0: 0,
+        y0: 0,
+        size: 10,
+        ra: 0,
+        dec: 0,
+      },
+    ],
+  });
+
+  it('batches importText into one localStorage write and skips empty no-ops', () => {
+    const store = new Map<string, string>();
+    const setItem = vi.fn((k: string, v: string) => {
+      store.set(k, v);
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem,
+    });
+    const v = new Verdicts(makeBundle(false), './run/');
+    const res = v.importText('key,verdict,star\na.png,known,1\nb.png,artifact,0\n');
+    expect(res).toEqual({ taken: 2, skipped: 0 });
+    expect(setItem).toHaveBeenCalledTimes(1);
+    expect(v.get('a.png')?.star).toBe(true);
+    expect(v.get('b.png')?.verdict).toBe('artifact');
+    // Re-importing identical values or empty changes writes nothing.
+    setItem.mockClear();
+    expect(v.importText('key,verdict\na.png,not_a_verdict\n')).toEqual({
+      taken: 0,
+      skipped: 1,
+    });
+    expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it('reverts an optimistic update when the server refuses it', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, val: string) => store.set(k, val),
+    });
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: 'bad key' }), { status: 400 }),
+      ),
+    );
+    const v = new Verdicts(makeBundle(true), './run/');
+    v.update('a.png', { verdict: 'interesting' });
+    expect(v.get('a.png')?.verdict).toBe('interesting');
+    await vi.waitFor(() => {
+      expect(v.state.kind).toBe('rejected');
+    });
+    expect(v.get('a.png')).toBeUndefined();
   });
 });

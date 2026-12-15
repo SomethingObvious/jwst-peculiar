@@ -1,13 +1,15 @@
-"""Cloud-ready public DJA v7 JWST mosaic harvester and streaming shard loader."""
+"""Provide cloud-ready public DJA v7 JWST mosaic harvesting and shard streaming."""
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tarfile
@@ -17,6 +19,7 @@ import urllib.request
 
 from astropy.io import fits
 import numpy as np
+from scipy.ndimage import maximum_filter
 import torch
 
 from jwst_peculiar.config import arcsec_per_pixel, sky_wcs, to_mjy_sr
@@ -55,12 +58,13 @@ STREAM_WIDE_PIX = 0.09
 STAMP_SIZE = 64
 DEFAULT_SAMPLES_PER_SHARD = 512
 MIN_CUTOUT_VALID_FRAC = 0.25
-# Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) never written to train shards
+# Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) are never written to
+# train shards.
 DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
-    (150.12, 2.25, 1200.0),  # PRIMER-COSMOS blind holdout core
-    (3.59, -30.39, 600.0),  # Abell 2744 blind holdout core
-    (24.35, -8.45, 360.0),  # WHL0137 / Sunrise blind holdout core
-    (110.83, -73.45, 360.0),  # SMACS 0723 blind holdout core
+    (150.12, 2.25, 1200.0),  # PRIMER-COSMOS is a blind holdout core.
+    (3.59, -30.39, 600.0),  # Abell 2744 is a blind holdout core.
+    (24.35, -8.45, 360.0),  # WHL0137 / Sunrise is a blind holdout core.
+    (110.83, -73.45, 360.0),  # SMACS 0723 is a blind holdout core.
 )
 _HREF_RE = re.compile(
     r'href=["\'](https://s3\.amazonaws\.com/grizli-v2/JwstMosaics/v7/[^"\']+)["\']'
@@ -79,7 +83,7 @@ _BAND_SLOT_MAP: dict[str, int] = {
 
 @dataclass(frozen=True)
 class DjaBandPair:
-    """Matched public science and weight mosaic URLs for one field band."""
+    """Store matched public science and weight mosaic URLs for one field band."""
 
     band: str
     version: tuple[int, int]
@@ -89,7 +93,10 @@ class DjaBandPair:
 
 @dataclass(frozen=True)
 class DjaFieldAssets:
-    """Resolved public DJA v7 mosaic bands and photometric catalog for one field."""
+    """Hold resolved public DJA v7 mosaic bands and a photometric catalogue.
+
+    Each instance covers one field.
+    """
 
     field: str
     bands: dict[str, DjaBandPair]
@@ -98,7 +105,7 @@ class DjaFieldAssets:
 
 @dataclass(frozen=True)
 class HarvestConfig:
-    """Configuration for cloud CPU High-RAM DJA v7 shard harvesting."""
+    """Configure cloud CPU High-RAM DJA v7 shard harvesting."""
 
     out_dir: Path
     max_sources_per_field: int = 2000
@@ -150,7 +157,7 @@ def _update_best_mosaic(
 
 
 def parse_dja_v7_index(html_text: str) -> dict[str, DjaFieldAssets]:
-    """Parse live DJA v7 HTML index into field-grouped (sci, wht, phot) assets."""
+    """Parse the live DJA v7 HTML index into field-grouped (sci, wht, phot) assets."""
     mosaics: dict[tuple[str, str], dict[str, tuple[tuple[int, int], str]]] = (
         defaultdict(dict)
     )
@@ -178,22 +185,22 @@ def parse_dja_v7_index(html_text: str) -> dict[str, DjaFieldAssets]:
             phot_url=phots[field][1] if field in phots else None,
         )
         for field, bands in sorted(by_field.items())
-        if len(bands) >= 2  # noqa: PLR2004 need >= 2 bands per field
+        if len(bands) >= 2  # noqa: PLR2004 Each field requires at least 2 bands.
     }
 
 
-def _open_url(url: str, *, timeout: int) -> Any:  # noqa: ANN401 urllib response stream
+def _open_url(url: str, *, timeout: int) -> Any:  # noqa: ANN401 urllib returns a response stream.
     if not url.startswith(("https://", "http://", "file://")):
         msg = f"Unsupported URL scheme: {url}"
         raise ValueError(msg)
-    req = urllib.request.Request(  # noqa: S310 validated http/https/file URL
+    req = urllib.request.Request(  # noqa: S310 The http/https/file URL is validated.
         url, headers={"User-Agent": "jwst-tierb-harvester/1.0"}
     )
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 validated http/https/file URL
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 The http/https/file URL is validated.
 
 
 def fetch_dja_v7_index(url: str = DJA_V7_INDEX_URL) -> dict[str, DjaFieldAssets]:
-    """Download and parse the public DJA v7 mosaic index (no credentials needed)."""
+    """Download and parse the public DJA v7 mosaic index without credentials."""
     with _open_url(url, timeout=30) as resp:
         html_text = resp.read().decode("utf-8", errors="ignore")
     return parse_dja_v7_index(html_text)
@@ -300,6 +307,21 @@ def _cut_single_stream(
     }
 
 
+def _cut_one_object(
+    band: str,
+    mos: _LoadedMosaic,
+    *,
+    center: tuple[float, float],
+    specs: list[tuple[int, float, bool]],
+) -> list[dict[str, Any]]:
+    recs: list[dict[str, Any]] = []
+    for s_spec in specs:
+        rec = _cut_single_stream(band, mos, center=center, stream_spec=s_spec)
+        if rec is not None:
+            recs.append(rec)
+    return recs
+
+
 def _cut_band_objects(
     band: str,
     mos: _LoadedMosaic,
@@ -310,15 +332,28 @@ def _cut_band_objects(
     h_img, w_img = mos.flux.shape
     xs, ys = mos.wcs.all_world2pix(coords[0], coords[1], 0)
     specs = _band_stream_specs(band)
-    for obj_i, (cx, cy) in enumerate(zip(xs, ys, strict=True)):
-        if not (0.0 <= cx < w_img and 0.0 <= cy < h_img):
-            continue
-        for s_spec in specs:
-            rec = _cut_single_stream(
-                band, mos, center=(float(cx), float(cy)), stream_spec=s_spec
+    valid_items = [
+        (obj_i, (float(cx), float(cy)))
+        for obj_i, (cx, cy) in enumerate(zip(xs, ys, strict=True))
+        if 0.0 <= cx < w_img and 0.0 <= cy < h_img
+    ]
+    n_workers = min(8, os.cpu_count() or 1)
+    if n_workers <= 1 or len(valid_items) < 64:  # noqa: PLR2004 Tiny batches skip thread overhead.
+        for obj_i, center in valid_items:
+            buffers[obj_i].extend(
+                _cut_one_object(band, mos, center=center, specs=specs)
             )
-            if rec is not None:
-                buffers[obj_i].append(rec)
+        return
+
+    def _work(
+        item: tuple[int, tuple[float, float]],
+    ) -> tuple[int, list[dict[str, Any]]]:
+        return item[0], _cut_one_object(band, mos, center=item[1], specs=specs)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for obj_i, recs in pool.map(_work, valid_items):
+            if recs:
+                buffers[obj_i].extend(recs)
 
 
 def _serialize_sample_npz(
@@ -401,7 +436,7 @@ def _pack_buffers_to_shards(
     ra_k, dec_k, sp_k = coords_splits
     by_split: dict[str, list[tuple[str, bytes]]] = {"train": [], "val": []}
     for i, b_list in enumerate(buffers):
-        if len(b_list) < 2:  # noqa: PLR2004 require multi-band sample
+        if len(b_list) < 2:  # noqa: PLR2004 Each sample requires multiple bands.
             continue
         sid = f"{field_name}_{i:06d}"
         by_split[str(sp_k[i])].append((
@@ -468,22 +503,68 @@ def harvest_local_mosaics_to_shards(
     return _pack_buffers_to_shards(field_name, buffers, coords_splits=selected, cfg=cfg)
 
 
+def _pick_detect_band(bands: dict[str, DjaBandPair]) -> str:
+    for pref in ("f444w", "f356w", "f277w", "f200w", "f150w"):
+        if pref in bands:
+            return pref
+    return max(bands)
+
+
+def _detect_coords_from_mosaic(
+    pair: DjaBandPair,
+    tmp: Path,
+    *,
+    max_sources: int,
+    seed: int,
+) -> tuple[Floats, Floats]:
+    sci_p = _download_file(pair.sci_url, tmp / "det_sci.fits.gz")
+    wht_p = _download_file(pair.wht_url, tmp / "det_wht.fits.gz")
+    try:
+        mos = _load_fits_pair(sci_p, wht_p)
+        snr = np.where(
+            np.isfinite(mos.flux) & (mos.wht > 0.0),
+            mos.flux * np.sqrt(np.maximum(mos.wht, 0.0)),
+            0.0,
+        ).astype(np.float32)
+        peaks = (snr >= 5.0) & (snr == maximum_filter(snr, size=11))  # noqa: PLR2004 5.0 is the 5-sigma detection floor.
+        ys, xs = np.nonzero(peaks[32:-32, 32:-32])
+        ys, xs = ys + 32, xs + 32
+        if len(xs) > max_sources:
+            order = np.argsort(-snr[ys, xs])[:max_sources]
+            ys, xs = ys[order], xs[order]
+        ra, dec = mos.wcs.all_pix2world(xs.astype(np.float64), ys.astype(np.float64), 0)
+        _ = seed
+        return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    finally:
+        sci_p.unlink(missing_ok=True)
+        wht_p.unlink(missing_ok=True)
+
+
 def harvest_dja_field(
     assets: DjaFieldAssets,
     *,
     cfg: HarvestConfig,
     manifest: SplitManifest | None = None,
 ) -> dict[str, list[str]]:
-    """Download one public DJA v7 field band-by-band into scratch and write shards."""
-    if assets.phot_url is None:
+    """Download one public DJA v7 field band by band to scratch and write shards."""
+    if not assets.bands:
         return {"train": [], "val": []}
     with tempfile.TemporaryDirectory(prefix=f"dja_{assets.field}_") as tmp_s:
         tmp = Path(tmp_s)
-        phot_p = _download_file(assets.phot_url, tmp / "phot.fits")
-        ra, dec = _read_phot_catalog(
-            phot_p, max_sources=cfg.max_sources_per_field, seed=cfg.seed
-        )
-        phot_p.unlink(missing_ok=True)
+        if assets.phot_url is not None:
+            phot_p = _download_file(assets.phot_url, tmp / "phot.fits")
+            ra, dec = _read_phot_catalog(
+                phot_p, max_sources=cfg.max_sources_per_field, seed=cfg.seed
+            )
+            phot_p.unlink(missing_ok=True)
+        else:
+            det_band = _pick_detect_band(assets.bands)
+            ra, dec = _detect_coords_from_mosaic(
+                assets.bands[det_band],
+                tmp,
+                max_sources=cfg.max_sources_per_field,
+                seed=cfg.seed,
+            )
         selected = _select_allowed_coords(ra, dec, cfg=cfg, manifest=manifest)
         if selected is None:
             return {"train": [], "val": []}
@@ -507,7 +588,8 @@ def harvest_dja_field(
     )
 
 
-def _unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
+def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
+    """Unpack one serialised FP24+BF16 `.npz` sample with a D4 transform."""
     with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as npz:
         blob = np.asarray(npz["packed_blob"], dtype=np.uint8)
         lens = np.asarray(npz["packed_lens"], dtype=np.int64).tolist()
@@ -532,7 +614,8 @@ def _unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tenso
     }
 
 
-def _collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
+def collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
+    """Collate unpacked multi-band sample dictionaries into ragged PackedBandInputs."""
     bsz = len(samples)
     batch_idx = torch.cat([
         torch.full((len(s["stream_id"]),), i, dtype=torch.long)
@@ -549,6 +632,33 @@ def _collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
     )
 
 
+def _iter_tar_samples(
+    tar_path: Path, rng: np.random.Generator
+) -> Iterator[dict[str, torch.Tensor]]:
+    try:
+        with tarfile.open(tar_path, "r") as tf:
+            members = [m for m in tf.getmembers() if m.name.endswith(".npz")]
+            rng.shuffle(members)
+            for member in members:
+                extracted = tf.extractfile(member)
+                if extracted is not None:
+                    yield unpack_sample_dict(
+                        extracted.read(), d4_k=int(rng.integers(0, 8))
+                    )
+    except (tarfile.TarError, EOFError, OSError):
+        return
+
+
+def _pop_random_batch(
+    buf: list[dict[str, torch.Tensor]], batch_size: int, rng: np.random.Generator
+) -> PackedBandInputs:
+    pick = sorted(
+        rng.choice(len(buf), size=batch_size, replace=False).tolist(), reverse=True
+    )
+    batch = [buf.pop(i) for i in pick]
+    return collate_packed(batch)
+
+
 def iter_packed_shard_batches(
     manifest_path: Path,
     *,
@@ -557,38 +667,28 @@ def iter_packed_shard_batches(
     split: str = "train",
     seed: int = 42,
 ) -> Iterator[PackedBandInputs]:
-    """Stream real FP24+BF16 `.tar` shards via bounded FIFO into PackedBandInputs."""
+    """Stream real FP24+BF16 `.tar` shards via FIFO with shuffled reservoir batching."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     urls: list[str] = list(manifest.get(split, []))
     if not urls:
         return
     rng = np.random.default_rng(seed)
+    target_buf = batch_size if len(urls) == 1 else max(batch_size * 4, 256)
     epoch = 0
+    buf: list[dict[str, torch.Tensor]] = []
     while True:
         order = rng.permutation(len(urls)).tolist()
         shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order]
         epoch += 1
-        acc: list[dict[str, torch.Tensor]] = []
         for tar_path in stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=4):
-            with tarfile.open(tar_path, "r") as tf:
-                for member in tf.getmembers():
-                    if not member.name.endswith(".npz"):
-                        continue
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        continue
-                    acc.append(
-                        _unpack_sample_dict(
-                            extracted.read(), d4_k=int(rng.integers(0, 8))
-                        )
-                    )
-                    if len(acc) >= batch_size:
-                        yield _collate_packed(acc)
-                        acc = []
+            for sample in _iter_tar_samples(tar_path, rng):
+                buf.append(sample)
+                if len(buf) >= target_buf:
+                    yield _pop_random_batch(buf, batch_size, rng)
 
 
 def write_shard_manifest(out_dir: Path, shard_map: dict[str, list[str]]) -> Path:
-    """Atomically write `shard_manifest.json` indexing train/val `.tar` shard URIs."""
+    """Write `shard_manifest.json` atomically to index train/val `.tar` shard URIs."""
     out_dir.mkdir(parents=True, exist_ok=True)
     dst = out_dir / "shard_manifest.json"
     tmp = dst.with_name(f"{dst.name}.tmp")
@@ -598,7 +698,7 @@ def write_shard_manifest(out_dir: Path, shard_map: dict[str, list[str]]) -> Path
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for harvesting public DJA v7 mosaics into Tier B `.tar` shards."""
+    """Run the CLI to harvest public DJA v7 mosaics into Tier B `.tar` shards."""
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.harvest")
     p.add_argument("--out-dir", type=Path, default=Path("/content/tierb_shards"))
     p.add_argument("--fields", type=str, default="auto")

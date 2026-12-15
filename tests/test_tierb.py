@@ -1,4 +1,4 @@
-"""Comprehensive verification suite for Tier B modules and core hardening fixes."""
+"""This verification suite covers the Tier B modules and core hardening fixes."""
 
 from __future__ import annotations
 
@@ -545,7 +545,7 @@ def test_cloud_stage0_train_fifo_and_sync_errors(tmp_path: Path) -> None:
         work_dir=tmp_path / "tr",
         max_steps=2,
         unassign=False,
-        options=TrainOptions(sync_dir=sync_dir),
+        options=TrainOptions(sync_dir=sync_dir, grad_checkpointing=True),
     )
     assert tr["steps_completed"] == 2
     assert (sync_dir / "ckpt_latest.pt").exists()
@@ -573,6 +573,43 @@ def test_cloud_stage0_train_fifo_and_sync_errors(tmp_path: Path) -> None:
     syncer.save_atomic(_write_dummy)
     with pytest.raises(RuntimeError, match="simulated_upload_failure"):
         syncer.wait_sync()
+
+
+def test_decoder_dedup_and_lw_only_training(tmp_path: Path) -> None:
+    torch.manual_seed(5)
+    mdl = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    packed, sp_mask = _tiny_packed_batch()
+    s_tok, _, pad_valid = mdl.forward_tokens(packed, spatial_mask=sp_mask)
+    coords = unified_physical_rope_coords(torch.device("cpu"), torch.float32)
+    b_idx = torch.tensor([0, 0, 1])
+    u_fast = mdl.decoder.decode_band(
+        mdl.decoder.encode_tokens(s_tok, coords, pad_valid=pad_valid),
+        packed.m_opt[:3],
+        stream_id=0,
+        target_batch_idx=b_idx,
+    )
+    u_ref = mdl.decoder(
+        s_tok[b_idx], coords, packed.m_opt[:3], stream_id=0, pad_valid=pad_valid[b_idx]
+    )
+    assert torch.allclose(u_fast, u_ref, atol=1e-5)
+
+    lw_only = PackedBandInputs(
+        packed.flux_ref,
+        packed.wht_cal,
+        packed.m_opt,
+        packed.batch_idx,
+        torch.ones_like(packed.stream_id),
+        packed.band_slot,
+        packed.batch_size,
+    )
+    tr_lw = train_steps(
+        preset="tiny",
+        work_dir=tmp_path / "tr_lw",
+        max_steps=1,
+        unassign=False,
+        options=TrainOptions(batch_iter=iter([lw_only]), device=torch.device("cpu")),
+    )
+    assert math.isfinite(float(tr_lw["last_loss"]))
 
 
 def test_laptop_deploy_memmap_and_isolated_pass(tmp_path: Path) -> None:
@@ -605,8 +642,9 @@ def test_compact_gap_rule_includes_unstamped_faint_resolved() -> None:
         "f_f444w_10": [10.0, 10.0, 10.0, 2.0],
         "f_f444w_25": [30.0, 30.0, 15.0, 20.0],
     })
-    # row 0: gap (S/N 22, unstamped) -> True; row 1: stamped -> False;
-    # row 2: compact -> True; row 3: red-only big non-point -> False
+    # Row 0 is an unstamped gap source (S/N 22) and returns True. Row 1 is
+    # stamped and returns False. Row 2 is compact and returns True, whereas row 3
+    # is a large red-only non-point source and returns False.
     assert compact_mod.is_candidate(df).tolist() == [True, False, True, False]
 
 
@@ -664,7 +702,7 @@ def test_dja_index_parser_and_end_to_end_shard_training(tmp_path: Path) -> None:
     }
     ra = np.array([60.0 + (i - 3) * 0.25 / 3600.0 for i in range(6)], dtype=np.float64)
     dec = np.full(6, 10.0, dtype=np.float64)
-    # Blind lockout at (60.0, 10.0) must produce 0 train/val shards
+    # A blind lockout at (60.0, 10.0) must produce 0 train or val shards.
     locked = harvest_local_mosaics_to_shards(
         "locked",
         pairs,
@@ -731,3 +769,81 @@ def test_autopilot_queue_runner_local(tmp_path: Path) -> None:
     )
     assert run_autopilot(cfg, token="") == 0
     assert (tmp_path / "ap_work" / "status.json").exists()
+
+
+def test_stage_e2_cpu() -> None:
+    from jwst_peculiar.tierb.stage_e2 import (
+        SpecRecord,
+        align_frozen_readout,
+        encode_nirspec_gallery,
+        pretrain_omnispectra,
+    )
+
+    specs = [
+        SpecRecord(
+            lam_um=np.linspace(0.7, 5.0, 32, dtype=np.float32),
+            flux=np.random.default_rng(i).normal(0.0, 1.0, 32).astype(np.float32),
+            ivar=np.ones(32, dtype=np.float32) * 4.0,
+            res_r=np.full(32, 100.0, dtype=np.float32),
+            ra_deg=60.0 + i * 1e-4,
+            dec_deg=10.0,
+            sn50=5.0,
+            z_spec=2.0,
+            grade=3,
+            spec_id=f"s{i}",
+        )
+        for i in range(6)
+    ]
+    omni, pre_l = pretrain_omnispectra(
+        specs, preset="tiny", steps=2, batch_size=4, device=torch.device("cpu")
+    )
+    assert math.isfinite(pre_l)
+    assert encode_nirspec_gallery(omni, specs).shape == (6, 64)
+    bb = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    _, st_al = align_frozen_readout(bb, omni, pairs=[], records=specs, steps=1)
+    assert st_al["pairs"] == 0.0
+
+
+def test_stage_e34_cpu(tmp_path: Path) -> None:
+    from jwst_peculiar.tierb.stage_e34 import (
+        ExtractOptions,
+        extract_archive_features,
+        run_engine4_and_blind,
+        train_engine3_het,
+    )
+
+    fits_dir = tmp_path / "fits"
+    fits_dir.mkdir()
+    pairs = {
+        b: _write_synth_fits_pair(fits_dir, b, ra0=60.0, dec0=10.0)
+        for b in ("f115w", "f444w")
+    }
+    ra = np.array([60.0 + (i - 4) * 0.25 / 3600.0 for i in range(8)], dtype=np.float64)
+    shards = harvest_local_mosaics_to_shards(
+        "sf",
+        pairs,
+        (ra, np.full(8, 10.0, dtype=np.float64)),
+        cfg=HarvestConfig(out_dir=tmp_path / "sh", samples_per_shard=8),
+    )
+    manifest_p = write_shard_manifest(tmp_path / "sh", shards)
+    _, e3_st = train_engine3_het(
+        manifest_p,
+        preset="tiny",
+        steps=2,
+        work_dir=tmp_path / "e3",
+        device=torch.device("cpu"),
+    )
+    assert math.isfinite(e3_st["last_loss"])
+    arch = extract_archive_features(
+        manifest_p,
+        JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"]),
+        None,
+        opts=ExtractOptions(
+            work_dir=tmp_path / "ex", split="train", max_objects=10, compute_e3c=True
+        ),
+    )
+    assert len(arch.sample_ids) >= 6
+    rep = run_engine4_and_blind(
+        arch, arch, nirspec_gallery_path=None, work_dir=tmp_path / "e4", sae_steps=2
+    )
+    assert rep["n_blind"] == len(arch.sample_ids)

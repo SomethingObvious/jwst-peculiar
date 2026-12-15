@@ -1,4 +1,4 @@
-"""Self-healing Git + Hugging Face autopilot runner for hosted Colab sessions."""
+"""Run the self-healing Git and Hugging Face autopilot for hosted Colab sessions."""
 
 from __future__ import annotations
 
@@ -11,20 +11,24 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DEFAULT_HF_REPO = "hoyporti/jwst-tierb-runs"
 DEFAULT_QUEUE_REL = "colab/tierb/queue.json"
 DEFAULT_RETRY_WAIT_SEC = 600
 DEFAULT_POLL_SEC = 15
 DEFAULT_MAX_RETRIES = 6
+HEARTBEAT_LOG_SEC = 120.0
 
 
 @dataclass(frozen=True)
 class AutopilotConfig:
-    """Runtime settings for the self-healing Colab autopilot loop."""
+    """Hold runtime settings for the self-healing Colab autopilot loop."""
 
     repo_dir: Path
     queue_rel: str = DEFAULT_QUEUE_REL
@@ -54,8 +58,8 @@ def _hardware_summary() -> dict[str, Any]:
 
 
 def _git_output(repo_dir: Path, args: list[str]) -> str:
-    proc = subprocess.run(  # noqa: S603 fixed git subcommand
-        ["git", *args],  # noqa: S607 git executable on PATH
+    proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
+        ["git", *args],  # noqa: S607 The git executable is on PATH.
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -66,14 +70,14 @@ def _git_output(repo_dir: Path, args: list[str]) -> str:
 
 def _sync_repo_head(repo_dir: Path) -> str:
     subprocess.run(
-        ["git", "fetch", "origin", "main"],  # noqa: S607 git executable on PATH
+        ["git", "fetch", "origin", "main"],  # noqa: S607 The git executable is on PATH.
         cwd=repo_dir,
         capture_output=True,
         text=True,
         check=False,
     )
     subprocess.run(
-        ["git", "reset", "--hard", "origin/main"],  # noqa: S607 git executable on PATH
+        ["git", "reset", "--hard", "origin/main"],  # noqa: S607 Git is on PATH.
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -91,7 +95,7 @@ def _upload_hf_bytes(
     if not hf_repo or not token:
         return
     try:
-        from huggingface_hub import (  # noqa: PLC0415 optional hub dependency
+        from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
             HfApi,
         )
 
@@ -108,7 +112,7 @@ def _upload_hf_bytes(
             repo_type="dataset",
             commit_message=f"Update {path_in_repo}",
         )
-    except Exception as exc:  # noqa: BLE001 never crash training on log upload error
+    except Exception as exc:  # noqa: BLE001 Log upload errors must not crash training.
         sys.stderr.write(f"[autopilot] HF upload failed for {path_in_repo}: {exc}\n")
         sys.stderr.flush()
 
@@ -117,7 +121,7 @@ def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any
     if not hf_repo or not token:
         return {}
     try:
-        from huggingface_hub import (  # noqa: PLC0415 optional hub dependency
+        from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
             hf_hub_download,
         )
 
@@ -131,7 +135,7 @@ def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any
         )
         data = json.loads(local.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001 missing file on first run is expected
+    except Exception:  # noqa: BLE001 A missing file on the first run is expected.
         return {}
 
 
@@ -154,11 +158,17 @@ def _publish_status(
         _upload_hf_bytes(cfg.hf_repo, f"runs/{run_log_name}", log_bytes, token=token)
 
 
-def _run_job_subprocess(cmd: list[str], *, cwd: Path) -> tuple[int, str, float]:
+def _run_job_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    on_heartbeat: Callable[[str], None] | None = None,
+) -> tuple[int, str, float]:
     t0 = time.monotonic()
+    last_hb = t0
     full_cmd = [sys.executable, *cmd]
     lines: list[str] = [f"$ {' '.join(full_cmd)}\n"]
-    proc = subprocess.Popen(  # noqa: S603 controlled queue command using sys.executable
+    proc = subprocess.Popen(  # noqa: S603 Controlled queue jobs use sys.executable.
         full_cmd,
         cwd=cwd,
         stdout=subprocess.PIPE,
@@ -171,6 +181,10 @@ def _run_job_subprocess(cmd: list[str], *, cwd: Path) -> tuple[int, str, float]:
             sys.stdout.write(line)
             sys.stdout.flush()
             lines.append(line)
+            now = time.monotonic()
+            if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_LOG_SEC:
+                on_heartbeat("".join(lines[-200:]))
+                last_hb = now
     rc = proc.wait()
     return rc, "".join(lines), time.monotonic() - t0
 
@@ -182,7 +196,7 @@ def _wait_for_git_fix(
     while time.monotonic() < deadline:
         time.sleep(max(poll_sec, 1))
         subprocess.run(
-            ["git", "fetch", "origin", "main"],  # noqa: S607 git executable on PATH
+            ["git", "fetch", "origin", "main"],  # noqa: S607 Git is on PATH.
             cwd=repo_dir,
             capture_output=True,
             text=True,
@@ -236,7 +250,16 @@ def _execute_one_job(
         },
         log_text=f"Starting job {job_id} at commit {sha}\n",
     )
-    rc, log_text, elapsed = _run_job_subprocess(cmd, cwd=cfg.repo_dir)
+
+    def _hb(tail: str) -> None:
+        _upload_hf_bytes(
+            cfg.hf_repo,
+            "latest.log",
+            tail.encode("utf-8", errors="replace"),
+            token=token,
+        )
+
+    rc, log_text, elapsed = _run_job_subprocess(cmd, cwd=cfg.repo_dir, on_heartbeat=_hb)
     stamp = _utc_stamp()
     run_name = f"{stamp}_{job_id}.log"
     state = "succeeded" if rc == 0 else "failed_waiting_fix"
@@ -260,7 +283,7 @@ def _execute_one_job(
 
 
 def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
-    """Execute queued jobs, uploading logs to HF and auto-retrying on git fixes."""
+    """Execute queued jobs, upload logs to HF, and retry automatically on git fixes."""
     hf_tok = token if token is not None else os.environ.get("HF_TOKEN")
     hw = _hardware_summary()
     completed = _download_completed_ids(cfg.hf_repo, token=hf_tok)
@@ -312,7 +335,7 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Colab self-healing autopilot."""
+    """Run the CLI entry point for the Colab self-healing autopilot."""
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.autopilot")
     p.add_argument("--repo-dir", type=Path, default=Path("/content/jwst-peculiar"))
     p.add_argument("--queue-rel", type=str, default=DEFAULT_QUEUE_REL)

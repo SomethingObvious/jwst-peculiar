@@ -1,4 +1,7 @@
-"""Engine 1: Multi-scale native JWST foundation backbone and 3-term SSL losses."""
+"""Define the Engine 1 multi-scale native JWST foundation backbone.
+
+This module also implements the 3-term SSL losses.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +11,7 @@ from typing import Any, cast
 
 import torch
 from torch import nn
-from torch.nn import functional as F  # noqa: N812 standard PyTorch functional alias
+from torch.nn import functional as F  # noqa: N812 PyTorch uses F as a standard alias.
 from torch.utils.checkpoint import checkpoint
 from typing_extensions import override
 
@@ -37,7 +40,7 @@ RopeTable = tuple[torch.Tensor, torch.Tensor]
 
 @dataclass(frozen=True)
 class BackboneConfig:
-    """Architecture configuration for Engine 1 Vision Transformer."""
+    """Store architecture configuration for the Engine 1 Vision Transformer."""
 
     depth: int = 24
     embed_dim: int = 1280
@@ -87,21 +90,23 @@ BACKBONE_PRESETS: dict[str, BackboneConfig] = {
 
 @dataclass(frozen=True)
 class PackedBandInputs:
-    """Ragged packed valid-band inputs across compact SW/LW and wide scales."""
+    """Hold ragged packed valid-band inputs across compact SW/LW and wide scales."""
 
-    flux_ref: torch.Tensor  # (N_valid, 64, 64)
-    wht_cal: torch.Tensor  # (N_valid, 64, 64)
-    m_opt: torch.Tensor  # (N_valid, 6)
-    batch_idx: torch.Tensor  # (N_valid,) long in [0, B)
-    stream_id: torch.Tensor  # (N_valid,) long: 0=SW core, 1=LW/MIRI core, 2=Wide
-    band_slot: torch.Tensor  # (N_valid,) long in [0, 24)
+    flux_ref: torch.Tensor  # Shape is (N_valid, 64, 64).
+    wht_cal: torch.Tensor  # Shape is (N_valid, 64, 64).
+    m_opt: torch.Tensor  # Shape is (N_valid, 6).
+    batch_idx: torch.Tensor  # Shape is (N_valid,) with long values in [0, B).
+    # Shape is (N_valid,) with long IDs where 0 is SW core, 1 is LW/MIRI core,
+    # and 2 is Wide.
+    stream_id: torch.Tensor
+    band_slot: torch.Tensor  # Shape is (N_valid,) with long values in [0, 24).
     batch_size: int
 
 
 def derive_four_channel_inputs(
     flux_ref: torch.Tensor, wht_cal: torch.Tensor
 ) -> torch.Tensor:
-    """Derive canonical 4-channel (asinh_f, asinh_snr, log_wht, mask) on device."""
+    """Derive the 4 canonical channels (asinh_f, asinh_snr, log_wht, mask) on device."""
     valid = torch.isfinite(flux_ref) & torch.isfinite(wht_cal) & (wht_cal > 0.0)
     mask = valid.to(dtype=flux_ref.dtype)
     sf = torch.where(valid, flux_ref, 0.0)
@@ -113,7 +118,7 @@ def derive_four_channel_inputs(
 
 
 def apply_d4_transform(x: torch.Tensor, k: int) -> torch.Tensor:
-    """Apply deterministic dihedral D4 transform k in [0..7] on last two axes."""
+    """Apply deterministic dihedral D4 transform k in [0..7] to the last two axes."""
     rot = k % D4_FLIP_START
     out = torch.rot90(x, k=rot, dims=(-2, -1))
     return torch.flip(out, dims=(-1,)) if k >= D4_FLIP_START else out
@@ -122,7 +127,7 @@ def apply_d4_transform(x: torch.Tensor, k: int) -> torch.Tensor:
 def unified_physical_rope_coords(
     device: torch.device, dtype: torch.dtype = torch.float32
 ) -> torch.Tensor:
-    """Return FP32 unified 0.24-arcsec pitch 2D coordinates (T=224, 2) for RoPE."""
+    """Return unified FP32 2D RoPE coordinates (T=224, 2) at 0.24-arcsec pitch."""
     _ = dtype
     base = torch.linspace(-3.5, 3.5, 8, device=device, dtype=torch.float32)
     gy, gx = torch.meshgrid(base, base, indexing="ij")
@@ -164,7 +169,7 @@ def _apply_axial_rope(x: torch.Tensor, rope: RopeTable) -> torch.Tensor:
 
 
 class RMSNorm(nn.Module):
-    """Native fused root-mean-square layer normalization."""
+    """Apply native fused root-mean-square layer normalisation."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -177,7 +182,10 @@ class RMSNorm(nn.Module):
 
 
 class SwiGLUBlock(nn.Module):
-    """Pre-RMSNorm Transformer block with QK-RMSNorm, 2D RoPE, SwiGLU, LayerScale."""
+    """Implement a Pre-RMSNorm Transformer block.
+
+    This block combines QK-RMSNorm, 2D RoPE, SwiGLU, and LayerScale.
+    """
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
@@ -224,7 +232,7 @@ class SwiGLUBlock(nn.Module):
 
 
 class PackedFilmDofaStem(nn.Module):
-    """Dynamic ragged-packed FiLM+Linear dual-scale DOFA tokenizer (T=224)."""
+    """Run a dynamic ragged-packed FiLM+Linear dual-scale DOFA tokeniser (T=224)."""
 
     def __init__(self, embed_dim: int) -> None:
         super().__init__()
@@ -335,7 +343,7 @@ class PackedFilmDofaStem(nn.Module):
 
 
 class JEPAPredictor(nn.Module):
-    """Lightweight asymmetric transformer predictor for masked JEPA targets."""
+    """Predict masked JEPA targets with a lightweight asymmetric transformer."""
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
@@ -384,7 +392,10 @@ class JEPAPredictor(nn.Module):
 
 
 class PixelReconstructionDecoder(nn.Module):
-    """Lightweight depth-invariant surface-brightness decoder (retained for E3)."""
+    """Decode depth-invariant surface brightness with a lightweight decoder.
+
+    This module is retained for E3.
+    """
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
@@ -409,6 +420,42 @@ class PixelReconstructionDecoder(nn.Module):
         )
         self.patch_size = cfg.patch_size
 
+    def encode_tokens(
+        self,
+        tokens: torch.Tensor,
+        coords: torch.Tensor,
+        pad_valid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the shared decoder blocks once per object before per-band heads."""
+        h = self.proj(tokens)
+        rope = _precompute_axial_rope(coords, self.head_dim)
+        attn_mask = None if pad_valid is None else pad_valid[:, None, None, :]
+        for blk in self.blocks:
+            h = blk(h, rope, attn_mask=attn_mask)
+        h = self.norm(h)
+        if pad_valid is not None:
+            h = h * pad_valid.to(dtype=h.dtype).unsqueeze(-1)
+        return cast("torch.Tensor", h)
+
+    def decode_band(
+        self,
+        decoded_tokens: torch.Tensor,
+        m_opt_band: torch.Tensor,
+        *,
+        stream_id: int = 0,
+        target_batch_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project decoded stream tokens for one or more target bands (N, 64, 64)."""
+        start = stream_id * NUM_SPATIAL_STREAM
+        stream_toks = decoded_tokens[:, start : start + NUM_SPATIAL_STREAM]
+        if target_batch_idx is not None:
+            stream_toks = stream_toks[target_batch_idx]
+        meta = m_opt_band[:, None, :].expand(-1, NUM_SPATIAL_STREAM, -1)
+        patches = self.band_head(torch.cat([stream_toks, meta], dim=-1))
+        p = self.patch_size
+        grid = patches.view(-1, 8, 8, p, p).permute(0, 1, 3, 2, 4)
+        return cast("torch.Tensor", grid.reshape(-1, 8 * p, 8 * p))
+
     @override
     def forward(
         self,
@@ -419,26 +466,16 @@ class PixelReconstructionDecoder(nn.Module):
         stream_id: int = 0,
         pad_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict depth-invariant u_phys (B, 64, 64) for one target band & stream."""
-        h = self.proj(tokens)
-        rope = _precompute_axial_rope(coords, self.head_dim)
-        attn_mask = None if pad_valid is None else pad_valid[:, None, None, :]
-        for blk in self.blocks:
-            h = blk(h, rope, attn_mask=attn_mask)
-        h = self.norm(h)
-        if pad_valid is not None:
-            h = h * pad_valid.to(dtype=h.dtype).unsqueeze(-1)
-        start = stream_id * NUM_SPATIAL_STREAM
-        stream_toks = h[:, start : start + NUM_SPATIAL_STREAM]
-        meta = m_opt_band[:, None, :].expand(-1, NUM_SPATIAL_STREAM, -1)
-        patches = self.band_head(torch.cat([stream_toks, meta], dim=-1))
-        p = self.patch_size
-        grid = patches.view(-1, 8, 8, p, p).permute(0, 1, 3, 2, 4)
-        return cast("torch.Tensor", grid.reshape(-1, 8 * p, 8 * p))
+        """Predict depth-invariant u_phys (B, 64, 64) for one target band and stream."""
+        h = self.encode_tokens(tokens, coords, pad_valid=pad_valid)
+        return self.decode_band(h, m_opt_band, stream_id=stream_id)
 
 
 class JWSTFoundationBackbone(nn.Module):
-    """Engine 1 Multi-Scale Native JWST ViT (`ViT-L+` 488M / `JWST-ViT-1B` 1.02B)."""
+    """Implement the Engine 1 multi-scale native JWST ViT.
+
+    This backbone covers the `ViT-L+` (488M) and `JWST-ViT-1B` (1.02B) sizes.
+    """
 
     def __init__(self, cfg: BackboneConfig | None = None) -> None:
         super().__init__()
@@ -453,13 +490,18 @@ class JWSTFoundationBackbone(nn.Module):
         self.jepa_predictor = JEPAPredictor(self.cfg)
         self.decoder = PixelReconstructionDecoder(self.cfg)
 
+    def compile_blocks(self) -> None:
+        """Compile fixed-shape Transformer blocks in place and preserve state_dict."""
+        for blk in self.blocks:
+            blk.compile(mode="default")
+
     def predict_jepa(
         self,
         tokens: torch.Tensor,
         spatial_mask: torch.Tensor,
         pad_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run lightweight JEPA predictor over encoded tokens."""
+        """Run the lightweight JEPA predictor over encoded tokens."""
         return cast(
             "torch.Tensor", self.jepa_predictor(tokens, spatial_mask, pad_valid)
         )
@@ -515,7 +557,7 @@ def _unwrap_compiled(model: nn.Module) -> nn.Module:
 
 
 class FP32MasterEMA:
-    """FP32 master-weight EMA updater eliminating BF16 weight freeze at tau=0.9998."""
+    """Update FP32 master EMA weights to avoid BF16 weight freeze at tau=0.9998."""
 
     def __init__(self, model: nn.Module, decay: float = EMA_DEFAULT_DECAY) -> None:
         self.decay = float(decay)
@@ -536,14 +578,14 @@ class FP32MasterEMA:
         return self
 
     def state_dict(self) -> dict[str, Any]:
-        """Serialize EMA decay and FP32 shadow parameters for checkpointing."""
+        """Serialise EMA decay and FP32 shadow parameters for checkpointing."""
         return {
             "decay": self.decay,
             "shadow": {k: v.detach().cpu().clone() for k, v in self.shadow.items()},
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore EMA decay and FP32 shadow parameters preserving device."""
+        """Restore EMA decay and FP32 shadow parameters and preserve the device."""
         if "decay" in state:
             self.decay = float(state["decay"])
         loaded = cast("dict[str, torch.Tensor]", state.get("shadow", state))
@@ -583,7 +625,7 @@ class FP32MasterEMA:
 
     @torch.no_grad()
     def copy_to(self, teacher: nn.Module) -> None:
-        """Load FP32 master weights into teacher module (cast to teacher dtype)."""
+        """Load FP32 master weights into the teacher module cast to its dtype."""
         raw = _unwrap_compiled(teacher)
         dst: list[torch.Tensor] = []
         src: list[torch.Tensor] = []
@@ -625,7 +667,7 @@ def sigreg_loss(
     num_knots: int = SIGREG_KNOTS,
     valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Epps-Pulley isotropic Gaussianity regularization (LeJEPA SIGReg)."""
+    """Compute Epps-Pulley isotropic Gaussianity regularisation (LeJEPA SIGReg)."""
     zf = z.float()
     if valid_mask is None and zf.shape[0] < MIN_SIGREG_BATCH:
         return torch.zeros((), device=z.device, dtype=torch.float32)
@@ -656,7 +698,19 @@ def sigreg_loss(
     return torch.where(n_eff >= MIN_SIGREG_BATCH, loss, torch.zeros_like(loss))
 
 
-def engine1_total_loss(  # noqa: PLR0913 required loss API parameters
+def _sample_visible_spatial_tokens(
+    student_tokens: torch.Tensor, vis_mask: torch.Tensor, *, max_per_obj: int = 16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bsz, n_sp, dim = student_tokens.shape
+    scores = torch.rand((bsz, n_sp), device=student_tokens.device) + vis_mask.float()
+    k = min(max_per_obj, n_sp)
+    idx = torch.topk(scores, k=k, dim=1).indices
+    picked = torch.gather(student_tokens, 1, idx.unsqueeze(-1).expand(-1, -1, dim))
+    picked_valid = torch.gather(vis_mask, 1, idx)
+    return picked.reshape(-1, dim), picked_valid.reshape(-1)
+
+
+def engine1_total_loss(  # noqa: PLR0913 Loss API requires these parameters.
     student_tokens: torch.Tensor,
     teacher_tokens: torch.Tensor,
     *,
@@ -666,7 +720,7 @@ def engine1_total_loss(  # noqa: PLR0913 required loss API parameters
     pad_valid: torch.Tensor | None = None,
     s_pred: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute hardened 3-term loss: L_JEPA + 0.05 * L_SIGReg + 0.15 * L_WHT-PH."""
+    """Compute the hardened 3-term loss L_JEPA + 0.05 * L_SIGReg + 0.015 * L_WHT-PH."""
     n_sp = 3 * NUM_SPATIAL_STREAM
     s_sp = F.normalize(
         (student_tokens if s_pred is None else s_pred)[:, :n_sp].float(), dim=-1
@@ -678,20 +732,17 @@ def engine1_total_loss(  # noqa: PLR0913 required loss API parameters
     m_f = (spatial_mask & sp_valid).float()
     jepa = ((s_sp - t_sp).pow(2).sum(dim=-1) * m_f).sum() / m_f.sum().clamp(min=1.0)
     cls_z = student_tokens[:, n_sp + NUM_BAND_TOKENS]
-    sigreg = 0.5 * (
-        sigreg_loss(cls_z)
-        + sigreg_loss(
-            student_tokens[:, :n_sp:12].reshape(-1, cls_z.shape[-1]),
-            valid_mask=(sp_valid & (~spatial_mask))[:, ::12].reshape(-1),
-        )
+    vis_toks, vis_valid = _sample_visible_spatial_tokens(
+        student_tokens[:, :n_sp], sp_valid & (~spatial_mask)
     )
+    sigreg = 0.5 * (sigreg_loss(cls_z) + sigreg_loss(vis_toks, valid_mask=vis_valid))
     wht_ph = pseudo_huber_wht_loss(
         u_phys_pred,
         target_flux_wht[0],
         target_flux_wht[1],
         pix_mask=target_flux_wht[2],
     )
-    return jepa + 0.05 * sigreg + 0.15 * wht_ph, {
+    return jepa + 0.05 * sigreg + 0.015 * wht_ph, {
         "jepa": jepa.detach(),
         "sigreg": sigreg.detach(),
         "wht_ph": wht_ph.detach(),

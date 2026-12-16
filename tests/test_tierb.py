@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import math
@@ -11,6 +12,7 @@ from astropy.io import fits
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.ndimage import gaussian_filter
 import torch
 
 from jwst_peculiar import axes as axes_mod
@@ -49,12 +51,14 @@ from jwst_peculiar.tierb.cloud import (
     train_steps,
 )
 from jwst_peculiar.tierb.deploy_laptop import (
+    PASS_NAMES,
     LaptopDeployConfig,
     estimate_laptop_envelope,
     mark_chunk_done,
     open_memmap_output,
     pending_chunks,
     run_isolated_pass,
+    run_pipeline,
 )
 from jwst_peculiar.tierb.eval_ceiling import evaluate_detectability_ceiling
 from jwst_peculiar.tierb.harmonize import (
@@ -643,6 +647,20 @@ def test_laptop_deploy_memmap_and_isolated_pass(tmp_path: Path) -> None:
     assert env["peak_vram_gb_with_vlm"] < 6.0
 
 
+def test_laptop_pipeline_rejects_a_changed_chunk_layout(tmp_path: Path) -> None:
+    cfg = LaptopDeployConfig(work_dir=tmp_path, n_objects=1000, chunk_size=100)
+    for name in PASS_NAMES:
+        for c_idx in range(10):
+            mark_chunk_done(tmp_path, name, c_idx)
+    done = run_pipeline(cfg, {})
+    assert set(done.values()) == {0}
+    assert run_pipeline(cfg, {}) == done
+    for n_objects, chunk_size in ((5000, 100), (1000, 500), (5000, 500)):
+        changed = LaptopDeployConfig(tmp_path, n_objects, chunk_size)
+        with pytest.raises(ValueError, match=r"holds a run with .*\[1000, 100\]"):
+            run_pipeline(changed, {})
+
+
 def test_compact_gap_rule_includes_unstamped_faint_resolved() -> None:
     df = pd.DataFrame({
         "label": [1, 2, 3, compact_mod.OFFSET + 1],
@@ -901,7 +919,7 @@ def test_assert_blind_disjoint_measures_separation() -> None:
     assert sep == pytest.approx(61.5, abs=1e-6)
 
 
-def _packed_sample(tag: int, *, size: int) -> bytes:
+def _packed_sample(tag: int, *, size: int, name: str | None = None) -> bytes:
     rng = np.random.default_rng(tag)
     bands = []
     for slot, band in enumerate(("f115w", "f444w")):
@@ -916,7 +934,7 @@ def _packed_sample(tag: int, *, size: int) -> bytes:
             "m_opt": np.concatenate([[float(tag)], meta[1:]]),
         })
     raw = vars(harvest_mod)["_serialize_sample_npz"](
-        f"s{tag}", ra=150.0, dec=2.0, bands=bands
+        name or f"s{tag}", ra=150.0, dec=2.0, bands=bands
     )
     return cast("bytes", raw)
 
@@ -1140,3 +1158,123 @@ def test_unmatched_targets_are_reported_missing(tmp_path: Path) -> None:
     assert gold["targets"]["gone"]["rank"] is None
     assert gold["overall"]["n_targets"] == 3
     assert gold["overall"]["n_matched"] == 2
+
+
+def test_rebin_spectrum_keeps_ivar_and_red_lines() -> None:
+    rng = np.random.default_rng(11)
+    n = 3800
+    lam = np.linspace(2.87, 5.27, n, dtype=np.float32)
+    ivar = rng.uniform(0.5, 2.0, n).astype(np.float32)
+    flux = np.zeros(n, dtype=np.float32)
+    flux[3600:3608] = 50.0
+    ivar[100:120] = 0.0
+    flux[100:120] = np.nan
+    buf = io.BytesIO()
+    np.savez(
+        buf,
+        lam_um=lam,
+        flux=flux,
+        ivar=ivar,
+        res_r=np.full(n, 2700.0),
+        ra_deg=150.0,
+        dec_deg=2.0,
+        sn50=5.0,
+        z_spec=2.0,
+        grade=3,
+        spec_id="g395h",
+    )
+    rec = vars(stage_e2)["_parse_spec_npz"](buf.getvalue())
+    assert len(rec.lam_um) == len(rec.flux) == len(rec.ivar) == len(rec.res_r) == 475
+    assert float(rec.ivar.sum()) == pytest.approx(float(ivar.sum()), rel=1e-5)
+    assert float(rec.lam_um[-1]) == pytest.approx(float(lam[-8:].mean()))
+    # Pixels 3600 to 3607 form bin 450 at a factor of 8.
+    assert int(np.argmax(rec.flux)) == 450
+    assert float(rec.flux[450]) == pytest.approx(50.0)
+    assert np.isfinite(rec.flux).all()
+    assert rec.ivar[13] == 0.0
+
+    short = tuple(a[:473] for a in (lam, flux, ivar, ivar))
+    same = vars(stage_e2)["_rebin_spectrum"](*short)
+    assert all(a is b for a, b in zip(same, short, strict=True))
+
+
+def test_gold_recuts_share_their_parent_field(tmp_path: Path) -> None:
+    names = ["cosmos_east_00001", "cosmos_east_gold_00000", "gold_coast_00002"]
+    urls = vars(harvest_mod)["_write_tar_shards"](
+        [(n, _packed_sample(i, size=64, name=n)) for i, n in enumerate(names)],
+        out_dir=tmp_path,
+        prefix="gold",
+        samples_per_shard=8,
+    )
+    arch = stage_e34.extract_archive_features(
+        write_shard_manifest(tmp_path, {"train": urls, "val": []}),
+        JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"]),
+        None,
+        opts=stage_e34.ExtractOptions(work_dir=tmp_path / "ex"),
+    )
+    assert dict(zip(arch.sample_ids, arch.field_names, strict=True)) == {
+        "cosmos_east_00001": "cosmos_east",
+        "cosmos_east_gold_00000": "cosmos_east",
+        "gold_coast_00002": "gold_coast",
+    }
+
+
+def _core_sample(
+    sigma: float, source_x: float | None = None
+) -> dict[str, torch.Tensor]:
+    """Return two 64x64 core bands of sky in MJy/sr, with an optional 200-sigma star."""
+    flux = np.random.default_rng(12).normal(0.0, sigma, (2, 64, 64))
+    if source_x is not None:
+        gy, gx = np.mgrid[:64, :64] - 31.5
+        flux += 200.0 * sigma * np.exp(-((gx - source_x) ** 2 + gy**2) / 2.0)
+    meta = [
+        band_optical_meta(b, pix_arcsec=0.03, sigma_med=sigma, is_wide=False)
+        for b in ("f115w", "f444w")
+    ]
+    return {
+        "flux": torch.from_numpy(flux.astype(np.float32)),
+        "wht": torch.full((2, 64, 64), sigma**-2),
+        "m_opt": torch.from_numpy(np.stack(meta)),
+        "stream_id": torch.tensor([0, 1]),
+    }
+
+
+def test_depth_covariate_follows_the_weight_scale() -> None:
+    cov = vars(stage_e34)["_sample_u_obs_and_phot"]
+    for sigma in (0.001, 0.005, 0.02):
+        sample = _core_sample(sigma)
+        assert sample["m_opt"][:, 4].tolist() == [-6.0, -6.0]
+        assert cov(sample)[0][0] == pytest.approx(math.log(sigma), abs=1e-5)
+    blank = _core_sample(0.005)
+    blank["wht"][0] = 0.0
+    assert cov(blank)[0][0] == pytest.approx(math.log(0.005), abs=1e-5)
+    blank["wht"][1] = 0.0
+    assert cov(blank)[0][0] == 0.0
+
+
+def test_point_source_score_ignores_distant_neighbours() -> None:
+    score = vars(stage_e34)["_quick_e3c_max_scores"]
+    sky, centre, offset, neighbour = (
+        score(_core_sample(0.005, x)) for x in (None, 0.0, 10.0, 24.0)
+    )
+    # The columns are s_pt, s_arc, z_chi2 and s_chrom.
+    compact = [0, 2, 3]
+    assert np.allclose(neighbour[compact], sky[compact], rtol=1e-3)
+    assert np.all(centre[compact] > 5.0 * sky[compact])
+    assert np.all(offset[compact] > 5.0 * sky[compact])
+    # Arcs can sit far from the lens, so this score still covers the whole stamp.
+    assert neighbour[1] > 50.0 * sky[1]
+
+
+def test_sky_autocorr_taper_keeps_pixel_correlation() -> None:
+    rng = np.random.default_rng(13)
+    stamps = []
+    for _ in range(16):
+        sky = gaussian_filter(rng.normal(0.0, 1.0, (64, 64)), 0.7)
+        # The stamp-to-stamp pedestal mimics imperfect background subtraction.
+        flux = sky / sky.std() + rng.normal(0.0, 0.7)
+        stamps.append((flux.astype(np.float32), np.ones((64, 64), dtype=np.float32)))
+    rk = vars(stage_e34)["_stream_sky_autocorr"](stamps)
+    assert rk[4, 4] == pytest.approx(1.0)
+    assert min(rk[4, 3], rk[4, 5], rk[3, 4], rk[5, 4]) > 0.4
+    assert abs(rk[4, 8]) < 0.15

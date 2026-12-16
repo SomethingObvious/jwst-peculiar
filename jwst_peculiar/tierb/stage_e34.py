@@ -102,7 +102,7 @@ BLIND_FIELD_OFFSET = 1000
 MIN_STRICT_OBJECTS = 64
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 U_WHT_STD = 1
 U_VALID_FRAC = 2
 CLS_IDX = 3 * NUM_SPATIAL_STREAM + NUM_BAND_TOKENS
@@ -114,6 +114,10 @@ E3C_FWHM_MIN_PX = 1.0
 E3C_FWHM_MAX_PX = 12.0
 STAMP_PX = 64
 SKY_RADIUS_PX = 22.0
+# Beyond 0.45 arcsec, a compact peak usually belongs to a catalogued neighbour.
+E3C_TARGET_RADIUS_PX = 15.0
+# Archive flux is in MJy/sr, where 0.01 is near the sky noise.
+PHOT_ASINH_SCALE = 0.01
 SKY_MAX_STAMPS = 64
 # The 9-pixel gap exceeds the largest lag of 4, so stamps never correlate.
 SKY_STAMP_PITCH = STAMP_PX + 9
@@ -328,7 +332,7 @@ def _compute_phot_bins(
     for b_i in range(4):
         sel = (lam_log >= edges[b_i]) & (lam_log < edges[b_i + 1]) & (cnt > 0)
         if np.any(sel):
-            phot[b_i] = float(np.arcsinh(np.median(core_f[sel]) / 10.0))
+            phot[b_i] = float(np.arcsinh(np.median(core_f[sel]) / PHOT_ASINH_SCALE))
     return phot
 
 
@@ -503,9 +507,13 @@ def _sample_u_obs_and_phot(
         sample["m_opt"].numpy(),
     )
     lam_log, fwhm_log = m_opt[:, 0], m_opt[:, 2]
+    # The depth in m_opt[:, 4] sits at its -6 clip for MJy/sr mosaics, so the
+    # weights supply the log sky sigma instead.
+    seen = [w[w > 0.0] for w in wht]
+    depths = [-0.5 * math.log(float(np.median(v))) for v in seen if v.size]
     u = np.array(
         [
-            float(np.median(m_opt[:, 4])),
+            float(np.median(depths)) if depths else 0.0,
             float(np.std(np.log1p(np.maximum(wht, 0.0)))),
             float(np.mean((wht > 0.0) & np.isfinite(flux))),
             float(np.min(fwhm_log)),
@@ -562,7 +570,11 @@ def _stream_sky_autocorr(stamps: list[tuple[Float32s, Float32s]]) -> Floats:
         ok = sky & (w_i > 0.0) & np.isfinite(f_i)
         mos_f[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, f_i, 0.0)
         mos_w[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, w_i, 0.0)
-    return _floor_autocorr_psd(calibrate_sky_noise(mos_f, mos_w)[2].astype(np.float64))
+    # A smooth sky pedestal keeps the correlation high out to the crop edge. Without
+    # a Bartlett taper, the PSD floor would then shrink the kernel to white noise.
+    tri = 1.0 - np.abs(np.arange(-4, 5)) / 5.0
+    rk = calibrate_sky_noise(mos_f, mos_w)[2].astype(np.float64)
+    return _floor_autocorr_psd(rk * np.outer(tri, tri))
 
 
 def _measure_sky_autocorr(samples: list[Sample]) -> Floats:
@@ -598,7 +610,10 @@ def _rank_core_bands(sample: Sample) -> Ints:
 def _quick_e3c_max_scores(
     sample: dict[str, torch.Tensor], autocorr_9x9: Floats | None = None
 ) -> np.ndarray[Any, np.dtype[np.float32]]:
-    """Return peak (s_pt, s_arc, z_chi2, s_chrom) over the six best core bands."""
+    """Return peak (s_pt, s_arc, z_chi2, s_chrom) over the six best core bands.
+
+    Only `s_arc` searches the whole stamp, because lensed arcs can have wide radii.
+    """
     sel = _rank_core_bands(sample)
     if len(sel) == 0:
         return np.zeros(4, dtype=np.float32)
@@ -613,12 +628,13 @@ def _quick_e3c_max_scores(
     maps = whitened_localization_maps(
         flux, azimuthal_host_subtract(flux, wht), wht, ctx=ctx
     )
+    near = _radius_grid(STAMP_PX) <= E3C_TARGET_RADIUS_PX
     return np.array(
         [
-            float(np.max(np.abs(maps["s_pt"]))),
+            float(np.max(np.abs(maps["s_pt"][:, near]))),
             float(np.max(maps["s_arc"])),
-            float(np.max(maps["z_chi2"])),
-            float(np.max(np.abs(maps["s_chrom"]))),
+            float(np.max(maps["z_chi2"][:, near])),
+            float(np.max(np.abs(maps["s_chrom"][near]))),
         ],
         dtype=np.float32,
     )
@@ -847,7 +863,8 @@ def _extract_shard(
         return _empty_archive(models[0].cfg.embed_dim)
     dev = next(models[0].parameters()).device
     samples = [r[3] for r in rows]
-    fields = [r[0].rsplit("_", 1)[0] for r in rows]
+    # Gold recuts must be ranked against their parent field, not only each other.
+    fields = [r[0].rsplit("_", 1)[0].removesuffix("_gold") for r in rows]
     cov = [_sample_u_obs_and_phot(s) for s in samples]
     structure = [_sample_structure(s) for s in samples]
     chunks = [

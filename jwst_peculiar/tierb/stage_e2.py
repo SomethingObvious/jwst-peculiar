@@ -74,13 +74,45 @@ class SpecRecord:
     spec_id: str
 
 
+def _rebin_spectrum(  # noqa: PLR0917 The four arrays share one pixel grid.
+    lam: Float32s, flux: Float32s, ivar: Float32s, res_r: Float32s
+) -> tuple[Float32s, Float32s, Float32s, Float32s]:
+    """Rebin a spectrum by an integer factor to at most `MAX_SPEC_LEN` pixels."""
+    # Gratings have up to 4667 pixels, and truncation would drop their red lines.
+    k = -(-len(lam) // MAX_SPEC_LEN)
+    if k <= 1:
+        return lam, flux, ivar, res_r
+    pad = (0, -len(lam) % k)
+    ok = np.isfinite(flux) & np.isfinite(ivar) & (ivar > 0.0)
+    w = np.pad(np.where(ok, ivar, 0.0).astype(np.float64), pad).reshape(-1, k)
+    f = np.pad(np.where(ok, flux, 0.0).astype(np.float64), pad).reshape(-1, k)
+    w_b = w.sum(axis=1)
+    f_b = (w * f).sum(axis=1) / np.where(w_b > 0.0, w_b, 1.0)
+    lam_b, res_b = (
+        np.pad(a.astype(np.float64), pad, mode="edge").reshape(-1, k).mean(axis=1)
+        for a in (lam, res_r)
+    )
+    return (
+        lam_b.astype(np.float32),
+        f_b.astype(np.float32),
+        w_b.astype(np.float32),
+        res_b.astype(np.float32),
+    )
+
+
 def _parse_spec_npz(raw: bytes) -> SpecRecord:
     with np.load(io.BytesIO(raw), allow_pickle=False) as z:
+        lam, flux, ivar, res_r = _rebin_spectrum(
+            np.asarray(z["lam_um"], dtype=np.float32),
+            np.asarray(z["flux"], dtype=np.float32),
+            np.asarray(z["ivar"], dtype=np.float32),
+            np.asarray(z["res_r"], dtype=np.float32),
+        )
         return SpecRecord(
-            lam_um=np.asarray(z["lam_um"], dtype=np.float32)[:MAX_SPEC_LEN],
-            flux=np.asarray(z["flux"], dtype=np.float32)[:MAX_SPEC_LEN],
-            ivar=np.asarray(z["ivar"], dtype=np.float32)[:MAX_SPEC_LEN],
-            res_r=np.asarray(z["res_r"], dtype=np.float32)[:MAX_SPEC_LEN],
+            lam_um=lam,
+            flux=flux,
+            ivar=ivar,
+            res_r=res_r,
             ra_deg=float(z["ra_deg"]),
             dec_deg=float(z["dec_deg"]),
             sn50=float(z["sn50"]),

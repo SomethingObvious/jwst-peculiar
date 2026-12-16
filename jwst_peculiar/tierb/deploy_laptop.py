@@ -150,8 +150,27 @@ def _active_passes(cfg: LaptopDeployConfig) -> list[str]:
     return out
 
 
+def _guard_run_key(cfg: LaptopDeployConfig) -> None:
+    """Reject a work directory whose chunks cover different row ranges."""
+    # Markers record only a chunk index, so a new layout would silently skip rows.
+    want = json.dumps([cfg.n_objects, cfg.chunk_size])
+    key_path = cfg.work_dir / "run_key.json"
+    if not key_path.exists():
+        cfg.work_dir.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(want, encoding="utf-8")
+        return
+    got = key_path.read_text(encoding="utf-8")
+    if got != want:
+        msg = (
+            f"{cfg.work_dir} holds a run with [n_objects, chunk_size]={got}, not "
+            f"{want}. Use a new work directory."
+        )
+        raise ValueError(msg)
+
+
 def run_pipeline(cfg: LaptopDeployConfig, worker_map: dict[str, str]) -> dict[str, int]:
     """Dispatch configured PASS_NAMES workers chunk by chunk with `.done` markers."""
+    _guard_run_key(cfg)
     results: dict[str, int] = {}
     for pass_name in _active_passes(cfg):
         chunks = pending_chunks(cfg, pass_name)

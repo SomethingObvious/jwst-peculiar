@@ -68,6 +68,8 @@ CEILING_SED_AUC_MIN = 0.80
 CEILING_WHT_TOL = 1e-2
 CEILING_POS_COS_MIN = 0.95
 CEILING_PAIR_BITS_MIN = 4.0
+CEILING_EFF_RATIO_MIN = 0.50
+CEILING_RECALL_1PCT_MIN = 0.20
 ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
 VALID_STAGE0_GATES = frozenset({"0.1", "0.2", "0.3", "0.4", "0.5"})
 
@@ -949,6 +951,8 @@ def _ceiling_passes(ceil: dict[str, Any]) -> bool:
     inv = ceil.get("physics_invariants", {})
     sed = ceil.get("sed_class_aurocs", {})
     man = ceil.get("manifold_and_zhulong", {})
+    pt_c = ceil.get("point_transient_curve", [])
+    arc_c = ceil.get("einstein_arc_curve", [])
     sed_ok = bool(sed) and all(
         math.isfinite(float(v)) and float(v) >= CEILING_SED_AUC_MIN
         for v in sed.values()
@@ -965,7 +969,17 @@ def _ceiling_passes(ceil: dict[str, Any]) -> bool:
         and float(inv.get("tied_evt_constant_max", 1.0)) == 0.0
     )
     man_ok = float(man.get("zhulong_eb_pair_bits", 0.0)) > CEILING_PAIR_BITS_MIN
-    return sed_ok and ks_ok and inv_ok and man_ok
+    detect_ok = (
+        bool(pt_c)
+        and bool(arc_c)
+        and all(
+            float(c[-1].get("efficiency_ratio", 0.0)) >= CEILING_EFF_RATIO_MIN
+            and float(c[-1].get("measured_recall_at_1pct", 0.0))
+            >= CEILING_RECALL_1PCT_MIN
+            for c in (pt_c, arc_c)
+        )
+    )
+    return sed_ok and ks_ok and inv_ok and man_ok and detect_ok
 
 
 def run_stage0_gates(

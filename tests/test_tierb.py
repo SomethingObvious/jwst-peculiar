@@ -1278,3 +1278,88 @@ def test_sky_autocorr_taper_keeps_pixel_correlation() -> None:
     assert rk[4, 4] == pytest.approx(1.0)
     assert min(rk[4, 3], rk[4, 5], rk[3, 4], rk[5, 4]) > 0.4
     assert abs(rk[4, 8]) < 0.15
+
+
+def test_bright_smooth_sed_no_spurious_line_bf() -> None:
+    """P1-4: a smooth curved galaxy SED at S/N=100 must not produce
+    huge spurious [O III] or He II ln Bayes factors.
+    """
+    lam = np.array([0.9, 1.15, 1.5, 2.0, 2.77, 3.56, 4.10, 4.44])
+    dlam = np.array([0.19, 0.22, 0.32, 0.46, 0.67, 0.79, 0.44, 1.02])
+    log_r = np.log(lam / 2.0)
+    shape = np.exp(0.5 * log_r - 0.4 * log_r**2)
+    flux = 100.0 * shape / float(np.max(shape))
+    err = np.ones_like(flux)
+    bf = analytical_sed_bayes_factors(
+        flux[None, :], err[None, :], lam_um=lam, dlam_um=dlam
+    )
+    assert float(bf["oiii"][0]) < 20.0
+    assert float(bf["pop3_heii"][0]) < 20.0
+    # A z=6 LRD V-shape (break at 2.55 μm) at S/N~50 should still
+    # score positively against the null despite the curved templates.
+    rest = lam / 7.0
+    lrd_z6 = np.where(
+        rest < 0.3646,
+        (rest / 0.3646) ** (-0.3),
+        (rest / 0.3646) ** 2.2,
+    )
+    bf_lrd = analytical_sed_bayes_factors(
+        (lrd_z6 * 50.0)[None, :],
+        np.ones((1, 8)),
+        lam_um=lam,
+        dlam_um=dlam,
+    )
+    assert float(bf_lrd["lrd"][0]) > 2.0
+
+
+def test_nirspec_retrieval_invalid_query_returns_nan() -> None:
+    """P1-8: zero-norm and NaN query vectors must yield NaN OOD scores,
+    not 1.0 which would falsely rank as top anomalies.
+    """
+    rng = np.random.default_rng(99)
+    ref = rng.normal(0.0, 1.0, (20, 16))
+    query = np.zeros((3, 16))
+    query[2] = rng.normal(0.0, 1.0, 16)
+    query[1] = np.nan
+    _, _, ood = nonparametric_nirspec_retrieval(query, ref, k=5)
+    assert np.isnan(ood[0])
+    assert np.isnan(ood[1])
+    assert np.isfinite(ood[2])
+    _, _, ood_empty = nonparametric_nirspec_retrieval(query, np.empty((0, 16)), k=5)
+    assert np.all(np.isnan(ood_empty))
+
+
+def test_whitened_maps_non_psd_autocorr_no_crash() -> None:
+    """P1-8: a non-PSD 9x9 autocorrelation matrix must not raise
+    LinAlgError in the Toeplitz/correlation Cholesky factorisation.
+    """
+    rng = np.random.default_rng(42)
+    sky = rng.normal(0.0, 1.0, (1, 32, 32))
+    wht = np.ones((1, 32, 32))
+    rk = np.zeros((9, 9))
+    rk[4, 4] = 1.0
+    rk[4, 3] = rk[4, 5] = rk[3, 4] = rk[5, 4] = -0.6
+    maps = whitened_localization_maps(
+        sky,
+        np.zeros_like(sky),
+        wht,
+        ctx=LocalizationContext(autocorr_9x9=rk, fwhm_px=np.array([2.0])),
+    )
+    assert np.isfinite(maps["s_pt"]).all()
+    assert np.isfinite(maps["s_arc"]).all()
+
+
+def test_ceiling_gate_enforces_detectability() -> None:
+    """P1-7: _ceiling_passes must check efficiency_ratio and recall
+    at the highest SNR grid point.
+    """
+    ceil = evaluate_detectability_ceiling(
+        seed=42, snr_grid=(4.0, 5.0, 7.0), n_trials=40
+    )
+    gate = vars(cloud_mod)["_ceiling_passes"]
+    assert gate(ceil)
+    broken = dict(ceil)
+    broken["point_transient_curve"] = [
+        {"efficiency_ratio": 0.1, "measured_recall_at_1pct": 0.0}
+    ]
+    assert not gate(broken)

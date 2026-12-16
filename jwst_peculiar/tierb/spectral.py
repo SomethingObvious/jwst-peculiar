@@ -410,7 +410,7 @@ def _retrieve_chunk(
     top_s = sims[rows, part]
     order = np.argsort(-top_s, axis=1)
     sim_sorted = top_s[rows, order].astype(np.float64)
-    ood = np.where(q_ok, 1.0 - np.mean(sim_sorted, axis=1), 1.0)
+    ood = np.where(q_ok, 1.0 - np.mean(sim_sorted, axis=1), np.nan)
     return orig_idx[part[rows, order]].astype(np.intp), sim_sorted, ood
 
 
@@ -446,12 +446,12 @@ def nonparametric_nirspec_retrieval(
         return (
             np.empty((n_q, 0), dtype=np.intp),
             np.empty((n_q, 0), dtype=np.float64),
-            np.ones(n_q, dtype=np.float64),
+            np.full(n_q, np.nan, dtype=np.float64),
         )
     take = min(max(1, k), n_ref)
     out_idx = np.empty((n_q, take), dtype=np.intp)
     out_sim = np.empty((n_q, take), dtype=np.float64)
-    out_ood = np.ones(n_q, dtype=np.float64)
+    out_ood = np.full(n_q, np.nan, dtype=np.float64)
     step = max(1, batch_size)
     for start in range(0, n_q, step):
         stop = min(start + step, n_q)
@@ -534,10 +534,16 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         lam_rest_um=HEII_1640_REST_UM,
         z_grid=np.linspace(5.0, 15.0, 50),
     )
+    log_r = np.log(lam / 2.0)
     return {
-        "null": np.vstack([
-            np.power(lam / 2.0, beta) for beta in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)
-        ]),
+        "null": np.vstack(
+            [np.power(lam / 2.0, b) for b in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)]
+            + [
+                np.exp(b * log_r + g * log_r**2)
+                for b in (-0.5, 0.5, 1.2)
+                for g in (-0.8, -0.3, 0.3, 0.8)
+            ]
+        ),
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff) for t_eff in BD_TEFF_GRID_K
         ]),
@@ -705,7 +711,8 @@ def analytical_sed_bayes_factors(
     chunk_size: int = SED_CHUNK_SIZE,
 ) -> dict[str, Floats]:
     """Compute 0-CU vectorised analytical photometric SED log Bayes factors."""
-    f_arr, e_arr = np.asarray(flux, dtype=np.float64), np.asarray(err, dtype=np.float64)
+    f_arr = np.asarray(flux, dtype=np.float64)
+    e_arr = np.hypot(np.asarray(err, dtype=np.float64), 0.05 * np.abs(f_arr))
     bank = _sed_template_bank(
         np.asarray(lam_um, dtype=np.float64), np.asarray(dlam_um, dtype=np.float64)
     )

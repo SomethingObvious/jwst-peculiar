@@ -476,6 +476,22 @@ def _psd_from_autocorr(rk: Floats) -> Floats:
     return np.maximum(np.real(np.fft.rfft2(r_pad)), PREWHITEN_PSD_FLOOR)
 
 
+def _floor_autocorr_psd(rk: Floats) -> Floats:
+    """Shrink towards white noise until the PSD is positive definite."""
+    half = rk.shape[0] // 2
+    p = PREWHITEN_FFT_SIZE
+    pad = np.zeros((p, p), dtype=np.float64)
+    pad[: rk.shape[0], : rk.shape[1]] = rk
+    rolled = np.roll(pad, (-half, -half), axis=(0, 1))
+    psd_min = float(np.min(np.fft.fft2(rolled).real))
+    if psd_min >= PREWHITEN_PSD_FLOOR:
+        return rk
+    lam = (PREWHITEN_PSD_FLOOR - psd_min) / (1.0 - psd_min)
+    out = (1.0 - lam) * rk
+    out[half, half] += lam
+    return out
+
+
 def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, float]:
     w_arcs = np.stack(
         [_prewhiten_kernel(ak, psd) for ak in _arc_ridge_kernels()], axis=0
@@ -501,7 +517,9 @@ def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, floa
 def _cached_band_filters(
     rk_bytes: bytes, rk_shape: tuple[int, int], fwhm_q: float
 ) -> _BandFilterCache:
-    rk = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
+    rk = _floor_autocorr_psd(
+        np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
+    )
     psd = _psd_from_autocorr(rk)
     r_mat = _build_autocorr_matrix(rk, PREWHITEN_KERNEL_SIZE)
     pk = _gaussian_psf_kernel(fwhm_q)

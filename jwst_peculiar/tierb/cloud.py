@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import urllib.request
 
 import numpy as np
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 import torch
 
 from jwst_peculiar.tierb.backbone import (
@@ -33,6 +33,7 @@ from jwst_peculiar.tierb.backbone import (
     PackedBandInputs,
     apply_d4_transform,
     engine1_total_loss,
+    migrate_backbone_band_slots,
     unified_physical_rope_coords,
 )
 from jwst_peculiar.tierb.eval_ceiling import evaluate_detectability_ceiling
@@ -90,6 +91,9 @@ class TrainOptions:
     compile_trunk: bool = False
     ckpt_interval_s: float = CKPT_INTERVAL_SECONDS
     compact_ckpt: bool = False
+    band_drop_prob: float = 0.0
+    band_drop_weight: float = 0.25
+    init_weights: Path | None = None
 
 
 def _move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
@@ -608,8 +612,54 @@ def _apply_band_dropout(
     )
 
 
+_MIN_BANDS_FOR_DROP = 4
+
+
+def _apply_band_consistency_dropout(
+    packed: PackedBandInputs,
+    *,
+    drop_prob: float,
+) -> PackedBandInputs:
+    """Drop 1-2 bands per eligible sample, never below 3 valid bands."""
+    if drop_prob <= 0.0:
+        return packed
+    dev = packed.flux_ref.device
+    n = packed.flux_ref.shape[0]
+    counts = torch.zeros(packed.batch_size, device=dev, dtype=torch.long)
+    counts.scatter_add_(
+        0,
+        packed.batch_idx,
+        torch.ones(n, device=dev, dtype=torch.long),
+    )
+    coin = torch.rand(packed.batch_size, device=dev)
+    keep = torch.ones(n, device=dev, dtype=torch.bool)
+    for b in range(packed.batch_size):
+        bc = int(counts[b].item())
+        if bc < _MIN_BANDS_FOR_DROP or float(coin[b]) >= drop_prob:
+            continue
+        max_drop = min(2, bc - 3)
+        n_drop = int(torch.randint(1, max_drop + 1, ()).item())
+        idx = torch.nonzero(packed.batch_idx == b, as_tuple=False).flatten()
+        perm = torch.randperm(len(idx), device=dev)[:n_drop]
+        keep[idx[perm]] = False
+    if bool(keep.all()):
+        return packed
+    return PackedBandInputs(
+        flux_ref=packed.flux_ref[keep],
+        wht_cal=packed.wht_cal[keep],
+        m_opt=packed.m_opt[keep],
+        batch_idx=packed.batch_idx[keep],
+        stream_id=packed.stream_id[keep],
+        band_slot=packed.band_slot[keep],
+        batch_size=packed.batch_size,
+    )
+
+
 def _dense_patch_health(
-    t_tok: torch.Tensor, pad_valid: torch.Tensor
+    t_tok: torch.Tensor,
+    pad_valid: torch.Tensor,
+    *,
+    num_band_tokens: int = NUM_BAND_TOKENS,
 ) -> dict[str, float]:
     """Compute Gate G5 effective rank (r_eff) and patch-to-CLS cosine (p2c)."""
     n_spatial = 3 * NUM_SPATIAL_STREAM
@@ -624,24 +674,32 @@ def _dense_patch_health(
         p = sv.square()
         p = p / p.sum().clamp_min(1e-12)
         r_eff = float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
-        # CLS leads the control tokens, which follow the spatial and band tokens.
-        cls_t = tok[:, n_spatial + NUM_BAND_TOKENS].unsqueeze(1)
+        cls_t = tok[:, n_spatial + num_band_tokens].unsqueeze(1)
         cls_n = torch.nn.functional.normalize(cls_t, dim=-1)
         pat_n = torch.nn.functional.normalize(patches, dim=-1)
         cos = (pat_n * cls_n).sum(dim=-1)[mask]
         return {"r_eff": r_eff, "p2c": float(cos.mean())}
 
 
-def _forward_engine1_loss(
+def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs and consistency locals.
     student: JWSTFoundationBackbone,
     teacher: JWSTFoundationBackbone,
     packed: PackedBandInputs,
     *,
     device: torch.device,
     record_health: bool = False,
+    band_drop_prob: float = 0.0,
+    band_drop_weight: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
+    nbt = student.cfg.num_band_tokens
     sp_mask = _sample_jepa_spatial_mask(packed, device)
-    s_packed = _apply_band_dropout(packed) if student.training else packed
+    if band_drop_prob > 0.0 and student.training:
+        s_packed = _apply_band_consistency_dropout(
+            packed,
+            drop_prob=band_drop_prob,
+        )
+    else:
+        s_packed = _apply_band_dropout(packed) if student.training else packed
     tgt_stream, tgt_idx = _select_recon_stream(packed)
     with torch.amp.autocast(
         device_type=device.type,
@@ -658,7 +716,11 @@ def _forward_engine1_loss(
         u_pred = student.decoder.decode_band(
             student.decoder.encode_tokens(
                 s_tok,
-                unified_physical_rope_coords(device, torch.float32),
+                unified_physical_rope_coords(
+                    device,
+                    torch.float32,
+                    num_band_tokens=nbt,
+                ),
                 pad_valid=pad_valid,
             ),
             packed.m_opt[tgt_idx],
@@ -677,10 +739,29 @@ def _forward_engine1_loss(
             ),
             pad_valid=pad_valid,
             s_pred=student.predict_jepa(s_tok, sp_mask, pad_valid),
+            num_band_tokens=nbt,
         )
     out_stats: dict[str, Any] = dict(raw_stats)
+    if band_drop_prob > 0.0 and student.training:
+        cls_idx = 3 * NUM_SPATIAL_STREAM + nbt
+        z_s = s_tok[:, cls_idx].float()
+        z_t = t_tok[:, cls_idx].detach().float()
+        cos = torch.nn.functional.cosine_similarity(
+            z_s,
+            z_t,
+            dim=-1,
+        )
+        cons = (1.0 - cos).mean()
+        loss = loss + band_drop_weight * cons
+        out_stats["band_cons"] = cons.detach()
     if record_health:
-        out_stats.update(_dense_patch_health(t_tok, pad_valid))
+        out_stats.update(
+            _dense_patch_health(
+                t_tok,
+                pad_valid,
+                num_band_tokens=nbt,
+            )
+        )
     return loss, out_stats
 
 
@@ -719,6 +800,8 @@ def _train_one_step(
             packed,
             device=device,
             record_health=(micro == accum - 1 and (step == 0 or (step + 1) % 500 == 0)),
+            band_drop_prob=opts.band_drop_prob,
+            band_drop_weight=opts.band_drop_weight,
         )
         (loss / float(accum)).backward()  # type: ignore[no-untyped-call]
         loss_acc = loss_acc + loss.detach().float() / float(accum)
@@ -824,13 +907,36 @@ def _log_train_step(
     sys.stdout.flush()
 
 
-def _init_training_state(
+def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
+    """Load EMA or student weights from a safetensors or pt checkpoint."""
+    if path.suffix == ".safetensors":
+        return {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in load_file(str(path)).items()
+        }
+    raw: dict[str, Any] = torch.load(
+        path,
+        map_location="cpu",
+        weights_only=True,
+    )
+    if "ema_shadow" in raw:
+        shadow: Any = raw["ema_shadow"]
+        if isinstance(shadow, dict) and "shadow" in shadow:
+            shadow = shadow["shadow"]
+        raw = shadow
+    elif "student" in raw:
+        raw = raw["student"]
+    return {k: v.float() if v.is_floating_point() else v for k, v in raw.items()}
+
+
+def _init_training_state(  # noqa: PLR0913 Init-weights is keyword-only.
     preset: str,
     *,
     work_dir: Path,
     lr: float,
     device: torch.device,
     grad_checkpointing: bool = False,
+    init_weights: Path | None = None,
 ) -> _TrainState:
     _configure_cuda_tf32(device)
     cfg = replace(BACKBONE_PRESETS[preset], grad_checkpointing=grad_checkpointing)
@@ -853,6 +959,13 @@ def _init_training_state(
         start_step = int(st["step"])
         ema_state = st.get("ema_shadow")
         del st
+    elif init_weights is not None:
+        student.load_state_dict(
+            migrate_backbone_band_slots(
+                _load_init_weights(init_weights),
+                cfg,
+            )
+        )
     ema = FP32MasterEMA(student, decay=0.9998)
     if ema_state is not None:
         ema.load_state_dict(ema_state)
@@ -1103,6 +1216,7 @@ def train_steps(
             lr=opts.lr,
             device=device,
             grad_checkpointing=opts.grad_checkpointing,
+            init_weights=opts.init_weights,
         )
         if opts.compile_trunk and device.type == "cuda":
             state.student.compile_blocks()
@@ -1175,6 +1289,9 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--compile-trunk", action="store_true")
     parser.add_argument("--ckpt-interval-min", type=float, default=35.0)
     parser.add_argument("--compact-ckpt", action="store_true")
+    parser.add_argument("--band-drop-prob", type=float, default=0.0)
+    parser.add_argument("--band-drop-weight", type=float, default=0.25)
+    parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--unassign", action="store_true")
     return parser.parse_args(argv)
 
@@ -1214,6 +1331,9 @@ def main(argv: list[str] | None = None) -> int:
             compile_trunk=args.compile_trunk,
             ckpt_interval_s=max(60.0, float(args.ckpt_interval_min) * 60.0),
             compact_ckpt=bool(args.compact_ckpt),
+            band_drop_prob=args.band_drop_prob,
+            band_drop_weight=args.band_drop_weight,
+            init_weights=args.init_weights,
         )
         out = train_steps(
             preset=args.preset,

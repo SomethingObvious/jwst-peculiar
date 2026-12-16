@@ -40,6 +40,7 @@ from jwst_peculiar.tierb.backbone import (
     PackedBandInputs,
     apply_d4_transform,
     engine1_total_loss,
+    migrate_backbone_band_slots,
     sigreg_loss,
     unified_physical_rope_coords,
 )
@@ -908,6 +909,108 @@ def test_wavelength_band_slots_are_unique() -> None:
     assert sorted(slots.values()) == list(range(34))
     lam = [BAND_REGISTRY[b].lam_um for b in sorted(slots, key=slots.__getitem__)]
     assert lam == sorted(lam)
+
+
+def test_36_slot_band_map_zero_collisions() -> None:
+    slots = wavelength_band_slot_map(num_slots=36)
+    assert len(slots) == 34
+    assert len(set(slots.values())) == 34
+    assert all(0 <= s < 36 for s in slots.values())
+    lam = [BAND_REGISTRY[b].lam_um for b in sorted(slots, key=slots.__getitem__)]
+    assert lam == sorted(lam)
+
+
+def test_migrate_24_to_36_slot_backbone() -> None:
+    torch.manual_seed(0)
+    src = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    migrated = migrate_backbone_band_slots(
+        src.state_dict(),
+        BACKBONE_PRESETS["tiny_36"],
+    )
+    dst = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny_36"])
+    dst.load_state_dict(migrated)
+    packed = PackedBandInputs(
+        flux_ref=torch.randn(6, 64, 64),
+        wht_cal=torch.ones(6, 64, 64),
+        m_opt=torch.from_numpy(
+            np.stack(
+                [
+                    band_optical_meta(
+                        "f115w",
+                        pix_arcsec=0.03,
+                        sigma_med=0.5,
+                        is_wide=False,
+                    ),
+                ]
+                * 6
+            )
+        ),
+        batch_idx=torch.tensor([0, 0, 0, 1, 1, 1]),
+        stream_id=torch.tensor([0, 1, 2, 0, 1, 2]),
+        band_slot=torch.tensor([0, 10, 25, 5, 30, 35]),
+        batch_size=2,
+    )
+    cls_emb, _ = dst(packed)
+    assert cls_emb.shape == (2, 64)
+    assert torch.isfinite(cls_emb).all()
+
+
+def test_band_drop_consistency_training(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    packed = PackedBandInputs(
+        flux_ref=torch.randn(10, 64, 64),
+        wht_cal=torch.ones(10, 64, 64),
+        m_opt=torch.from_numpy(
+            np.stack(
+                [
+                    band_optical_meta(
+                        "f115w",
+                        pix_arcsec=0.03,
+                        sigma_med=0.5,
+                        is_wide=False,
+                    ),
+                ]
+                * 10
+            )
+        ),
+        batch_idx=torch.tensor([0, 0, 0, 0, 0, 1, 1, 1, 1, 1]),
+        stream_id=torch.tensor([0, 0, 1, 1, 2, 0, 0, 1, 1, 2]),
+        band_slot=torch.tensor([0, 1, 2, 3, 4, 0, 1, 2, 3, 4]),
+        batch_size=2,
+    )
+    tr = train_steps(
+        preset="tiny",
+        work_dir=tmp_path / "bd",
+        max_steps=1,
+        unassign=False,
+        options=TrainOptions(
+            batch_iter=iter([packed]),
+            device=torch.device("cpu"),
+            band_drop_prob=0.5,
+            band_drop_weight=0.25,
+        ),
+    )
+    assert math.isfinite(float(tr["last_loss"]))
+    dropout_fn = vars(cloud_mod)["_apply_band_consistency_dropout"]
+    floor_packed = PackedBandInputs(
+        flux_ref=torch.randn(7, 64, 64),
+        wht_cal=torch.ones(7, 64, 64),
+        m_opt=torch.randn(7, 6),
+        batch_idx=torch.tensor([0, 0, 0, 0, 1, 1, 1]),
+        stream_id=torch.zeros(7, dtype=torch.long),
+        band_slot=torch.arange(7),
+        batch_size=2,
+    )
+    for _ in range(50):
+        result = dropout_fn(floor_packed, drop_prob=1.0)
+        counts = torch.zeros(2, dtype=torch.long)
+        counts.scatter_add_(
+            0,
+            result.batch_idx,
+            torch.ones_like(result.batch_idx),
+        )
+        assert int(counts[0]) >= 3
+        assert int(counts[1]) == 3
 
 
 def test_assert_blind_disjoint_measures_separation() -> None:

@@ -763,15 +763,17 @@ def _run_backbone(
 def _embed_view(models: Models, packed: PackedBandInputs) -> dict[str, torch.Tensor]:
     """Embed one orientation, with keys that match `ExtractedArchive` fields."""
     toks, layers, pad_valid, z_spec = _run_backbone(models, packed)
+    nbt = models[0].cfg.num_band_tokens
+    cls_idx = 3 * NUM_SPATIAL_STREAM + nbt
     core = toks[:, : NUM_CORE_STREAMS * NUM_SPATIAL_STREAM].reshape(
         packed.batch_size, NUM_CORE_STREAMS, NUM_SPATIAL_STREAM, -1
     )
     peak, z_patch = _patch_outliers(core, _active_core_patches(packed))
-    band = slice(CLS_IDX - NUM_BAND_TOKENS, CLS_IDX)
+    band = slice(cls_idx - nbt, cls_idx)
     band_ok = pad_valid[:, band].float().unsqueeze(-1)
-    unit_cls = [F.normalize(h[:, CLS_IDX].float(), dim=-1) for h in layers]
+    unit_cls = [F.normalize(h[:, cls_idx].float(), dim=-1) for h in layers]
     return {
-        "z_cls": toks[:, CLS_IDX].float(),
+        "z_cls": toks[:, cls_idx].float(),
         "z_spec": z_spec,
         "z_layers": torch.stack(unit_cls).mean(dim=0),
         "z_band": (toks[:, band].float() * band_ok).sum(dim=1)

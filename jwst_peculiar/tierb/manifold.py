@@ -38,11 +38,12 @@ PAIR_MAX_POIS_P = 1e-5
 MIN_PAIR_ACTIVE = 2
 TOP_PAIR_COUNT = 3
 CONE_EXCLUSION_ARCSEC = 300.0
-NUISANCE_DIM = 13
+NUISANCE_DIM = 11
 ENERGY_ZERO_TOL = 1e-12
 SCALE_ZERO_TOL = 1e-6
 MIN_CLEAN_NORM_RATIO = 1e-2
 MIN_EARLY_STOP_TRAIN = 20
+MIN_SED_COVERAGE = 0.5
 DEFAULT_DEAD_STEPS = 1000
 DEFAULT_COV_CHUNK = 4096
 
@@ -726,6 +727,78 @@ def _robust_tension_scores(
     return np.asarray((resid - med) / mad, dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class _TensionModel:
+    """Hold one fitted MLP with its input and target standardisation."""
+
+    mlp: Any
+    x_mu: Floats
+    x_sd: Floats
+    y_mu: Floats
+    y_sd: Floats
+
+    def predict(self, x: Floats) -> Floats:
+        """Predict photometry in the original target units."""
+        pred = np.asarray(
+            self.mlp.predict((x - self.x_mu) / self.x_sd), dtype=np.float64
+        )
+        pred_2d = pred[:, None] if pred.ndim == 1 else pred
+        return np.asarray(pred_2d * self.y_sd + self.y_mu, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class _TensionCalibration:
+    """Hold the reference residual scales that make query scores out of sample."""
+
+    model: _TensionModel
+    cols: Ints
+    res_med: Floats
+    res_scale: Floats
+    norm_med: float
+    norm_mad: float
+
+
+def _rms_seen(resid: Floats) -> Floats:
+    """Average squared residuals over finite bins only, with NaN where none exist."""
+    seen = np.isfinite(resid)
+    cnt = np.sum(seen, axis=1)
+    sq = np.sum(np.where(seen, resid, 0.0) ** 2, axis=1)
+    return np.where(cnt > 0, np.sqrt(sq / np.maximum(cnt, 1)), np.nan)
+
+
+def _column_matrix(x: npt.NDArray[np.floating[Any]]) -> Floats:
+    arr = np.asarray(x, dtype=np.float64)
+    return arr[:, None] if arr.ndim == 1 else arr
+
+
+def _complete_sed_subset(sed2: Floats) -> tuple[Ints, Bools]:
+    """Return well-covered photometry bins and the rows that are complete in them."""
+    seen = np.isfinite(sed2)
+    cols = np.flatnonzero(np.sum(seen, axis=0) >= MIN_SED_COVERAGE * len(sed2))
+    rows = np.all(seen[:, cols], axis=1) & (len(cols) > 0)
+    return np.asarray(cols, dtype=np.intp), np.asarray(rows, dtype=np.bool_)
+
+
+def _calibrate_tension(
+    model: _TensionModel, diff: Floats, cols: Ints
+) -> _TensionCalibration:
+    res_med = np.median(diff, axis=0)
+    res_scale = np.maximum(
+        1.4826 * np.median(np.abs(diff - res_med), axis=0), SCALE_ZERO_TOL
+    )
+    norms = _rms_seen((diff - res_med) / res_scale)
+    norm_med = float(np.median(norms))
+    norm_mad = 1.4826 * float(np.median(np.abs(norms - norm_med)))
+    return _TensionCalibration(
+        model=model,
+        cols=cols,
+        res_med=res_med,
+        res_scale=res_scale,
+        norm_med=norm_med,
+        norm_mad=max(norm_mad, SCALE_ZERO_TOL),
+    )
+
+
 class NonCircularTensionMLP:
     """Predict measured photometry from achromatic morphology with a 5-fold OOF MLP."""
 
@@ -733,8 +806,9 @@ class NonCircularTensionMLP:
         self.n_splits = n_splits
         self.seed = seed
         self.oof_predict_r2: float = 0.0
+        self._calib: _TensionCalibration | None = None
 
-    def _fit_fold_predict(self, x_tr: Floats, y_tr: Floats, x_va: Floats) -> Floats:
+    def _fit_model(self, x_tr: Floats, y_tr: Floats) -> _TensionModel:
         x_mu = np.mean(x_tr, axis=0)
         x_sd = np.maximum(np.std(x_tr, axis=0), SCALE_ZERO_TOL)
         y_mu = np.mean(y_tr, axis=0)
@@ -747,9 +821,75 @@ class NonCircularTensionMLP:
             early_stopping=len(x_tr) >= MIN_EARLY_STOP_TRAIN,
             random_state=self.seed,
         ).fit((x_tr - x_mu) / x_sd, target)
-        pred = np.asarray(mlp.predict((x_va - x_mu) / x_sd), dtype=np.float64)
-        pred_2d = pred[:, None] if pred.ndim == 1 else pred
-        return np.asarray(pred_2d * y_sd + y_mu, dtype=np.float64)
+        return _TensionModel(mlp=mlp, x_mu=x_mu, x_sd=x_sd, y_mu=y_mu, y_sd=y_sd)
+
+    def _oof_residuals(
+        self, m_feat: Floats, sed2: Floats, groups: npt.NDArray[Any] | None
+    ) -> Floats:
+        splits = _make_oof_splits(
+            m_feat, sed2, n_splits=self.n_splits, seed=self.seed, groups=groups
+        )
+        oof_pred = np.zeros_like(sed2)
+        for tr, va in splits:
+            oof_pred[va] = self._fit_model(m_feat[tr], sed2[tr]).predict(m_feat[va])
+        ss_res = float(np.sum((sed2 - oof_pred) ** 2))
+        ss_tot = max(
+            float(np.sum((sed2 - np.mean(sed2, axis=0)) ** 2)), ENERGY_ZERO_TOL
+        )
+        self.oof_predict_r2 = max(0.0, 1.0 - ss_res / ss_tot)
+        return np.asarray(sed2 - oof_pred, dtype=np.float64)
+
+    def fit(
+        self,
+        m_achromatic: npt.NDArray[np.floating[Any]],
+        sed_measured: npt.NDArray[np.floating[Any]],
+        *,
+        groups: npt.NDArray[Any] | None = None,
+    ) -> NonCircularTensionMLP:
+        """Fit on reference rows only, where a NaN photometry bin means unobserved.
+
+        Bins measured in under half of the reference rows are dropped, and the
+        residual scales come from out-of-fold predictions so that `score` is not
+        calibrated on residuals the network has already memorised.
+
+        Returns:
+            The fitted model.
+
+        Raises:
+            ValueError: If fewer than `n_splits` rows have complete photometry.
+        """
+        sed2 = _column_matrix(sed_measured)
+        cols, rows = _complete_sed_subset(sed2)
+        n_fit = int(np.sum(rows))
+        if n_fit < self.n_splits:
+            msg = f"Only {n_fit} complete rows for {self.n_splits} tension folds."
+            raise ValueError(msg)
+        x_fit = np.asarray(m_achromatic, dtype=np.float64)[rows]
+        y_fit = sed2[rows][:, cols]
+        grp = None if groups is None else np.asarray(groups)[rows]
+        if grp is not None and len(np.unique(grp)) < 2:  # noqa: PLR2004 GroupKFold needs at least 2 groups.
+            grp = None
+        diff = self._oof_residuals(x_fit, y_fit, grp)
+        self._calib = _calibrate_tension(self._fit_model(x_fit, y_fit), diff, cols)
+        return self
+
+    def score(
+        self,
+        m_achromatic: npt.NDArray[np.floating[Any]],
+        sed_measured: npt.NDArray[np.floating[Any]],
+    ) -> Floats:
+        """Score unseen rows in reference MAD units, with 0 for no usable photometry."""
+        cal = self._calib
+        if cal is None:
+            msg = "NonCircularTensionMLP must be fitted before calling score()."
+            raise RuntimeError(msg)
+        ma = np.asarray(m_achromatic, dtype=np.float64)
+        sed2 = _column_matrix(sed_measured)
+        if len(ma) == 0:
+            return np.zeros(0, dtype=np.float64)
+        diff = sed2[:, cal.cols] - cal.model.predict(ma)
+        norms = _rms_seen((diff - cal.res_med) / cal.res_scale)
+        return np.nan_to_num((norms - cal.norm_med) / cal.norm_mad, nan=0.0)
 
     def fit_score(
         self,
@@ -762,25 +902,15 @@ class NonCircularTensionMLP:
     ) -> Floats:
         """Predict OOF measured photometry strictly from achromatic morphology."""
         ma = np.asarray(m_achromatic, dtype=np.float64)
-        sed = np.asarray(sed_measured, dtype=np.float64)
-        sed2 = sed[:, None] if sed.ndim == 1 else sed
+        sed2 = _column_matrix(sed_measured)
         m_feat = (
             np.hstack([ma, np.asarray(shape_feats, dtype=np.float64)])
             if shape_feats is not None
             else ma
         )
-        splits = _make_oof_splits(
-            m_feat, sed2, n_splits=self.n_splits, seed=self.seed, groups=groups
+        return _robust_tension_scores(
+            self._oof_residuals(m_feat, sed2, groups), sed2, sed_err
         )
-        oof_pred = np.zeros_like(sed2)
-        for tr, va in splits:
-            oof_pred[va] = self._fit_fold_predict(m_feat[tr], sed2[tr], m_feat[va])
-        ss_res = float(np.sum((sed2 - oof_pred) ** 2))
-        ss_tot = max(
-            float(np.sum((sed2 - np.mean(sed2, axis=0)) ** 2)), ENERGY_ZERO_TOL
-        )
-        self.oof_predict_r2 = max(0.0, 1.0 - ss_res / ss_tot)
-        return _robust_tension_scores(sed2 - oof_pred, sed2, sed_err)
 
 
 def artifact_gated_disagreement(

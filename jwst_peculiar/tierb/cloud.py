@@ -26,6 +26,8 @@ import torch
 
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
+    NUM_BAND_TOKENS,
+    NUM_SPATIAL_STREAM,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
@@ -607,21 +609,22 @@ def _apply_band_dropout(
 def _dense_patch_health(
     t_tok: torch.Tensor, pad_valid: torch.Tensor
 ) -> dict[str, float]:
-    """Compute Gate G5 effective rank (r_eff) and patch-to-mean cosine (p2c)."""
+    """Compute Gate G5 effective rank (r_eff) and patch-to-CLS cosine (p2c)."""
+    n_spatial = 3 * NUM_SPATIAL_STREAM
     with torch.no_grad():
         tok = t_tok.detach().float()
-        cls_t = tok[:, 0]
-        patches = tok[:, 1:]
-        mask = pad_valid[:, 1:]
+        patches = tok[:, :n_spatial]
+        mask = pad_valid[:, :n_spatial]
         flat = patches[mask]
         if flat.shape[0] < 4:  # noqa: PLR2004 SVD rank requires at least 4 patches.
             return {"r_eff": 0.0, "p2c": 0.0}
-        centered = flat - flat.mean(dim=0, keepdim=True)
-        sv = torch.linalg.svdvals(centered)
+        sv = torch.linalg.svdvals(flat - flat.mean(dim=0, keepdim=True))
         p = sv.square()
         p = p / p.sum().clamp_min(1e-12)
         r_eff = float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
-        cls_n = torch.nn.functional.normalize(cls_t, dim=-1).unsqueeze(1)
+        # CLS leads the control tokens, which follow the spatial and band tokens.
+        cls_t = tok[:, n_spatial + NUM_BAND_TOKENS].unsqueeze(1)
+        cls_n = torch.nn.functional.normalize(cls_t, dim=-1)
         pat_n = torch.nn.functional.normalize(patches, dim=-1)
         cos = (pat_n * cls_n).sum(dim=-1)[mask]
         return {"r_eff": r_eff, "p2c": float(cos.mean())}

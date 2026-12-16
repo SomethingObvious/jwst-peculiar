@@ -7,6 +7,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
+import itertools
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import urllib.request
 from astropy.io import fits
 import numpy as np
 from scipy.ndimage import maximum_filter
+from scipy.spatial import cKDTree
 import torch
 
 from jwst_peculiar.config import arcsec_per_pixel, sky_wcs, to_mjy_sr
@@ -31,6 +33,7 @@ from jwst_peculiar.tierb.backbone import (
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import (
     BAND_REGISTRY,
+    BLIND_LOCKOUT_ARCSEC,
     ResampleSpec,
     SplitManifest,
     band_optical_meta,
@@ -39,6 +42,7 @@ from jwst_peculiar.tierb.harmonize import (
     constrained_dedup,
     pack_sanitized_pair,
     resample_affine_area,
+    sky_xyz,
     unpack_sanitized_pair,
 )
 
@@ -58,6 +62,8 @@ STREAM_WIDE_PIX = 0.09
 STAMP_SIZE = 64
 DEFAULT_SAMPLES_PER_SHARD = 512
 MIN_CUTOUT_VALID_FRAC = 0.25
+MAX_SHARD_LANES = 4
+SHUFFLE_BUFFER_SAMPLES = 2048
 # Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) are never written to
 # train shards.
 DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
@@ -76,9 +82,55 @@ _MOSAIC_RE = re.compile(
 _PHOT_RE = re.compile(
     r"^(?P<field>.+?)-grizli-v(?P<ver>\d+\.\d+)(?:-fix)?_phot(?P<ap>_apcorr)?\.fits$"
 )
+# Harvested 24-slot shards and their checkpoints store these slots, so the map stays
+# fixed even though its modulo puts some MIRI bands on NIRCam slots.
 _BAND_SLOT_MAP: dict[str, int] = {
     name: idx % NUM_BAND_TOKENS for idx, name in enumerate(sorted(BAND_REGISTRY))
 }
+
+
+def wavelength_band_slot_map(num_slots: int = NUM_BAND_TOKENS) -> dict[str, int]:
+    """Map bands to unique slots in wavelength order, omitting any that do not fit.
+
+    Every registered band needs `num_slots >= len(BAND_REGISTRY)`. The default of 24
+    covers NIRCam exactly, so a MIRI lookup raises `KeyError` instead of sharing a slot.
+
+    Returns:
+        The slot index of each band that fits.
+    """
+    ordered = sorted(BAND_REGISTRY, key=lambda name: (BAND_REGISTRY[name].lam_um, name))
+    return {name: slot for slot, name in enumerate(ordered[: max(0, num_slots)])}
+
+
+def assert_blind_disjoint(  # noqa: PLR0917 Two coordinate pairs read in order.
+    ref_ra: Floats,
+    ref_dec: Floats,
+    blind_ra: Floats,
+    blind_dec: Floats,
+    min_arcsec: float = BLIND_LOCKOUT_ARCSEC,
+) -> float:
+    """Verify that every reference object lies beyond `min_arcsec` of the blind set.
+
+    Returns:
+        The minimum separation in arcsec, or infinity when either set is empty.
+
+    Raises:
+        ValueError: If a reference object is within `min_arcsec` of a blind object.
+    """
+    if len(ref_ra) == 0 or len(blind_ra) == 0:
+        return math.inf
+    chords, _ = cKDTree(sky_xyz(blind_ra, blind_dec)).query(sky_xyz(ref_ra, ref_dec))
+    sep = np.degrees(2.0 * np.arcsin(np.minimum(0.5 * chords, 1.0))) * 3600.0
+    worst = int(np.argmin(sep))
+    min_sep = float(sep[worst])
+    if min_sep <= min_arcsec:
+        msg = (
+            f"{int(np.sum(sep <= min_arcsec))} reference objects lie within "
+            f"{min_arcsec} arcsec of the blind set. The closest is at "
+            f"({ref_ra[worst]:.6f}, {ref_dec[worst]:.6f}), {min_sep:.3f} arcsec away."
+        )
+        raise ValueError(msg)
+    return min_sep
 
 
 @dataclass(frozen=True)
@@ -633,12 +685,13 @@ def collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
 
 
 def _iter_tar_samples(
-    tar_path: Path, rng: np.random.Generator
+    tar_path: Path, rng: np.random.Generator, *, shuffle: bool = True
 ) -> Iterator[dict[str, torch.Tensor]]:
     try:
         with tarfile.open(tar_path, "r") as tf:
             members = [m for m in tf.getmembers() if m.name.endswith(".npz")]
-            rng.shuffle(members)
+            if shuffle:
+                rng.shuffle(members)
             for member in members:
                 extracted = tf.extractfile(member)
                 if extracted is not None:
@@ -656,35 +709,88 @@ def _pop_random_batch(
         rng.choice(len(buf), size=batch_size, replace=False).tolist(), reverse=True
     )
     batch = [buf.pop(i) for i in pick]
-    return collate_packed(batch)
+    return collate_packed(batch[::-1])
 
 
-def iter_packed_shard_batches(
+def _iter_lane_samples(
+    shard_pairs: list[tuple[str, str]],
+    *,
+    fifo_dir: Path,
+    rng: np.random.Generator,
+    shuffle: bool,
+) -> Iterator[dict[str, torch.Tensor]]:
+    # The streamer deletes a shard once the next one is requested, so each lane needs
+    # its own streamer to keep several shards open together.
+    for tar_path in stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=1):
+        yield from _iter_tar_samples(tar_path, rng, shuffle=shuffle)
+
+
+def _iter_epoch_samples(
+    shard_pairs: list[tuple[str, str]],
+    *,
+    fifo_dir: Path,
+    rng: np.random.Generator,
+    shuffle: bool,
+) -> Iterator[dict[str, torch.Tensor]]:
+    n_lanes = min(MAX_SHARD_LANES, len(shard_pairs)) if shuffle else 1
+    lanes = [
+        _iter_lane_samples(
+            shard_pairs[k::n_lanes], fifo_dir=fifo_dir, rng=rng, shuffle=shuffle
+        )
+        for k in range(n_lanes)
+    ]
+    while lanes:
+        for lane in tuple(lanes):
+            sample = next(lane, None)
+            if sample is None:
+                lanes.remove(lane)
+            else:
+                yield sample
+
+
+def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-only.
     manifest_path: Path,
     *,
     fifo_dir: Path,
     batch_size: int = 8,
     split: str = "train",
     seed: int = 42,
+    shuffle: bool = True,
 ) -> Iterator[PackedBandInputs]:
-    """Stream real FP24+BF16 `.tar` shards via FIFO with shuffled reservoir batching."""
+    """Stream `.tar` shards endlessly, mixing up to 4 at once when `shuffle` is set.
+
+    The buffer empties at the end of each epoch, so a small split starts without
+    filling all 2,048 places. D4 augmentation stays random when `shuffle` is off.
+
+    Yields:
+        Packed batches of `batch_size` samples.
+
+    Raises:
+        RuntimeError: If a full pass over the split yields no readable sample.
+    """
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     urls: list[str] = list(manifest.get(split, []))
     if not urls:
         return
     rng = np.random.default_rng(seed)
-    target_buf = batch_size if len(urls) == 1 else max(batch_size * 4, 256)
-    epoch = 0
+    target_buf = max(batch_size * 4, SHUFFLE_BUFFER_SAMPLES) if shuffle else batch_size
     buf: list[dict[str, torch.Tensor]] = []
-    while True:
-        order = rng.permutation(len(urls)).tolist()
-        shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order]
-        epoch += 1
-        for tar_path in stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=4):
-            for sample in _iter_tar_samples(tar_path, rng):
-                buf.append(sample)
-                if len(buf) >= target_buf:
-                    yield _pop_random_batch(buf, batch_size, rng)
+    for epoch in itertools.count():
+        order = rng.permutation(len(urls)) if shuffle else np.arange(len(urls))
+        shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order.tolist()]
+        n_seen = 0
+        for sample in _iter_epoch_samples(
+            shard_pairs, fifo_dir=fifo_dir, rng=rng, shuffle=shuffle
+        ):
+            n_seen += 1
+            buf.append(sample)
+            if len(buf) >= target_buf:
+                yield _pop_random_batch(buf, batch_size, rng)
+        if n_seen == 0:
+            msg = f"No readable samples in {len(urls)} {split} shards: {manifest_path}"
+            raise RuntimeError(msg)
+        while len(buf) >= batch_size:
+            yield _pop_random_batch(buf, batch_size, rng)
 
 
 def write_shard_manifest(out_dir: Path, shard_map: dict[str, list[str]]) -> Path:

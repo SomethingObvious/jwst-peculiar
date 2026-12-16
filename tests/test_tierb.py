@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
+import json
 import math
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from astropy.io import fits
 import numpy as np
@@ -22,9 +24,15 @@ from jwst_peculiar.native_fits import (
 )
 from jwst_peculiar.rank import Objects
 from jwst_peculiar.rank import fit as fit_label_model
+from jwst_peculiar.tierb import cloud as cloud_mod
+from jwst_peculiar.tierb import harvest as harvest_mod
+from jwst_peculiar.tierb import stage_e2, stage_e34
 from jwst_peculiar.tierb.autopilot import AutopilotConfig, run_autopilot
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
+    NUM_BAND_TOKENS,
+    NUM_SPATIAL_STREAM,
+    TOTAL_TOKENS,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
@@ -66,9 +74,11 @@ from jwst_peculiar.tierb.harmonize import (
 )
 from jwst_peculiar.tierb.harvest import (
     HarvestConfig,
+    assert_blind_disjoint,
     harvest_local_mosaics_to_shards,
     iter_packed_shard_batches,
     parse_dja_v7_index,
+    wavelength_band_slot_map,
     write_shard_manifest,
 )
 from jwst_peculiar.tierb.manifold import (
@@ -847,3 +857,286 @@ def test_stage_e34_cpu(tmp_path: Path) -> None:
         arch, arch, nirspec_gallery_path=None, work_dir=tmp_path / "e4", sae_steps=2
     )
     assert rep["n_blind"] == len(arch.sample_ids)
+
+
+def test_dense_patch_health_reads_cls_after_band_tokens() -> None:
+    health = vars(cloud_mod)["_dense_patch_health"]
+    n_spatial = 3 * NUM_SPATIAL_STREAM
+    cls_idx = n_spatial + NUM_BAND_TOKENS
+    gen = torch.Generator().manual_seed(0)
+    tok = torch.randn((4, TOTAL_TOKENS, 32), generator=gen)
+    pad_valid = torch.ones(tok.shape[:2], dtype=torch.bool)
+    collapsed = tok.clone()
+    collapsed[:, :n_spatial] = tok[:, :n_spatial, :1] * tok[0, 0]
+    assert health(tok, pad_valid)["r_eff"] > 25.0
+    assert health(collapsed, pad_valid)["r_eff"] < 1.01
+
+    axis = torch.nn.functional.normalize(tok[0, 0], dim=0)
+    aligned = axis + 0.01 * tok
+    aligned[:, 0] = -50.0 * axis
+    aligned[:, cls_idx] = axis
+    base = health(aligned, pad_valid)
+    # The outlier is 1 of 192 patches, so it can move the mean cosine by 2 / 192.
+    assert base["p2c"] > 0.98
+    aligned[:, n_spatial:cls_idx] = -axis
+    assert health(aligned, pad_valid) == base
+    aligned[:, cls_idx] = -axis
+    assert health(aligned, pad_valid)["p2c"] == pytest.approx(-base["p2c"])
+
+
+def test_wavelength_band_slots_are_unique() -> None:
+    slots = wavelength_band_slot_map(len(BAND_REGISTRY))
+    assert set(slots) == set(BAND_REGISTRY)
+    assert sorted(slots.values()) == list(range(34))
+    lam = [BAND_REGISTRY[b].lam_um for b in sorted(slots, key=slots.__getitem__)]
+    assert lam == sorted(lam)
+
+
+def test_assert_blind_disjoint_measures_separation() -> None:
+    blind = (np.array([150.0, 151.0]), np.array([2.0, 2.0]))
+    ref_ra = np.array([150.0, 152.0])
+    with pytest.raises(ValueError, match=r"1 reference objects .* 59\.000 arcsec"):
+        assert_blind_disjoint(ref_ra, np.array([2.0 + 59.0 / 3600.0, 2.0]), *blind)
+    sep = assert_blind_disjoint(ref_ra, np.array([2.0 + 61.5 / 3600.0, 2.0]), *blind)
+    assert sep == pytest.approx(61.5, abs=1e-6)
+
+
+def _packed_sample(tag: int, *, size: int) -> bytes:
+    rng = np.random.default_rng(tag)
+    bands = []
+    for slot, band in enumerate(("f115w", "f444w")):
+        blob = pack_sanitized_pair(
+            rng.normal(0.0, 1.0, (size, size)), np.full((size, size), 4.0)
+        )
+        meta = band_optical_meta(band, pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
+        bands.append({
+            "packed": np.frombuffer(blob, dtype=np.uint8),
+            "stream_id": slot,
+            "band_slot": slot,
+            "m_opt": np.concatenate([[float(tag)], meta[1:]]),
+        })
+    raw = vars(harvest_mod)["_serialize_sample_npz"](
+        f"s{tag}", ra=150.0, dec=2.0, bands=bands
+    )
+    return cast("bytes", raw)
+
+
+def test_shard_batches_interleave_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A buffer smaller than one shard means that only open lanes can mix the shards.
+    monkeypatch.setattr(harvest_mod, "SHUFFLE_BUFFER_SAMPLES", 1)
+    urls = vars(harvest_mod)["_write_tar_shards"](
+        [(f"s{i:02d}", _packed_sample(i, size=8)) for i in range(64)],
+        out_dir=tmp_path / "train",
+        prefix="mix",
+        samples_per_shard=32,
+    )
+    assert len(urls) == 2
+    manifest_p = write_shard_manifest(tmp_path, {"train": urls, "val": []})
+
+    def _epoch_tags(*, shuffle: bool) -> list[list[int]]:
+        batches = iter_packed_shard_batches(
+            manifest_p, fifo_dir=tmp_path / "fifo", batch_size=8, shuffle=shuffle
+        )
+        return [b.m_opt[::2, 0].int().tolist() for b in itertools.islice(batches, 8)]
+
+    mixed = _epoch_tags(shuffle=True)
+    assert {tag // 32 for tag in mixed[0]} == {0, 1}
+    assert sorted(itertools.chain(*mixed)) == list(range(64))
+    assert list(itertools.chain(*_epoch_tags(shuffle=False))) == list(range(64))
+
+
+def test_frozen_backbone_prefers_ema_and_rejects_missing_trunk(tmp_path: Path) -> None:
+    load = vars(stage_e2)["_load_frozen_backbone"]
+    student = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
+    ema = FP32MasterEMA(student)
+    with torch.no_grad():
+        for param in student.parameters():
+            param.add_(1.0)
+    ckpt = tmp_path / "ckpt.pt"
+    torch.save({"student": student.state_dict(), "ema_shadow": ema.state_dict()}, ckpt)
+    model = load("tiny", ckpt, torch.device("cpu"))
+    assert all(torch.equal(p, ema.shadow[n]) for n, p in model.named_parameters())
+    assert not any(p.requires_grad for p in model.parameters())
+
+    heads = ("decoder.", "jepa_predictor.")
+    trunk = {k: v for k, v in ema.shadow.items() if not k.startswith(heads)}
+    torch.save({"ema_shadow": {"shadow": trunk}}, ckpt)
+    load("tiny", ckpt, torch.device("cpu"))
+    dropped = next(k for k in trunk if k.startswith("blocks."))
+    del trunk[dropped]
+    torch.save({"ema_shadow": {"shadow": trunk}}, ckpt)
+    with pytest.raises(RuntimeError, match=f"lacks 1 tiny weights, such as {dropped}"):
+        load("tiny", ckpt, torch.device("cpu"))
+
+
+def test_align_readout_holds_out_whole_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(3)
+    # Each of the 12 sources has two spectra 0.04 arcsec apart.
+    records = [
+        stage_e2.SpecRecord(
+            lam_um=np.linspace(0.7, 5.0, 32, dtype=np.float32),
+            flux=rng.normal(0.0, 1.0, 32).astype(np.float32),
+            ivar=np.ones(32, dtype=np.float32),
+            res_r=np.full(32, 100.0, dtype=np.float32),
+            ra_deg=60.0 + (i // 2) * 1e-2,
+            dec_deg=10.0 + (i % 2) * 1e-5,
+            sn50=5.0,
+            z_spec=2.0,
+            grade=3,
+            spec_id=f"s{i}",
+        )
+        for i in range(24)
+    ]
+    pick_fn, recall_fn = (
+        vars(stage_e2)[name] for name in ("_pick_unique_sources", "_source_recall")
+    )
+    trained: list[int] = []
+    held_out: list[int] = []
+
+    def _spy_pick(data: Any, gen: np.random.Generator) -> Any:  # noqa: ANN401 Private type.
+        pick = pick_fn(data, gen)
+        trained.extend(data.source[pick].tolist())
+        return pick
+
+    def _spy_recall(*args: Any) -> Any:  # noqa: ANN401 Forwards unchanged arguments.
+        held_out.extend(args[2].tolist())
+        return recall_fn(*args)
+
+    monkeypatch.setattr(stage_e2, "_pick_unique_sources", _spy_pick)
+    monkeypatch.setattr(stage_e2, "_source_recall", _spy_recall)
+    _, stats = stage_e2.align_frozen_readout(
+        JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"]),
+        OmniSpectraEncoder(SPECTRAL_PRESETS["tiny"]),
+        pairs=[(_packed_sample(i, size=64), i) for i in range(24)],
+        records=records,
+        steps=2,
+    )
+    recalls = [stats[f"val_recall_at_{k}"] for k in (1, 5, 10)]
+    assert all(0.0 <= r <= 1.0 for r in recalls)
+    assert recalls == sorted(recalls)
+    assert (stats["train_sources"], stats["val_sources"]) == (10.0, 2.0)
+    assert len(held_out) == 4
+    assert len(trained) == 2 * len(set(trained)) == 20
+    assert set(trained).isdisjoint(held_out)
+
+
+def test_spike_anisotropy_separates_trails_from_point_sources() -> None:
+    spike_fn = vars(stage_e34)["_spike_anisotropy"]
+    gy, gx = np.mgrid[:64, :64] - 31.5
+    wht = np.ones((2, 64, 64))
+    for seed in range(5):
+        sky = np.random.default_rng(seed).normal(0.0, 1.0, (2, 64, 64))
+        # A sigma of 0.85 pixels gives a FWHM of 2.0 pixels.
+        star = sky + 200.0 * np.exp(-(gx**2 + gy**2) / (2.0 * 0.85**2))
+        assert spike_fn(star, wht, 2.0) < 0.15
+        for angle, offset in ((0.0, 0.0), (0.6, 0.0), (2.1, 9.0)):
+            dist = gy * math.cos(angle) - gx * math.sin(angle) - offset
+            trail = 15.0 * np.exp(-(dist**2) / (2.0 * 1.2**2))
+            assert spike_fn(star + trail, wht, 2.0) >= 0.50
+
+
+def _blind_archive(n: int, *, seed: int) -> stage_e34.ExtractedArchive:
+    rng = np.random.default_rng(seed)
+    return stage_e34.ExtractedArchive(
+        sample_ids=[f"b{i}" for i in range(n)],
+        field_names=["cosmos"] * n,
+        ra_deg=np.linspace(150.0, 150.0 + (n - 1) * 1e-2, n),
+        dec_deg=np.full(n, 2.0),
+        z_cls=rng.normal(0.0, 1.0, (n, 16)).astype(np.float32),
+        z_spec=np.zeros((n, 16), dtype=np.float32),
+        u_obs=np.zeros((n, 11)),
+        e3c_scores=np.zeros((n, 4), dtype=np.float32),
+        phot_vec=np.zeros((n, 3), dtype=np.float32),
+    )
+
+
+def test_chunked_steering_matches_and_downweights_softly() -> None:
+    torch.manual_seed(4)
+    cpu = torch.device("cpu")
+    steer_fn = vars(stage_e34)["_steer_and_score_batched"]
+    sae = BatchTopKSAE(in_dim=16, dict_size=64, top_k=8, aux_k=16).eval()
+    arch = _blind_archive(23, seed=5)
+    # The first 3 rows lie along one decoder atom, which is marked as an artefact.
+    arch.z_cls[:3] = 10.0 * sae.dec.weight[:, 7].detach().numpy()
+    art = torch.tensor([7])
+    chunked = steer_fn(sae, arch.z_cls, art, dev=cpu, batch_size=5)
+    whole = sae.steer_and_score(torch.from_numpy(arch.z_cls), art)
+    for name, value in vars(whole).items():
+        torch.testing.assert_close(getattr(chunked, name), value, rtol=1e-5, atol=1e-5)
+    assert chunked.quarantine[:3].all()
+
+    def _combined(steered: object) -> Any:  # noqa: ANN401 The score type is private.
+        steer = vars(stage_e34)["_SteeredArchives"](
+            sae=sae,
+            sae_loss=0.0,
+            art_latents=art,
+            ref=steered,
+            blind=steered,
+            z_ref=arch.z_cls,
+            z_blind=arch.z_cls,
+        )
+        components = np.random.default_rng(6).uniform(0.0, 5.0, (7, 23))
+        return vars(stage_e34)["_assemble_scores"](arch, steer, components).combined
+
+    clean = _combined(steer_fn(sae, arch.z_cls, art[:0], dev=cpu))
+    flagged = _combined(chunked)
+    assert np.all(flagged > 0.0)
+    assert np.all(flagged[:3] < clean[:3])
+    assert np.allclose(flagged, clean * (1.0 - 0.5 * chunked.rho_art.numpy()))
+
+
+def test_tension_mlp_scores_blind_rows_out_of_sample() -> None:
+    rng = np.random.default_rng(8)
+    mix = rng.normal(0.0, 1.0, (4, 3))
+    m_ref, m_blind = rng.normal(0.0, 1.0, (200, 4)), rng.normal(0.0, 1.0, (12, 4))
+    sed_ref = m_ref @ mix + rng.normal(0.0, 0.1, (200, 3))
+    sed_blind = m_blind @ mix
+    sed_ref[:5, 1] = np.nan
+    sed_blind[0] += 30.0
+    sed_blind[1, 2] = np.nan
+    sed_blind[2] = np.nan
+    model = NonCircularTensionMLP(n_splits=3, seed=1)
+    with pytest.raises(RuntimeError, match="must be fitted"):
+        model.score(m_blind, sed_blind)
+    model.fit(m_ref, sed_ref, groups=np.arange(200) % 6)
+    scores = model.score(m_blind, sed_blind)
+    assert scores.shape == (12,)
+    assert np.isfinite(scores).all()
+    assert int(np.argmax(scores)) == 0
+    assert scores[2] == 0.0
+    # Scores use reference scales only, so the other blind rows cannot change them.
+    assert np.allclose(model.score(m_blind[:1], sed_blind[:1]), scores[:1])
+
+
+def test_unmatched_targets_are_reported_missing(tmp_path: Path) -> None:
+    arch = _blind_archive(10, seed=0)
+    ranks = np.arange(1, 11, dtype=np.intp)
+    quarantine = np.arange(10) == 1
+    match_fn = vars(stage_e34)["_match_known_targets"]
+    name, ra, dec = stage_e34.KNOWN_BLIND_TARGETS[0]
+    known = match_fn(np.array([ra]), np.array([dec]), ranks[:1])
+    assert set(known) == {t[0] for t in stage_e34.KNOWN_BLIND_TARGETS}
+    assert known.pop(name)["status"] == "ranked"
+    assert {row["status"] for row in known.values()} == {"missing"}
+    empty = match_fn(np.empty(0), np.empty(0), ranks[:0])
+    assert {row["status"] for row in empty.values()} == {"missing"}
+
+    gold_p = tmp_path / "gold.json"
+    gold_p.write_text(
+        json.dumps([
+            {"name": "hit", "ra_deg": 150.0, "dec_deg": 2.0, "category": "lrd"},
+            {"name": "art", "ra_deg": 150.01, "dec_deg": 2.0, "category": "lrd"},
+            {"name": "gone", "ra_deg": 10.0, "dec_deg": -5.0, "category": "lrd"},
+        ]),
+        encoding="utf-8",
+    )
+    gold = vars(stage_e34)["_score_gold_catalog"](
+        gold_p, arch, ranks=ranks, quarantine=quarantine
+    )
+    status = {key: row["status"] for key, row in gold["targets"].items()}
+    assert status == {"hit": "ranked", "art": "flagged", "gone": "missing"}
+    assert gold["targets"]["gone"]["rank"] is None
+    assert gold["overall"]["n_targets"] == 3
+    assert gold["overall"]["n_matched"] == 2

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 from typing import Any, cast
 
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 import torch
 from torch import nn
@@ -39,6 +43,19 @@ MATCH_RADIUS_ARCSEC = 0.35
 MASK_DROP_PROB = 0.35
 GRADE_HIGH = 3
 MIN_CONTRASTIVE_ROWS = 2
+ALIGN_BATCH_SIZE = 128
+ALIGN_LR = 3e-4
+FROZEN_MICRO_BATCH = 32
+MIN_PAIRS_FOR_VAL = 20
+VAL_SOURCE_FRACTION = 0.10
+RECALL_KS = (1, 5, 10)
+# Engine 4 averages its query embeddings over the same 4 rotations.
+NUM_ROTATIONS = 4
+# Engine 1 pretraining heads that no readout layer depends on.
+UNUSED_BACKBONE_PREFIXES = ("decoder.", "jepa_predictor.")
+
+Float32s = np.ndarray[Any, np.dtype[np.float32]]
+Ints = np.ndarray[Any, np.dtype[np.intp]]
 
 
 @dataclass(frozen=True)
@@ -121,6 +138,14 @@ def collate_spec_batch(
     )
 
 
+def _autocast(dev: torch.device) -> torch.amp.autocast:
+    return torch.amp.autocast(
+        device_type=dev.type,
+        dtype=torch.bfloat16,
+        enabled=dev.type == "cuda" and bool(torch.cuda.is_bf16_supported()),
+    )
+
+
 def _mask_ivar_view(ivar: torch.Tensor, drop_prob: float) -> torch.Tensor:
     keep = torch.rand_like(ivar) >= drop_prob
     row_ok = (keep & (ivar > 0.0)).any(dim=1, keepdim=True)
@@ -136,11 +161,8 @@ def _pretrain_step(
 ) -> float:
     log_temp, bias, opt = head
     flux, ivar, lam, res_r = collate_spec_batch(batch, dev)
-    use_bf16 = dev.type == "cuda" and bool(torch.cuda.is_bf16_supported())
     opt.zero_grad(set_to_none=True)
-    with torch.amp.autocast(
-        device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16
-    ):
+    with _autocast(dev):
         z_a = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         z_b = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         loss = ipsw_siglip_loss(z_a, z_b, log_temp=log_temp, bias=bias)
@@ -267,54 +289,169 @@ def _move_packed_e2(packed: PackedBandInputs, dev: torch.device) -> PackedBandIn
     )
 
 
-def _align_forward(
-    models: tuple[
-        JWSTFoundationBackbone, OmniSpectraEncoder, FrozenInlineSpectralReadout
-    ],
-    batch_data: tuple[list[dict[str, torch.Tensor]], list[SpecRecord]],
-    dev: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    backbone, omni, readout = models
-    packed = _move_packed_e2(collate_packed(batch_data[0]), dev)
-    sp = collate_spec_batch(batch_data[1], dev)
-    weights = torch.tensor(
-        [2.0 if s.grade >= GRADE_HIGH else 1.0 for s in batch_data[1]], device=dev
+@dataclass(frozen=True)
+class _AlignSet:
+    raws: list[bytes]
+    z_spec: torch.Tensor
+    weights: torch.Tensor
+    source: Ints
+    train_idx: Ints
+
+
+def _sky_source_labels(records: list[SpecRecord]) -> Ints:
+    xyz = sky_xyz(
+        np.array([r.ra_deg for r in records], dtype=np.float64),
+        np.array([r.dec_deg for r in records], dtype=np.float64),
     )
-    with torch.no_grad():
-        _, r_dict, pad_valid = backbone.forward_tokens(
-            packed, spatial_mask=None, return_readouts=True
+    links = cKDTree(xyz).query_pairs(
+        r=chord_from_arcsec(MATCH_RADIUS_ARCSEC), output_type="ndarray"
+    )
+    graph = coo_matrix(
+        (np.ones(len(links), dtype=np.float64), (links[:, 0], links[:, 1])),
+        shape=(len(records), len(records)),
+    )
+    _, labels = connected_components(graph, directed=False)
+    return np.asarray(labels, dtype=np.intp)
+
+
+def _split_by_source(source: Ints, rng: np.random.Generator) -> tuple[Ints, Ints]:
+    """Split pair rows into train and validation sets that share no sky source."""
+    groups = rng.permutation(np.unique(source))
+    n_val = min(
+        max(MIN_CONTRASTIVE_ROWS, round(VAL_SOURCE_FRACTION * len(groups))),
+        len(groups) - MIN_CONTRASTIVE_ROWS,
+    )
+    if len(source) < MIN_PAIRS_FOR_VAL or n_val < MIN_CONTRASTIVE_ROWS:
+        return np.arange(len(source), dtype=np.intp), np.empty(0, dtype=np.intp)
+    is_val = np.isin(source, groups[:n_val])
+    return np.flatnonzero(~is_val), np.flatnonzero(is_val)
+
+
+def _pick_unique_sources(data: _AlignSet, rng: np.random.Generator) -> Ints:
+    # SigLIP treats every off-diagonal pair as a negative, so a repeated source would
+    # push an object away from its own spectrum.
+    perm = rng.permutation(data.train_idx)
+    _, first = np.unique(data.source[perm], return_index=True)
+    size = min(ALIGN_BATCH_SIZE, len(first))
+    return np.asarray(perm[rng.choice(first, size=size, replace=False)], dtype=np.intp)
+
+
+@torch.no_grad()
+def _frozen_layer_tokens(
+    backbone: JWSTFoundationBackbone, samples: list[dict[str, torch.Tensor]]
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    dev = next(backbone.parameters()).device
+    chunks: list[list[torch.Tensor]] = []
+    pads: list[torch.Tensor] = []
+    for start in range(0, len(samples), FROZEN_MICRO_BATCH):
+        packed = _move_packed_e2(
+            collate_packed(samples[start : start + FROZEN_MICRO_BATCH]), dev
         )
-    z_img = readout([r_dict[k] for k in backbone.cfg.readout_layers], pad_valid)
-    z_spec = omni(sp[0], sp[1], lam_um=sp[2], res_r=sp[3])
-    return z_img, z_spec, weights
+        with _autocast(dev):
+            _, r_dict, pad_valid = backbone.forward_tokens(
+                packed, spatial_mask=None, return_readouts=True
+            )
+        chunks.append([r_dict[k] for k in backbone.cfg.readout_layers])
+        pads.append(pad_valid)
+    return [torch.cat(layer) for layer in zip(*chunks, strict=True)], torch.cat(pads)
 
 
 def _align_step(
-    models: tuple[
-        JWSTFoundationBackbone, OmniSpectraEncoder, FrozenInlineSpectralReadout
-    ],
-    opt_state: tuple[nn.Parameter, nn.Parameter, torch.optim.Optimizer],
+    readout: FrozenInlineSpectralReadout,
+    head: tuple[nn.Parameter, nn.Parameter, torch.optim.Optimizer],
     *,
-    batch_data: tuple[list[dict[str, torch.Tensor]], list[SpecRecord]],
-    dev: torch.device,
+    frozen: tuple[list[torch.Tensor], torch.Tensor],
+    targets: tuple[torch.Tensor, torch.Tensor],
 ) -> float:
-    log_temp, bias, opt = opt_state
+    log_temp, bias, opt = head
+    z_spec, weights = targets
     opt.zero_grad(set_to_none=True)
-    with torch.amp.autocast(
-        device_type=dev.type,
-        dtype=torch.bfloat16,
-        enabled=(dev.type == "cuda" and bool(torch.cuda.is_bf16_supported())),
-    ):
-        z_img, z_spec, weights = _align_forward(models, batch_data, dev)
+    with _autocast(z_spec.device):
         loss = ipsw_siglip_loss(
-            z_img, z_spec, sample_weights=weights, log_temp=log_temp, bias=bias
+            readout(*frozen),
+            z_spec,
+            sample_weights=weights,
+            log_temp=log_temp,
+            bias=bias,
         )
     loss.backward()  # type: ignore[no-untyped-call]
-    torch.nn.utils.clip_grad_norm_(
-        [*models[2].parameters(), *models[1].parameters()], 1.0
-    )
+    torch.nn.utils.clip_grad_norm_(readout.parameters(), 1.0)
     opt.step()
     return float(loss.detach())
+
+
+def _fit_readout(
+    backbone: JWSTFoundationBackbone,
+    readout: FrozenInlineSpectralReadout,
+    data: _AlignSet,
+    *,
+    steps: int,
+    rng: np.random.Generator,
+) -> float:
+    dev = data.z_spec.device
+    log_temp = nn.Parameter(torch.tensor(SIGLIP_INIT_LOG_TEMP, device=dev))
+    bias = nn.Parameter(torch.tensor(SIGLIP_INIT_BIAS, device=dev))
+    opt = torch.optim.AdamW(
+        [*readout.parameters(), log_temp, bias], lr=ALIGN_LR, weight_decay=0.02
+    )
+    last_loss = 0.0
+    for step in range(steps):
+        lr_val = scheduled_lr(step, steps, ALIGN_LR)
+        for grp in opt.param_groups:
+            grp["lr"] = lr_val
+        pick = _pick_unique_sources(data, rng)
+        samples = [
+            unpack_sample_dict(data.raws[int(i)], d4_k=int(rng.integers(0, 8)))
+            for i in pick
+        ]
+        rows = torch.from_numpy(pick).to(dev)
+        last_loss = _align_step(
+            readout,
+            (log_temp, bias, opt),
+            frozen=_frozen_layer_tokens(backbone, samples),
+            targets=(data.z_spec[rows], data.weights[rows]),
+        )
+        if (step + 1) in {1, steps} or (step + 1) % 100 == 0:
+            sys.stdout.write(
+                f"[e2b] step={step + 1}/{steps} batch={len(pick)} "
+                f"loss={last_loss:.4f} lr={lr_val:.2e}\n"
+            )
+            sys.stdout.flush()
+    return last_loss
+
+
+def _source_recall(z_img: Float32s, z_spec: Float32s, source: Ints) -> dict[str, float]:
+    """Compute image-to-spectrum recall@k, ranking each source by its best spectrum."""
+    groups, own = np.unique(source, return_inverse=True)
+    best = np.full((len(groups), len(own)), -np.inf, dtype=np.float32)
+    np.maximum.at(best, own, z_spec @ z_img.T)
+    # Ties and NaN count against the query, so collapsed embeddings cannot score well.
+    rank = np.sum(~(best < best[own, np.arange(len(own))]), axis=0) - 1
+    return {f"val_recall_at_{k}": float(np.mean(rank < k)) for k in RECALL_KS}
+
+
+@torch.no_grad()
+def encode_image_readouts(
+    backbone: JWSTFoundationBackbone,
+    readout: FrozenInlineSpectralReadout,
+    raws: list[bytes],
+) -> Float32s:
+    """Encode packed cutouts into unit-normalised, rotation-averaged embeddings."""
+    out_dim = cast("nn.Linear", readout.head[-1]).out_features
+    chunks: list[Float32s] = [np.zeros((0, out_dim), dtype=np.float32)]
+    for start in range(0, len(raws), FROZEN_MICRO_BATCH):
+        sub = raws[start : start + FROZEN_MICRO_BATCH]
+        views = [
+            readout(
+                *_frozen_layer_tokens(
+                    backbone, [unpack_sample_dict(raw, d4_k=k) for raw in sub]
+                )
+            )
+            for k in range(NUM_ROTATIONS)
+        ]
+        z = nn.functional.normalize(torch.stack(views).float().mean(dim=0), dim=-1)
+        chunks.append(np.asarray(z.cpu().numpy(), dtype=np.float32))
+    return np.concatenate(chunks, axis=0)
 
 
 def align_frozen_readout(
@@ -325,7 +462,12 @@ def align_frozen_readout(
     records: list[SpecRecord],
     steps: int = 800,
 ) -> tuple[FrozenInlineSpectralReadout, dict[str, float]]:
-    """Train the 100% frozen Engine 1 inline spectral readout with IPSW SigLIP."""
+    """Train only the readout, against frozen Engine 1 tokens and frozen spectra.
+
+    Returns:
+        The readout and its statistics, including source-disjoint validation recall.
+        Recall is NaN when there are too few pairs or sources to hold any out.
+    """
     dev = next(backbone.parameters()).device
     backbone.eval().requires_grad_(requires_grad=False)
     readout = FrozenInlineSpectralReadout(
@@ -333,37 +475,38 @@ def align_frozen_readout(
         out_dim=omni.cfg.out_dim,
         num_layers=len(backbone.cfg.readout_layers),
     ).to(dev)
-    if len(pairs) < MIN_CONTRASTIVE_ROWS:
-        return readout, {"pairs": float(len(pairs)), "last_loss": 0.0}
-    log_temp = nn.Parameter(torch.tensor(SIGLIP_INIT_LOG_TEMP, device=dev))
-    bias = nn.Parameter(torch.tensor(SIGLIP_INIT_BIAS, device=dev))
-    opt = torch.optim.AdamW(
-        [
-            {"params": readout.parameters(), "lr": 3e-4},
-            {"params": omni.parameters(), "lr": 1e-4},
-            {"params": [log_temp, bias], "lr": 3e-4},
-        ],
-        weight_decay=0.02,
+    stats: dict[str, float] = dict.fromkeys(
+        ("last_loss", "train_sources", "val_sources"), 0.0
     )
+    stats["pairs"] = float(len(pairs))
+    stats.update({f"val_recall_at_{k}": float("nan") for k in RECALL_KS})
+    if len(pairs) < MIN_CONTRASTIVE_ROWS:
+        return readout, stats
     rng = np.random.default_rng(7)
-    last_loss = 0.0
-    for step in range(steps):
-        pick = rng.choice(len(pairs), size=min(32, len(pairs)), replace=False)
-        img_s = [
-            unpack_sample_dict(pairs[int(i)][0], d4_k=int(rng.integers(0, 8)))
-            for i in pick
-        ]
-        spec_s = [records[pairs[int(i)][1]] for i in pick]
-        last_loss = _align_step(
-            (backbone, omni, readout),
-            (log_temp, bias, opt),
-            batch_data=(img_s, spec_s),
-            dev=dev,
+    matched = [records[j] for _, j in pairs]
+    source = _sky_source_labels(matched)
+    train_idx, val_idx = _split_by_source(source, rng)
+    stats["train_sources"] = float(len(np.unique(source[train_idx])))
+    stats["val_sources"] = float(len(np.unique(source[val_idx])))
+    if stats["train_sources"] < MIN_CONTRASTIVE_ROWS:
+        return readout, stats
+    z_spec = encode_nirspec_gallery(omni, matched)
+    data = _AlignSet(
+        raws=[raw for raw, _ in pairs],
+        z_spec=torch.from_numpy(z_spec).to(dev),
+        weights=torch.tensor(
+            [2.0 if r.grade >= GRADE_HIGH else 1.0 for r in matched], device=dev
+        ),
+        source=source,
+        train_idx=train_idx,
+    )
+    stats["last_loss"] = _fit_readout(backbone, readout, data, steps=steps, rng=rng)
+    if len(val_idx) > 0:
+        z_val = encode_image_readouts(
+            backbone, readout, [data.raws[int(i)] for i in val_idx]
         )
-        if (step + 1) in {1, steps} or (step + 1) % 100 == 0:
-            sys.stdout.write(f"[e2b] step={step + 1}/{steps} loss={last_loss:.4f}\n")
-            sys.stdout.flush()
-    return readout, {"pairs": float(len(pairs)), "last_loss": last_loss}
+        stats.update(_source_recall(z_val, z_spec[val_idx], source[val_idx]))
+    return readout, stats
 
 
 @torch.no_grad()
@@ -386,6 +529,34 @@ def encode_nirspec_gallery(
     )
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _git_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607 The git executable is on PATH.
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return proc.stdout.strip()
+
+
+def _select_backbone_state(ckpt: dict[str, Any]) -> dict[str, torch.Tensor]:
+    # Engine 1 evaluates and exports its EMA teacher, so the raw student comes last.
+    for key in ("ema_shadow", "ema", "teacher", "student"):
+        state = ckpt.get(key)
+        if isinstance(state, dict):
+            return cast("dict[str, torch.Tensor]", state.get("shadow", state))
+    return ckpt
+
+
 def _load_frozen_backbone(
     preset: str, ckpt_path: Path, dev: torch.device
 ) -> JWSTFoundationBackbone:
@@ -393,35 +564,52 @@ def _load_frozen_backbone(
     if ckpt_path.suffix == ".safetensors":
         from safetensors.torch import load_file  # noqa: PLC0415 Import is optional.
 
-        model.load_state_dict(load_file(str(ckpt_path), device="cpu"), strict=False)
+        state = load_file(str(ckpt_path), device="cpu")
     else:
-        st = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        sd = cast("dict[str, torch.Tensor]", st.get("student", st))
-        model.load_state_dict(sd, strict=False)
+        state = _select_backbone_state(
+            torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        )
+    missing = [
+        key
+        for key in model.load_state_dict(state, strict=False).missing_keys
+        if not key.startswith(UNUSED_BACKBONE_PREFIXES)
+    ]
+    if missing:
+        msg = f"{ckpt_path} lacks {len(missing)} {preset} weights, such as {missing[0]}"
+        raise RuntimeError(msg)
     return model.eval().requires_grad_(requires_grad=False)
+
+
+def _build_gallery(
+    omni: OmniSpectraEncoder, records: list[SpecRecord], z_img_ref: Float32s
+) -> dict[str, Any]:
+    """Build the gallery from grade 3 spectra, or from all spectra if none exist."""
+    high = [r for r in records if r.grade >= GRADE_HIGH]
+    rows = high or records
+    return {
+        "z_spec": encode_nirspec_gallery(omni, rows),
+        "z_img_ref": z_img_ref,
+        "ra_deg": np.array([r.ra_deg for r in rows], dtype=np.float64),
+        "dec_deg": np.array([r.dec_deg for r in rows], dtype=np.float64),
+        "sn50": np.array([r.sn50 for r in rows], dtype=np.float32),
+        "z_spec_val": np.array([r.z_spec for r in rows], dtype=np.float32),
+        "grade": np.array([r.grade for r in rows], dtype=np.int32),
+        "spec_id": np.array([r.spec_id for r in rows]),
+        "gallery_grade_filtered": bool(high),
+    }
 
 
 def _save_and_upload_e2(
     work_dir: Path,
     payload: dict[str, Any],
     *,
-    records: list[SpecRecord],
-    z_gal: np.ndarray[Any, np.dtype[np.float32]],
+    gallery: dict[str, Any],
     hf_repo: str | None,
 ) -> None:
     ckpt_dst = work_dir / "engine2_omni_readout.pt"
     gal_dst = work_dir / "nirspec_gallery.npz"
     torch.save(payload, ckpt_dst)
-    np.savez_compressed(
-        gal_dst,
-        z_spec=z_gal,
-        ra_deg=np.array([r.ra_deg for r in records], dtype=np.float64),
-        dec_deg=np.array([r.dec_deg for r in records], dtype=np.float64),
-        sn50=np.array([r.sn50 for r in records], dtype=np.float32),
-        z_spec_val=np.array([r.z_spec for r in records], dtype=np.float32),
-        grade=np.array([r.grade for r in records], dtype=np.int32),
-        spec_id=np.array([r.spec_id for r in records]),
-    )
+    np.savez_compressed(gal_dst, **gallery)
     if hf_repo:
         from huggingface_hub import HfApi  # noqa: PLC0415 huggingface_hub is optional.
 
@@ -454,6 +642,19 @@ def _parse_e2_args(argv: list[str] | None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _load_or_pretrain_omni(
+    args: argparse.Namespace, records: list[SpecRecord], dev: torch.device
+) -> tuple[OmniSpectraEncoder, float]:
+    if args.omni_init is None or not args.omni_init.exists():
+        return pretrain_omnispectra(
+            records, preset=args.spectral_preset, steps=args.pretrain_steps, device=dev
+        )
+    omni = OmniSpectraEncoder(SPECTRAL_PRESETS[args.spectral_preset]).to(dev)
+    raw = torch.load(args.omni_init, map_location="cpu", weights_only=False)
+    omni.load_state_dict(raw.get("omni", raw) if isinstance(raw, dict) else raw)
+    return omni, 0.0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI for Engine 2 OmniSpectra and frozen E1 SigLIP alignment."""
     args = _parse_e2_args(argv)
@@ -462,15 +663,11 @@ def main(argv: list[str] | None = None) -> int:
     records = load_nirspec_records(
         args.nirspec_manifest, fifo_dir=args.work_dir / "fifo_spec", split="train"
     )
-    if args.omni_init is not None and args.omni_init.exists():
-        omni = OmniSpectraEncoder(SPECTRAL_PRESETS[args.spectral_preset]).to(dev)
-        raw = torch.load(args.omni_init, map_location="cpu", weights_only=False)
-        omni.load_state_dict(raw.get("omni", raw) if isinstance(raw, dict) else raw)
-        pre_loss = 0.0
-    else:
-        omni, pre_loss = pretrain_omnispectra(
-            records, preset=args.spectral_preset, steps=args.pretrain_steps, device=dev
-        )
+    omni, pre_loss = _load_or_pretrain_omni(args, records, dev)
+    provenance = {
+        "backbone_sha256": _file_sha256(args.backbone_ckpt),
+        "git_sha": _git_sha(),
+    }
     backbone = _load_frozen_backbone(args.backbone_preset, args.backbone_ckpt, dev)
     pairs = match_image_spec_pairs(
         args.img_manifest, records, fifo_dir=args.work_dir / "fifo_img", split="train"
@@ -478,7 +675,15 @@ def main(argv: list[str] | None = None) -> int:
     readout, align_stats = align_frozen_readout(
         backbone, omni, pairs=pairs, records=records, steps=args.align_steps
     )
-    z_gal = encode_nirspec_gallery(omni, records)
+    gallery = _build_gallery(
+        omni, records, encode_image_readouts(backbone, readout, [p[0] for p in pairs])
+    )
+    summary = {
+        "pretrain_loss": pre_loss,
+        "align_stats": align_stats,
+        "gallery_grade_filtered": gallery["gallery_grade_filtered"],
+        **provenance,
+    }
     _save_and_upload_e2(
         args.work_dir,
         {
@@ -486,25 +691,15 @@ def main(argv: list[str] | None = None) -> int:
             "backbone_preset": args.backbone_preset,
             "omni": omni.state_dict(),
             "readout": readout.state_dict(),
-            "pretrain_loss": pre_loss,
-            "align_stats": align_stats,
+            **summary,
         },
-        records=records,
-        z_gal=z_gal,
+        gallery=gallery,
         hf_repo=args.hf_repo,
     )
-    sys.stdout.write(
-        json.dumps(
-            {
-                "records": len(records),
-                "matched_pairs": len(pairs),
-                "pretrain_loss": pre_loss,
-                "align_stats": align_stats,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    summary["records"] = len(records)
+    summary["matched_pairs"] = len(pairs)
+    summary["gallery_spectra"] = len(gallery["spec_id"])
+    sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     return 0
 
 

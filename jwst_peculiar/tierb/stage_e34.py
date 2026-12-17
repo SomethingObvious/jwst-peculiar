@@ -102,7 +102,17 @@ BLIND_FIELD_OFFSET = 1000
 MIN_STRICT_OBJECTS = 64
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 2
+CACHE_VERSION = 3
+EDGE_MARGIN_PX = 8
+EDGE_GAP_LOW = 0.08
+EDGE_GAP_HIGH = 0.35
+HEX_CORE_RADIUS_PX = 4.0
+HEX_CORE_SNR_MIN = 40.0
+HEX_COH_LOW = 0.22
+HEX_COH_HIGH = 0.55
+HEX_HARMONIC = 6.0
+HEX_SPOKE_SNR_MIN = 3.0
+HEX_SPOKE_TOT_MIN = 25.0
 U_WHT_STD = 1
 U_VALID_FRAC = 2
 CLS_IDX = 3 * NUM_SPATIAL_STREAM + NUM_BAND_TOKENS
@@ -377,23 +387,57 @@ def _peak_line_excess(hits: Bools, ring: Bools) -> float:
     return float(np.clip(np.max(occ) - np.median(occ), 0.0, 1.0))
 
 
+def _mosaic_edge_score(cover: Bools) -> float:
+    """Return a [0, 1] penalty when dead footprint edge cuts into the core box."""
+    n = len(cover)
+    lo = min(EDGE_MARGIN_PX, n // 4)
+    interior = cover[lo : n - lo, lo : n - lo]
+    if interior.size == 0:
+        return 0.0
+    gap = 1.0 - float(np.mean(interior))
+    return float(
+        np.clip((gap - EDGE_GAP_LOW) / (EDGE_GAP_HIGH - EDGE_GAP_LOW), 0.0, 1.0)
+    )
+
+
+def _hex_star_score(snr: Floats, resid: Floats, ring: Bools) -> float:
+    """Score in [0, 1] 6-fold hexagonal diffraction spokes around bright stars."""
+    n = len(snr)
+    c = 0.5 * (n - 1)
+    y, x = np.ogrid[:n, :n]
+    r = _radius_grid(n)
+    core = r <= HEX_CORE_RADIUS_PX
+    if not np.any(core) or float(np.max(snr[core])) < HEX_CORE_SNR_MIN:
+        return 0.0
+    pos = np.where(ring & (resid > HEX_SPOKE_SNR_MIN), resid, 0.0)
+    tot = float(np.sum(pos))
+    if tot < HEX_SPOKE_TOT_MIN:
+        return 0.0
+    theta = np.arctan2(y - c, x - c)
+    coh = float(np.abs(np.sum(pos * np.exp(1j * HEX_HARMONIC * theta))) / tot)
+    return float(np.clip((coh - HEX_COH_LOW) / (HEX_COH_HIGH - HEX_COH_LOW), 0.0, 1.0))
+
+
 def _spike_anisotropy(flux: AnyFloats, wht: AnyFloats, fwhm_px: float) -> float:
-    """Score in [0, 1] how fully one line crosses the host-subtracted outer annulus."""
+    """Score in [0, 1] linear trails, mosaic-edge gaps, and 6-spike stars."""
     # Occupancy is counted instead of flux, so one bright neighbour cannot fill a line
     # and a compact source with an empty annulus scores near 0.
     valid = (wht > 0.0) & np.isfinite(flux)
     cover = np.any(valid, axis=0)
+    edge_art = _mosaic_edge_score(cover)
     band_snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
     snr = np.where(cover, np.max(band_snr, axis=0), 0.0)
     host = azimuthal_host_subtract(snr[None], cover[None].astype(np.float64))[0]
     inner = min(max(SPIKE_MIN_RADIUS_PX, SPIKE_FWHM_MULT * fwhm_px), SKY_RADIUS_PX)
     ring = cover & (_radius_grid(len(snr)) > inner)
     if not np.any(ring):
-        return 0.0
+        return edge_art
     resid = snr - host
     resid -= float(np.median(resid[ring]))
-    sigma = MAD_TO_SIGMA * float(np.median(np.abs(resid[ring])))
-    return _peak_line_excess(ring & (resid > SPIKE_HIT_SIGMA * sigma), ring)
+    sigma = max(1.0, MAD_TO_SIGMA * float(np.median(np.abs(resid[ring]))))
+    line_art = _peak_line_excess(ring & (resid > SPIKE_HIT_SIGMA * sigma), ring)
+    hex_art = _hex_star_score(snr, resid, ring)
+    return max(line_art, edge_art, hex_art)
 
 
 def _psf_matched_stack(flux: AnyFloats, wht: AnyFloats, fwhm_px: Floats) -> Floats:
@@ -1436,6 +1480,10 @@ def _assemble_scores(
     cohort, midpc, patch, e3c, spec, tension, sae = components
     fids, _ = _field_ids_and_masks(blind_arch.field_names, offset=BLIND_FIELD_OFFSET)
     rho_art = steer.blind.rho_art.numpy().astype(np.float64)
+    if blind_arch.spike is not None:
+        rho_art = np.maximum(
+            rho_art, np.clip(blind_arch.spike.astype(np.float64), 0.0, 1.0)
+        )
     fused = _fuse_components_by_field(components, fids)
     combined = fused * (1.0 - ART_RHO_PENALTY * rho_art)
     return _BlindScores(

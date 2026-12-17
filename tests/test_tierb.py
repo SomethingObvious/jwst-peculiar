@@ -1466,3 +1466,25 @@ def test_ceiling_gate_enforces_detectability() -> None:
         {"efficiency_ratio": 0.1, "measured_recall_at_1pct": 0.0}
     ]
     assert not gate(broken)
+
+
+def test_artifact_guards_flag_mosaic_edge_and_hex_star_not_lrd() -> None:
+    """Mosaic-edge cutouts and 6-spike JWST stars must score high, not compact LRDs."""
+    spike_fn = vars(stage_e34)["_spike_anisotropy"]
+    y, x = np.mgrid[:64, :64]
+    r = np.hypot(y - 31.5, x - 31.5)
+    wht = np.ones((2, 64, 64), dtype=np.float64)
+
+    # Half-dead mosaic-edge cutout.
+    wht_edge = wht.copy()
+    wht_edge[:, :, :28] = 0.0
+    assert spike_fn(np.zeros_like(wht), wht_edge, 2.0) > 0.7
+
+    # Bright foreground star with 6-fold hexagonal diffraction spokes.
+    spokes = np.maximum(np.cos(6.0 * np.arctan2(y - 31.5, x - 31.5)), 0.0) ** 8
+    star = 120.0 * np.exp(-0.5 * (r / 1.5) ** 2) + 12.0 * spokes * (r > 5.0)
+    assert spike_fn(np.stack([star, star]), wht, 2.0) > 0.5
+
+    # Compact high-S/N Little Red Dot with clean interior coverage.
+    lrd = 80.0 * np.exp(-0.5 * (r / 1.4) ** 2)
+    assert spike_fn(np.stack([lrd, lrd]), wht, 2.0) < 0.05

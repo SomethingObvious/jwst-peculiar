@@ -48,14 +48,14 @@ export function passesReview(
   return kept && (!q || text.includes(q) || (v?.note ?? '').toLowerCase().includes(q));
 }
 
-/** Sliders and checkboxes keep their own arrow and delete keys but pass on the rest. */
-export function focusKind(el: HTMLElement): { typing: boolean; widget: boolean } {
+/** Only text inputs and selects steal keyboard shortcuts. */
+export function focusKind(el: HTMLElement): boolean {
   const type = el instanceof HTMLInputElement ? el.type : '';
-  const widget = type === 'range' || type === 'checkbox';
-  const typing =
+  const nonTyping = type === 'checkbox' || type === 'file' || type === 'button';
+  return (
     el.isContentEditable ||
     el instanceof HTMLTextAreaElement ||
     el instanceof HTMLSelectElement ||
-    (el instanceof HTMLInputElement && !widget);
-  return { typing, widget };
+    (el instanceof HTMLInputElement && !nonTyping)
+  );
 }

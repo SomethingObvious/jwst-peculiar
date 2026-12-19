@@ -217,7 +217,12 @@ def export(bundle: ObjectBundle, out_dir: Path, app_dir: Path | None = None) -> 
     bundle.index["writable"] = False
     n = 0
     for path in bundle.paths():
-        data, _ = bundle.read(path)
+        if path == "verdicts.json":
+            all_v = read_verdicts(bundle.run_dir)
+            scoped = {k: v for k, v in all_v.items() if k in bundle.tile_keys}
+            data = json.dumps(scoped).encode()
+        else:
+            data, _ = bundle.read(path)
         dest = run_out / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)

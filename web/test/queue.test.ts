@@ -31,7 +31,7 @@ beforeEach(() => {
   vi.stubGlobal('addEventListener', () => undefined);
   vi.stubGlobal('fetch', (url: string, init?: { body: string }) => {
     if (url.endsWith('verdicts.json')) {
-      return Promise.resolve(new Response('', { status: 404 }));
+      return Promise.resolve(new Response('{}', { status: 200 }));
     }
     const { key } = JSON.parse(init?.body ?? '{}') as { key: string };
     posted.push(key);
@@ -114,6 +114,33 @@ describe('the save queue', () => {
     expect(pendingKeys()).toEqual(['x.png']);
     expect(v.get('x.png')).toBeUndefined();
   });
+
+  it('reverts a rejected follow-up edit to the first confirmed save', async () => {
+    let releaseFirst: (r: Response) => void = () => undefined;
+    let calls = 0;
+    vi.stubGlobal('fetch', (url: string) => {
+      if (url.endsWith('verdicts.json')) {
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ error: 'bad note' }), { status: 400 }),
+      );
+    });
+    const v = new Verdicts(bundle(true), '');
+    v.update('a.png', { verdict: 'interesting' });
+    v.update('a.png', { note: 'too long' });
+    releaseFirst(ok());
+    await vi.waitFor(() => {
+      expect(v.state).toEqual({ kind: 'rejected', key: 'a.png', error: 'bad note' });
+    });
+    expect(v.get('a.png')).toMatchObject({ verdict: 'interesting', note: '' });
+  });
 });
 
 describe('verdicts kept in the browser', () => {
@@ -175,5 +202,45 @@ describe('verdicts kept in the browser', () => {
     >;
     expect(saved['a.png']?.verdict).toBe('interesting');
     expect(saved['b.png']?.verdict).toBe('artifact');
+  });
+
+  it('rejects load in writable mode when verdicts.json fails', async () => {
+    const sent = vi.fn();
+    stored.set(
+      PENDING,
+      JSON.stringify([{ key: 'a.png', verdict: null, star: true, note: '' }]),
+    );
+    vi.stubGlobal('fetch', (url: string) => {
+      if (url.endsWith('verdicts.json')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'corrupt' }), { status: 500 }),
+        );
+      }
+      sent();
+      return Promise.resolve(ok());
+    });
+    await expect(new Verdicts(bundle(true), '').load()).rejects.toThrow('corrupt');
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('keeps newer published verdicts over stale localStorage copies', async () => {
+    stored.set(LOCAL, JSON.stringify({ 'a.png': record('2026-01-01T00:00:00Z') }));
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            'a.png': {
+              verdict: 'known',
+              star: false,
+              note: 'newer',
+              updated: '2026-06-01T00:00:00Z',
+            },
+          }),
+        ),
+      ),
+    );
+    const v = new Verdicts(bundle(false), '');
+    await v.load();
+    expect(v.get('a.png')).toMatchObject({ verdict: 'known', note: 'newer' });
   });
 });

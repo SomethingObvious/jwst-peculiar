@@ -13,6 +13,8 @@ from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional a
 from torch.utils.checkpoint import checkpoint
 from typing_extensions import override
 
+from jwst_peculiar.tierb.backbone import apply_axial_rope
+
 if TYPE_CHECKING:
     import numpy.typing as npt
 
@@ -100,17 +102,6 @@ def _precompute_log_lambda_rope(log_lam: torch.Tensor, head_dim: int) -> SpecRop
     return torch.cos(ang)[:, None, :, :], torch.sin(ang)[:, None, :, :]
 
 
-def _apply_log_lambda_rope(x: torch.Tensor, rope: SpecRopeTable) -> torch.Tensor:
-    cos, sin = rope
-    half = cos.shape[-1]
-    d_h = x.shape[-1]
-    x_f = x.float()
-    x1, x2 = x_f[..., :half], x_f[..., half : 2 * half]
-    rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
-    out = torch.cat([rot, x_f[..., 2 * half :]], dim=-1) if 2 * half < d_h else rot
-    return out.to(dtype=x.dtype)
-
-
 class _SpecBlock(nn.Module):
     def __init__(self, cfg: SpectralConfig) -> None:
         super().__init__()
@@ -133,8 +124,8 @@ class _SpecBlock(nn.Module):
         bsz, seq, dim = x.shape
         qkv = self.qkv(self.n1(x)).view(bsz, seq, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = _apply_log_lambda_rope(q.transpose(1, 2), rope)
-        k = _apply_log_lambda_rope(k.transpose(1, 2), rope)
+        q = apply_axial_rope(q.transpose(1, 2), rope)
+        k = apply_axial_rope(k.transpose(1, 2), rope)
         attn = F.scaled_dot_product_attention(
             q, k, v.transpose(1, 2), attn_mask=valid_mask[:, None, None, :]
         )
@@ -410,7 +401,7 @@ def _retrieve_chunk(
     top_s = sims[rows, part]
     order = np.argsort(-top_s, axis=1)
     sim_sorted = top_s[rows, order].astype(np.float64)
-    ood = np.where(q_ok, 1.0 - np.mean(sim_sorted, axis=1), 1.0)
+    ood = np.where(q_ok, 1.0 - np.mean(sim_sorted, axis=1), np.nan)
     return orig_idx[part[rows, order]].astype(np.intp), sim_sorted, ood
 
 
@@ -446,12 +437,12 @@ def nonparametric_nirspec_retrieval(
         return (
             np.empty((n_q, 0), dtype=np.intp),
             np.empty((n_q, 0), dtype=np.float64),
-            np.ones(n_q, dtype=np.float64),
+            np.full(n_q, np.nan, dtype=np.float64),
         )
     take = min(max(1, k), n_ref)
     out_idx = np.empty((n_q, take), dtype=np.intp)
     out_sim = np.empty((n_q, take), dtype=np.float64)
-    out_ood = np.ones(n_q, dtype=np.float64)
+    out_ood = np.full(n_q, np.nan, dtype=np.float64)
     step = max(1, batch_size)
     for start in range(0, n_q, step):
         stop = min(start + step, n_q)
@@ -467,7 +458,7 @@ def _brown_dwarf_template(lam_um: Floats, teff_k: float) -> Floats:
     for c_trough in BD_TROUGH_CENTERS_UM:
         base *= 1.0 - 0.80 * np.exp(-0.5 * ((lam_um - c_trough) / 0.15) ** 2)
     scale = max(float(np.max(base)), 1e-12)
-    return np.maximum(base / scale, 1e-4)
+    return np.asarray(np.maximum(base / scale, 1e-4), dtype=np.float64)
 
 
 def _lrd_vshape_template(lam_um: Floats, z: float) -> Floats:
@@ -534,10 +525,16 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         lam_rest_um=HEII_1640_REST_UM,
         z_grid=np.linspace(5.0, 15.0, 50),
     )
+    log_r = np.log(lam / 2.0)
     return {
-        "null": np.vstack([
-            np.power(lam / 2.0, beta) for beta in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)
-        ]),
+        "null": np.vstack(
+            [np.power(lam / 2.0, b) for b in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)]
+            + [
+                np.exp(b * log_r + g * log_r**2)
+                for b in (-0.5, 0.5, 1.2)
+                for g in (-0.8, -0.3, 0.3, 0.8)
+            ]
+        ),
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff) for t_eff in BD_TEFF_GRID_K
         ]),
@@ -562,12 +559,15 @@ def _logsumexp_mean(log_z: Floats) -> Floats:
     shifted = np.where(finite[:, None], log_z - safe_max, -np.inf)
     sum_exp = np.sum(np.exp(shifted), axis=1)
     ok = finite & (sum_exp > 0.0)
-    return np.where(
-        ok,
-        np.where(ok, m_max, 0.0)
-        + np.log(np.maximum(sum_exp, 1e-300))
-        - math.log(log_z.shape[1]),
-        -np.inf,
+    return np.asarray(
+        np.where(
+            ok,
+            np.where(ok, m_max, 0.0)
+            + np.log(np.maximum(sum_exp, 1e-300))
+            - math.log(log_z.shape[1]),
+            -np.inf,
+        ),
+        dtype=np.float64,
     )
 
 
@@ -594,9 +594,12 @@ def _kkt_boundary_chi2(
     r_t, r_l = rhs
     c_b = np.maximum(0.0, r_t / np.where(a_tt > MIN_CHI2_DENOM, a_tt, 1.0))
     a_b = np.maximum(0.0, r_l / np.where(b_ll > MIN_CHI2_DENOM, b_ll, 1.0))
-    return np.minimum(
-        np.maximum(0.0, y2 - 2.0 * c_b * r_t + (c_b**2) * a_tt),
-        np.maximum(0.0, y2 - 2.0 * a_b * r_l + (a_b**2) * b_ll),
+    return np.asarray(
+        np.minimum(
+            np.maximum(0.0, y2 - 2.0 * c_b * r_t + (c_b**2) * a_tt),
+            np.maximum(0.0, y2 - 2.0 * a_b * r_l + (a_b**2) * b_ll),
+        ),
+        dtype=np.float64,
     )
 
 
@@ -646,7 +649,10 @@ def _two_param_line_log_evidence(
 
 def _safe_log_bf(alt: Floats, base: Floats, eligible: npt.NDArray[np.bool_]) -> Floats:
     ok = eligible & np.isfinite(alt) & np.isfinite(base)
-    return np.where(ok, np.where(ok, alt, 0.0) - np.where(ok, base, 0.0), 0.0)
+    return np.asarray(
+        np.where(ok, np.where(ok, alt, 0.0) - np.where(ok, base, 0.0), 0.0),
+        dtype=np.float64,
+    )
 
 
 def _build_sed_chunk_ctx(
@@ -705,7 +711,8 @@ def analytical_sed_bayes_factors(
     chunk_size: int = SED_CHUNK_SIZE,
 ) -> dict[str, Floats]:
     """Compute 0-CU vectorised analytical photometric SED log Bayes factors."""
-    f_arr, e_arr = np.asarray(flux, dtype=np.float64), np.asarray(err, dtype=np.float64)
+    f_arr = np.asarray(flux, dtype=np.float64)
+    e_arr = np.hypot(np.asarray(err, dtype=np.float64), 0.05 * np.abs(f_arr))
     bank = _sed_template_bank(
         np.asarray(lam_um, dtype=np.float64), np.asarray(dlam_um, dtype=np.float64)
     )

@@ -37,7 +37,7 @@ def _fits_memory(cfg: Config, biggest: str, need: float) -> list[str]:
     ram = memory_size()
     if not ram or need <= ram:
         return []
-    h = fits.getheader(cfg.band_path(biggest, cfg.detect), cfg.hdu)
+    h = fits.getheader(cfg.band_path(biggest, cfg.ref_band()), cfg.hdu)
     nx, ny = int(h["NAXIS1"]), int(h["NAXIS2"])
     if cfg.tile:
         nx, ny = min(nx, cfg.tile), min(ny, cfg.tile)

@@ -1,7 +1,4 @@
 {
-  "campaign": "tierb_v1",
-  "retry_wait_sec": 600,
-  "poll_interval_sec": 15,
   "jobs": [
     {
       "id": "stage0_gates_cpu_02_03_05",
@@ -37,7 +34,7 @@
     {
       "id": "stage0_gate04_vit_l_plus",
       "requires_gpu": true,
-      "min_vram_gb": 36,
+      "min_vram_gb": 20,
       "cmd": [
         "-m",
         "jwst_peculiar.tierb.cloud",
@@ -46,6 +43,7 @@
         "vit_l_plus",
         "--gates",
         "0.4",
+        "--grad-checkpointing",
         "--work-dir",
         "/content/tierb_stage0_l"
       ]
@@ -62,6 +60,7 @@
         "jwst_vit_1b",
         "--gates",
         "0.4",
+        "--grad-checkpointing",
         "--work-dir",
         "/content/tierb_stage0_1b"
       ]
@@ -69,7 +68,7 @@
     {
       "id": "stage1_vit_l_plus_block1_2000",
       "requires_gpu": true,
-      "min_vram_gb": 36,
+      "min_vram_gb": 20,
       "cmd": [
         "-m",
         "jwst_peculiar.tierb.cloud",
@@ -79,9 +78,10 @@
         "--max-steps",
         "2000",
         "--batch-size",
-        "16",
+        "8",
         "--grad-accum-steps",
-        "4",
+        "8",
+        "--grad-checkpointing",
         "--work-dir",
         "/content/tierb_stage1",
         "--hf-shard-repo",

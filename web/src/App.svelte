@@ -425,12 +425,12 @@
 
   function onkeydown(e: KeyboardEvent) {
     const el = e.target as HTMLElement;
-    const { typing, widget } = focusKind(el);
+    const typing = focusKind(el);
     if (e.key === 'Escape') {
       if (goto !== null) {
         goto = null;
       }
-      if (typing || widget) {
+      if (typing) {
         el.blur();
       }
       return;
@@ -438,14 +438,12 @@
     if (typing || e.ctrlKey || e.metaKey || e.altKey || !bundle) {
       return;
     }
-    if (widget && /^(?:Arrow|Home|End|Page|Delete|Backspace)/u.test(e.key)) {
-      return;
-    }
     if (sheet?.open && e.key !== '?') {
       return;
     }
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     // A held key steps through the list, but it must not mark every tile it passes.
-    if (viewKey(e) || moveKey(e.key) || (!e.repeat && actKey(e.key))) {
+    if (viewKey(e) || moveKey(key) || (!e.repeat && actKey(key))) {
       e.preventDefault();
     }
   }

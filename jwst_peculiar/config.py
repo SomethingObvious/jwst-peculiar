@@ -61,7 +61,7 @@ COMPACT_TESTS = (
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
 # Raise a version whenever its tests flag differently so runs cut earlier are
 # cut again.
-OBJECT_VERSION, COMPACT_VERSION = 2, 4
+OBJECT_VERSION, COMPACT_VERSION = 3, 5
 # A model key set to this path reads the published model of that name.
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
@@ -93,14 +93,14 @@ BAND_PIVOT_UM: dict[str, float] = {
     "f444w": 4.421,
     "f460m": 4.624,
     "f480m": 4.834,
-    "f560w": 5.600,
-    "f770w": 7.700,
-    "f1000w": 10.000,
-    "f1280w": 12.800,
-    "f1500w": 15.000,
-    "f1800w": 18.000,
-    "f2100w": 21.000,
-    "f2550w": 25.500,
+    "f560w": 5.635,
+    "f770w": 7.639,
+    "f1000w": 9.954,
+    "f1280w": 12.810,
+    "f1500w": 15.064,
+    "f1800w": 17.984,
+    "f2100w": 20.795,
+    "f2550w": 25.365,
 }
 
 
@@ -537,18 +537,27 @@ def _path_arg(path: Path, key: str, value: str, *, here: Path) -> Path:
             return HUB
         msg = f"{path}'s {key} can't be 'hub'; give a file path."
         raise SystemExit(msg)
-    return Path(value) if Path(value).is_absolute() else here / value
+    if not value.strip():
+        msg = f"{path}'s {key} can't be blank."
+        raise SystemExit(msg)
+    return here / value
+
+
+def _check_tile(path: Path, raw: dict[str, Any]) -> None:
+    if "tile" not in raw:
+        return
+    tile = raw["tile"]
+    if isinstance(tile, bool) or not isinstance(tile, int) or tile < 0:
+        msg = f"{path}'s tile must be a non-negative whole number, not {tile!r}."
+        raise SystemExit(msg)
 
 
 def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
     here = path.resolve().parent
-
-    def rel(p: str) -> Path:
-        return Path(p) if Path(p).is_absolute() else here / p
-
     args = dict(raw)
-    args["out"] = rel(raw["out"])
-    args["pattern"] = rel(raw["pattern"]).as_posix()
+    args["out"] = here / raw["out"]
+    args["pattern"] = (here / raw["pattern"]).as_posix()
+    _check_tile(path, raw)
     for key in ("stars", "gaia", "artefacts", "label_model"):
         if isinstance(raw.get(key), str):
             args[key] = _path_arg(path, key, raw[key], here=here)

@@ -2,9 +2,9 @@
 
 Each test was scored once against goals that were set before the run. Both lists were pooled, shuffled, and labelled blind from contact sheets, using [labelling.md](labelling.md) from the eighth test onwards. Counts come from a single labeller unless a second labeller is listed.
 
-## COSMOS-Web Held-Out Blocks
+## COSMOS-Web Test Blocks
 
-There were two blocks of 21 observations. The first block was set aside before development began, and the second was drawn afterwards from observations that development had used. The goals were at least 50 worth a look and at most 5 artefacts in the main top 100, along with recall of known odd objects (published rings, mergers, arcs, dusty edge-on discs, and little red dots) of 0.35 in the top 1% and 0.70 in the top 5%.
+There were two blocks of 21 observations. The first block was set aside before development began, and the second was drawn afterwards from observations that development had used. Neither block met every goal. The goals were at least 50 worth a look and at most 5 artefacts in the main top 100, along with recall of known odd objects (published rings, mergers, arcs, dusty edge-on discs, and little red dots) of 0.35 in the top 1% and 0.70 in the top 5%.
 
 | Block | Main top 100 | Recall, top 1% and 5% | Compact top 100 |
 |---|---|---|---|

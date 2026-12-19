@@ -47,7 +47,7 @@
   </dl>
   <p class="dim">
     A verdict moves to the next object unless you turn that off in the Verdict block.
-    Drag the plate to pan, scroll or pinch to zoom and double-click to fit.
+    Drag the plate to pan, scroll or pinch to zoom, and double-click to fit.
   </p>
 </dialog>
 

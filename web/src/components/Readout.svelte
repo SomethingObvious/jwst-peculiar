@@ -381,7 +381,7 @@
           />
         </label>
       </div>
-      {#if importMsg}<p class="quiet">{importMsg}</p>{/if}
+      {#if importMsg}<p class="quiet" role="status">{importMsg}</p>{/if}
     {/if}
   </section>
 

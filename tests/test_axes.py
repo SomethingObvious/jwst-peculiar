@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import math
+import pathlib
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from astropy.wcs import WCS
@@ -9,7 +12,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from jwst_peculiar import axes, compact, cut
+from jwst_peculiar import axes, compact, cut, discover
 from jwst_peculiar.config import (
     BAND_PIVOT_UM,
     COMPACT_TESTS,
@@ -70,7 +73,7 @@ def test_band_metadata_helpers_cover_nircam_medium_and_miri() -> None:
     assert "f410m" in BAND_PIVOT_UM
     assert "f2550w" in BAND_PIVOT_UM
     assert band_wavelength("F410M") == pytest.approx(4.092)
-    assert band_wavelength("f770w") == pytest.approx(7.7)
+    assert band_wavelength("f770w") == pytest.approx(7.639)
     assert band_wavelength("unknown") is None
     assert is_medium_band("f410m")
     assert is_medium_band("F182M")
@@ -448,9 +451,7 @@ def _make_compact_run(
     return read_config(cfg_file), cfg_file
 
 
-def _fake_stamps(
-    _cfg: Config, top: pd.DataFrame, _draw: object = None
-) -> npt.NDArray[np.uint8]:
+def _fake_stamps(_cfg: Config, top: pd.DataFrame) -> npt.NDArray[np.uint8]:
     return np.zeros((len(top), 2 * compact.TILE, 2 * compact.TILE, 3), np.uint8)
 
 
@@ -469,3 +470,367 @@ def test_compact_cli_lanes_reference_and_xd(
     blue_lane = cfg.out / "compact_blue.csv"
     assert blue_lane.is_file()
     assert pd.read_csv(blue_lane)["label"].tolist() == [1]
+
+
+@pytest.mark.parametrize("fails", [compact.STAMPS, compact.LIST])
+def test_compact_stamps_commit_before_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    """A failed stamp replace must never leave a new list indexing old tiles."""
+    cfg, _ = _make_compact_run(tmp_path / "r", 12, add_blue=False, seed=1)
+    monkeypatch.setattr(compact, "stamps", _fake_stamps)
+    assert compact.main(cfg, ["-n", "5"]) == 0
+    move = pathlib.Path.replace
+    remove = pathlib.Path.unlink
+
+    def refuse_replace(src: Path, dst: Path) -> Path:
+        if pathlib.Path(src).name == fails or pathlib.Path(dst).name == fails:
+            raise PermissionError(13, "open in another program", str(dst))
+        return move(src, dst)
+
+    def refuse_unlink(self: Path, *, missing_ok: bool = False) -> None:
+        if pathlib.Path(self).name == fails:
+            raise PermissionError(13, "open in another program", str(self))
+        remove(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as m:
+        m.setattr(pathlib.Path, "replace", refuse_replace)
+        m.setattr(pathlib.Path, "unlink", refuse_unlink)
+        with pytest.raises(PermissionError):
+            compact.main(cfg, ["-n", "3"])
+    listing = cfg.out / compact.LIST
+    tiles = np.load(cfg.out / compact.STAMPS)
+    assert listing.exists()
+    assert len(pd.read_csv(listing)) == len(tiles) == 5
+
+
+def test_chi2_detection_reports_flux_max_value(tmp_path: Path) -> None:
+    """chi2 detection must report max_value from colour bands in flux units."""
+    rng, shape = np.random.default_rng(5), (160, 160)
+    bands = {
+        name: _band(
+            (
+                rng.normal(0, 1, shape) + _gauss(shape, (80, 80), sigma=2.0, amp=amp)
+            ).astype(np.float32)
+        )
+        for name, amp in (("f115w", 90.0), ("f277w", 60.0), ("f444w", 500.0))
+    }
+    ten = {
+        k: replace(b, raw=10 * b.raw, data=10 * b.data, rms=10 * b.rms)
+        for k, b in bands.items()
+    }
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits", detect="chi2")
+    (one, _), (big, _) = (vars(cut)["_run_detect"](cfg, b) for b in (bands, ten))
+    assert big["max_value"].to_numpy() == pytest.approx(
+        10.0 * one["max_value"].to_numpy(), rel=1e-3
+    )
+    assert float(one["max_value"].max()) == pytest.approx(
+        float(np.max(bands["f115w"].data)), rel=1e-3
+    )
+
+
+def test_check_stale_tiles_ignores_unreadable_mosaic_under_tile(
+    tmp_path: Path,
+) -> None:
+    """An unreadable mosaic header under tile: must not flag good tiles stale."""
+    cfg = Config(
+        name="t",
+        out=tmp_path / "run",
+        pattern=str(tmp_path / "{field}_{band}.fits"),
+        fields=("a",),
+        tile=256,
+    )
+    (cfg.out / "fields" / "a~0-0").mkdir(parents=True)
+    vars(cut)["_check_stale_tiles"](cfg, ["a"])
+    with pytest.raises(SystemExit, match="Stale field/tile"):
+        vars(cut)["_check_stale_tiles"](cfg, ["a~0-1"])
+    # Shrinking tile size (4000 -> 2000) keeps old names as a subset; stamp catches it.
+    (cfg.out / cut.TILE_STAMP).write_text("4000\n", encoding="utf-8")
+    smaller = replace(cfg, tile=2000)
+    with pytest.raises(SystemExit, match="tile: 4000, not 2000"):
+        vars(cut)["_check_stale_tiles"](smaller, ["a~0-0", "a~0-1", "a~1-0", "a~1-1"])
+
+
+def test_check_verdict_positions_guards_segments_and_compact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verdict guard protects segments and red-only compact labels, not stamp cuts."""
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits")
+    field_dir = cfg.out / "fields" / "a"
+    field_dir.mkdir(parents=True)
+    pd.DataFrame([{"label": 1, "ra": RA0, "dec": DEC0}]).to_csv(
+        field_dir / "segments.csv", index=False
+    )
+    red_lab = compact.OFFSET + 1
+    pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.01, "dec": DEC0}]).to_csv(
+        field_dir / compact.LIST, index=False
+    )
+    pd.DataFrame([
+        {
+            "key": "a:1",
+            "verdict": "interesting",
+            "star": False,
+            "note": "",
+            "updated": "",
+        },
+        {
+            "key": f"a:{red_lab}",
+            "verdict": "known",
+            "star": False,
+            "note": "",
+            "updated": "",
+        },
+    ]).to_csv(cfg.out / "verdicts.csv", index=False)
+    same_seg = pd.DataFrame([{"label": 1, "ra": RA0, "dec": DEC0}])
+    same_red = pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.01, "dec": DEC0}])
+
+    def _ret_same_red(*_a: object, **_k: object) -> pd.DataFrame:
+        return same_red
+
+    monkeypatch.setattr(cut, "red_only", _ret_same_red)
+    vars(cut)["_check_verdict_positions"](
+        cfg, "a", out=field_dir, m=SimpleNamespace(seg=same_seg)
+    )
+    moved_seg = pd.DataFrame([{"label": 1, "ra": RA0 + 0.02, "dec": DEC0}])
+    with pytest.raises(SystemExit, match="a:1"):
+        vars(cut)["_check_verdict_positions"](
+            cfg, "a", out=field_dir, m=SimpleNamespace(seg=moved_seg)
+        )
+    moved_red = pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.02, "dec": DEC0}])
+
+    def _ret_moved_red(*_a: object, **_k: object) -> pd.DataFrame:
+        return moved_red
+
+    monkeypatch.setattr(cut, "red_only", _ret_moved_red)
+    with pytest.raises(SystemExit, match=f"a:{red_lab}"):
+        vars(cut)["_check_verdict_positions"](
+            cfg, "a", out=field_dir, m=SimpleNamespace(seg=same_seg)
+        )
+    # Deleting fields/ while verdicts.csv remains must refuse rather than silently pass.
+    empty_dir = cfg.out / "fields" / "gone"
+    empty_dir.mkdir(parents=True)
+    pd.DataFrame([
+        {
+            "key": "gone:1",
+            "verdict": "interesting",
+            "star": False,
+            "note": "",
+            "updated": "",
+        }
+    ]).to_csv(cfg.out / "verdicts.csv", index=False)
+    with pytest.raises(SystemExit, match="no earlier cut"):
+        vars(cut)["_check_verdict_positions"](
+            cfg, "gone", out=empty_dir, m=SimpleNamespace(seg=same_seg)
+        )
+
+
+def test_failed_redo_marker_is_retried_by_plain_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A field failing before marker clear during --redo must retry on plain cut."""
+    cfg = Config(
+        name="t",
+        out=tmp_path / "run",
+        pattern=str(tmp_path / "{field}_{band}.fits"),
+        fields=("a",),
+    )
+    fdir = cfg.out / "fields" / "a"
+    fdir.mkdir(parents=True)
+    np.save(fdir / "stamps.npy", np.zeros((1, 4, 4, 3), dtype=np.uint8))
+    (fdir / compact.LIST).write_text("label\n", encoding="utf-8")
+    calls: list[bool] = []
+
+    def fail_then_ok(_cfg: Config, _name: str, *, redo: bool = False) -> str:
+        calls.append(redo)
+        if len(calls) == 1:
+            msg = "simulated measure failure"
+            raise RuntimeError(msg)
+        return "ok"
+
+    monkeypatch.setattr(cut, "cut_field", fail_then_ok)
+    with pytest.raises(SystemExit, match="These failed"):
+        cut.main(cfg, ["--redo", "--workers", "1"])
+    assert (fdir / cut.REDO_MARKER).is_file()
+    assert cut.main(cfg, ["--workers", "1"]) == 0
+    assert calls == [True, True]
+    assert not (fdir / cut.REDO_MARKER).exists()
+
+
+def test_config_rejects_negative_tile(tmp_path: Path) -> None:
+    """Negative tile sizes must be rejected when reading config."""
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({
+            "name": "t",
+            "out": "out",
+            "pattern": "{field}_{band}.fits",
+            "tile": -1,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="non-negative whole number"):
+        read_config(cfg_path)
+
+
+def test_discover_graph_axes_keep_merged_and_piece_companions(tmp_path: Path) -> None:
+    """Host galaxies must still see flag_merged/flag_piece companions in graph axes."""
+    from jwst_peculiar.rank import Objects
+
+    cfg = Config(
+        name="t",
+        out=tmp_path,
+        pattern="{field}_{band}.fits",
+        bands=("f115w", "f150w", "f277w", "f444w"),
+    )
+    # One clean host with three deblended pieces (chain/arc), plus field rows.
+    n_bg = 12
+    ras = [150.0, 150.0 + 1.0 / 3600, 150.0 + 2.0 / 3600, 150.0 + 3.0 / 3600] + [
+        150.1 + i * 0.01 for i in range(n_bg)
+    ]
+    decs = [2.0, 2.0, 2.0, 2.0] + [2.1 + i * 0.01 for i in range(n_bg)]
+    n = len(ras)
+    df = pd.DataFrame({
+        "ra": ras,
+        "dec": decs,
+        "sn": np.full(n, 50.0),
+        "a_arcsec": np.full(n, 0.2),
+        "f_f115w_10": np.full(n, 10.0),
+        "e_f115w_10": np.full(n, 0.5),
+        "f_f150w_10": np.full(n, 12.0),
+        "e_f150w_10": np.full(n, 0.5),
+        "f_f277w_10": np.full(n, 15.0),
+        "e_f277w_10": np.full(n, 0.5),
+        "f_f444w_10": np.full(n, 18.0),
+        "e_f444w_10": np.full(n, 0.5),
+        "flag_piece": [False, True, True, False] + [False] * n_bg,
+        "flag_merged": [False, False, False, True] + [False] * n_bg,
+        "flag_spike": [False] * n,
+    })
+    field_dir = tmp_path / "fields" / "f1"
+    field_dir.mkdir(parents=True)
+    np.save(field_dir / "stamps.npy", np.zeros((n, 4, 4, 3), dtype=np.uint8))
+    obj = Objects(t=df, e=np.zeros((n, 0), dtype=np.float32))
+    raw = discover.build_axes(cfg, obj)
+    assert "chain_score" in raw
+    assert np.isfinite(raw["chain_score"][0])
+    assert raw["chain_score"][0] > 0.0
+    assert not np.isfinite(raw["chain_score"][1])
+
+
+def test_soft_lane_mask_respects_skip() -> None:
+    df = pd.DataFrame({
+        "flag_blue": [True, True],
+        "flag_edge": [False, True],
+    })
+    assert compact.soft_lane_mask(df, "blue").tolist() == [True, False]
+    assert compact.soft_lane_mask(df, "blue", skip=("blue",)).tolist() == [False, False]
+
+
+def test_run_l4_skips_empty_stamp_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero-stamp field must produce an empty patch_ood.npy without crashing."""
+    import importlib
+
+    import torch
+
+    monkeypatch.syspath_prepend(
+        str(pathlib.Path(__file__).resolve().parents[1] / "colab")
+    )
+    mod = importlib.import_module("run_l4")
+
+    class TinyViT(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.ones((x.shape[0], 4, 8), dtype=torch.float32)
+
+    f_empty = tmp_path / "fields" / "empty"
+    f_ok = tmp_path / "fields" / "ok"
+    f_empty.mkdir(parents=True)
+    f_ok.mkdir(parents=True)
+    np.save(f_empty / "stamps.npy", np.zeros((0, 32, 32, 3), dtype=np.uint8))
+    rng = np.random.default_rng(3)
+    np.save(f_ok / "stamps.npy", rng.integers(0, 255, (6, 32, 32, 3), dtype=np.uint8))
+    files = [f_empty / "stamps.npy", f_ok / "stamps.npy"]
+    tokens, masks = vars(mod)["_extract_tokens"](TinyViT(), files, batch_size=4)
+    assert tokens.shape == (6, 4, 8)
+    assert masks.shape == (6, 4)
+    scores = np.arange(6, dtype=np.float32)
+    vars(mod)["_write_field_patch_ood"](
+        tmp_path / "out", files, counts=[0, 6], scores=scores
+    )
+    assert len(np.load(tmp_path / "out" / "empty" / "patch_ood.npy")) == 0
+    assert len(np.load(tmp_path / "out" / "ok" / "patch_ood.npy")) == 6
+
+
+def test_run_l4_mae_scheduler_resume_nonzero_lr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extending a finished cosine schedule (80/80 -> 160) must restore non-zero LR."""
+    import importlib
+
+    import torch
+
+    monkeypatch.syspath_prepend(
+        str(pathlib.Path(__file__).resolve().parents[1] / "colab")
+    )
+    mod = importlib.import_module("run_l4")
+    param = torch.nn.Parameter(torch.zeros(1))
+    opt1 = torch.optim.AdamW([param], lr=1e-3)
+    sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt1, T_max=80)
+    for _ in range(80):
+        opt1.step()
+        sched1.step()
+    assert opt1.param_groups[0]["lr"] == pytest.approx(0.0)
+    opt2 = torch.optim.AdamW([param], lr=2e-3)
+    sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=160)
+    vars(mod)["_restore_mae_scheduler"](
+        opt2, sched2, saved_sched=sched1.state_dict(), mae_epochs=160, mae_lr=2e-3
+    )
+    assert opt2.param_groups[0]["lr"] == pytest.approx(1e-3, rel=1e-5)
+    sched2.step()
+    assert opt2.param_groups[0]["lr"] > 0.0
+
+
+def test_gaia_overflow_tries_second_server_then_suggests_csv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DALOverflowWarning should try the mirror before failing with CSV advice."""
+    import pyvo
+
+    seen: list[str] = []
+    monkeypatch.setattr(cut, "GAIA_WAITS", ())
+
+    class OverflowTap:
+        def __init__(self, url: str, **_kwargs: object) -> None:
+            seen.append(url)
+
+        def run_sync(self, _q: str) -> object:
+            msg = "truncated"
+            raise pyvo.dal.DALOverflowWarning(msg)
+
+    monkeypatch.setattr(pyvo.dal, "TAPService", OverflowTap)
+    with pytest.raises(SystemExit, match="local gaia CSV"):
+        vars(cut)["_query_gaia"]("SELECT 1", "f1")
+    assert len(seen) == len(cut.GAIA_TAP)
+
+
+def test_load_patch_ood_errors_give_remedy(tmp_path: Path) -> None:
+    """Missing or mismatched patch_ood.npy files must tell the user how to recover."""
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits")
+    for field in ("a", "b"):
+        fdir = cfg.out / "fields" / field
+        fdir.mkdir(parents=True)
+        np.save(fdir / "stamps.npy", np.zeros((2, 4, 4, 3), dtype=np.uint8))
+    obj_t = pd.DataFrame({"field": ["a", "a", "b", "b"]})
+    np.save(cfg.out / "fields" / "a" / "patch_ood.npy", np.array([1.0, 2.0]))
+    with pytest.raises(SystemExit, match=r"run_l4\.py"):
+        vars(discover)["_load_patch_ood"](cfg, obj_t)
+    # Catch compensating per-field mismatches (3 + 1 == 4 total, wrong per field).
+    np.save(cfg.out / "fields" / "a" / "patch_ood.npy", np.array([1.0, 2.0, 3.0]))
+    np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([4.0]))
+    with pytest.raises(SystemExit, match=r"run_l4\.py"):
+        vars(discover)["_load_patch_ood"](cfg, obj_t)

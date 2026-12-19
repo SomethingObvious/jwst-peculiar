@@ -1283,7 +1283,7 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
             rho[i] = _overdensity_row(colours, i, nb)
     med = float(np.median(rho))
     mad = max(MAD_TO_SIGMA * float(np.median(np.abs(rho - med))), 1e-6)
-    return (rho - med) / mad
+    return np.asarray((rho - med) / mad, dtype=np.float64)
 
 
 def _node_straightness(
@@ -1321,7 +1321,7 @@ def _filter_colour_pairs(pairs: Ints, colours: Floats) -> Ints:
     cnt = ok.sum(axis=1)
     sq_sum = np.where(ok, diff * diff, 0.0).sum(axis=1)
     cd2 = np.where(cnt > 0, sq_sum / np.maximum(cnt, 1), np.inf)
-    return pairs[cd2 <= (2.0 * LENS_COL_SIGMA) ** 2]
+    return np.asarray(pairs[cd2 <= (2.0 * LENS_COL_SIGMA) ** 2], dtype=np.int64)
 
 
 def _chain_scores(xy: Floats, colours: Floats) -> Floats:

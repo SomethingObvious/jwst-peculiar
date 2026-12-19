@@ -22,7 +22,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - working-directory: web
-        run: npm ci && npm run build
+        run: npm ci && npm run check && npm run lint && npm test && npm run build
       - name: Check viewer_static is up to date
         run: |
           git diff --exit-code -- jwst_peculiar/viewer_static
@@ -30,7 +30,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install build twine
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" pyproject.toml
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e ".[dev]" build twine
+      - run: pytest -q
       - run: python -m build
       - run: twine check dist/*
       - uses: actions/upload-artifact@v7
@@ -65,4 +70,4 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1

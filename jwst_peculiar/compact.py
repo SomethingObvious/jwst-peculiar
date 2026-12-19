@@ -38,7 +38,6 @@ from jwst_peculiar.config import (
     to_mjy_sr,
     written,
 )
-from jwst_peculiar.embed import artefact_chances, resolve_device
 from jwst_peculiar.flags import (
     DETECTED,
     MIN_BANDS,
@@ -51,8 +50,6 @@ from jwst_peculiar.flags import (
 from jwst_peculiar.rank import Sky
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import numpy.typing as npt
 
     from jwst_peculiar.config import Config, FitsHDUList
@@ -126,15 +123,6 @@ SNR_TOP = 100.0
 COLD_SN, COLD_DARK = 8.0, 2.0
 COLD_CORE, COLD_INNER = (0.31, 0.41), (0.5, 0.8)
 COLD_SELF, COLD_REACH, COLD_LIGHT = 0.15, 1.5, 4.0
-# These instrumental tests disqualify candidates from every soft-routed lane.
-HARD_INSTRUMENT_TESTS = (
-    "flag_edge",
-    "flag_pixel",
-    "flag_gaia",
-    "flag_sharp",
-    "flag_line",
-    "flag_blob",
-)
 # These astrophysical soft flags route into sidecar lists instead of silent drops.
 SOFT_LANES: dict[str, str] = {
     "blue": "flag_blue",
@@ -145,26 +133,27 @@ SOFT_LANES: dict[str, str] = {
 }
 
 
-def soft_lane_mask(t: pd.DataFrame, lane: str) -> Bools:
-    """Select rows failing only the soft flag for `lane` and no hard test."""
+def soft_lane_mask(t: pd.DataFrame, lane: str, *, skip: tuple[str, ...] = ()) -> Bools:
+    """Select rows failing only the soft flag for `lane` and no other active flag."""
     if lane not in SOFT_LANES:
         msg = f"Unknown soft lane {lane!r}. Choose from {sorted(SOFT_LANES)}."
         raise ValueError(msg)
     target = SOFT_LANES[lane]
-    if target not in t.columns or t.empty:
+    skipped = {f"flag_{k}" for k in skip}
+    if target not in t.columns or target in skipped or t.empty:
         return np.zeros(len(t), bool)
     want = t[target].to_numpy(bool)
-    hard_cols = [c for c in HARD_INSTRUMENT_TESTS if c in t.columns]
-    hard_fail = (
-        t[hard_cols].to_numpy(bool).any(axis=1) if hard_cols else np.zeros(len(t), bool)
-    )
-    other_cols = [c for k, c in SOFT_LANES.items() if k != lane and c in t.columns]
+    other_cols = [
+        c
+        for c in t.columns
+        if c.startswith("flag_") and c != target and c not in skipped
+    ]
     other_fail = (
         t[other_cols].to_numpy(bool).any(axis=1)
         if other_cols
         else np.zeros(len(t), bool)
     )
-    return np.asarray(want & ~hard_fail & ~other_fail, bool)
+    return np.asarray(want & ~other_fail, bool)
 
 
 def has_bands(cfg: Config) -> bool:
@@ -542,7 +531,7 @@ def on_line(t: pd.DataFrame, bands: dict[str, Band], batch: int = 200) -> Bools:
 def _evenness(pts: Floats, sig: Floats) -> float:
     # Return how many arcsec the peak nearest the centre and two like peaks sit
     # off an evenly spaced row.
-    r = np.hypot(*pts.T)
+    r = np.asarray(np.hypot(*pts.T), dtype=float)
     if not len(r) or r.min() > ROW_SAME:
         return np.inf
     c = int(np.argmin(r))
@@ -758,15 +747,6 @@ def _snr_panel(raw: npt.NDArray[np.float32]) -> Floats:
     return np.asarray(small.resize((TILE, TILE), Image.Resampling.BILINEAR), float)
 
 
-def snr_tile(
-    hdus: list[tuple[Any, Any, float]], ra: float, dec: float
-) -> npt.NDArray[np.uint8]:
-    """Cut a tile laid out like `tile` with each panel drawn by its signal to noise."""
-    at = SkyCoord(ra * u.deg, dec * u.deg)
-    img = [_snr_panel(_cutout(h, at)) for h in hdus]
-    return _arrange(img, np.stack([img[3], img[2], img[1]], -1))
-
-
 def _both_tiles(
     hdus: list[tuple[Any, Any, float]], ra: float, dec: float
 ) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
@@ -825,18 +805,14 @@ def _open_hdus(
     return opened, hdus
 
 
-def stamps(
-    cfg: Config,
-    top: pd.DataFrame,
-    draw: Callable[[list[tuple[Any, Any, float]], float, float], Any] = tile,
-) -> npt.NDArray[np.uint8]:
+def stamps(cfg: Config, top: pd.DataFrame) -> npt.NDArray[np.uint8]:
     """Cut a tile for every listed candidate, a mosaic at a time."""
     out = np.zeros((len(top), 2 * TILE, 2 * TILE, 3), np.uint8)
     for name, rows in _mosaic_rows(top).items():
         opened, hdus = _open_hdus(cfg, name)
         try:
             for i in rows:
-                out[i] = draw(hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i]))
+                out[i] = tile(hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i]))
         finally:
             for h in opened:
                 h.close()
@@ -884,7 +860,7 @@ def _score_features(
                 for seed in range(FITS)
             ]
             score[ok] = np.mean(fits_, axis=0)
-        return score
+        return np.asarray(score, dtype=float)
     ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
     score = np.where(ok, 0.0, -np.inf)
     rx = ref_xy[0] if ref_xy is not None else x
@@ -892,7 +868,7 @@ def _score_features(
     if ok.any() and rok.sum() > 1:
         fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
         score[ok] = np.mean(fits_, axis=0)
-    return score
+    return np.asarray(score, dtype=float)
 
 
 def ranked(
@@ -932,8 +908,10 @@ def _write_lanes(
     ref_xy = features(ref_pool, s=s) if len(ref_pool) > 1 else None
     cols = ["id", "field", "label", "ra", "dec", "sn", "a_arcsec", "score"]
     for lane in SOFT_LANES:
-        sub = t.loc[soft_lane_mask(t, lane)].reset_index(drop=True)
+        lane_path = cfg.out / f"compact_{lane}.csv"
+        sub = t.loc[soft_lane_mask(t, lane, skip=s.skip)].reset_index(drop=True)
         if sub.empty:
+            lane_path.unlink(missing_ok=True)
             continue
         x, xe = features(sub, s=s)
         sub["score"] = _score_features(x, xe, ref_xy=ref_xy, use_xd=use_xd)
@@ -941,33 +919,13 @@ def _write_lanes(
         out = ordered.reset_index(drop=True).assign(
             half=CUTOUT / 2, rank=range(1, len(ordered) + 1)
         )
-        with written(cfg.out / f"compact_{lane}.csv") as tmp:
+        with written(lane_path) as tmp:
             out.to_csv(tmp, index=False)
 
 
 def one_a_tile(top: pd.DataFrame, n: int) -> list[int]:
     """Return the first `n` rows of `top` that are not in a higher kept row's tile."""
     return Sky(top).unique(np.arange(len(top)), n)
-
-
-def drop_artefacts(
-    cfg: Config,
-    top: pd.DataFrame,
-    tiles: npt.NDArray[np.uint8],
-    *,
-    models: Path,
-    n: int,
-) -> tuple[pd.DataFrame, npt.NDArray[np.uint8]]:
-    """Return the first `n` candidates and tiles the artefact models let through."""
-    drawn = {"peak": tiles, "snr": stamps(cfg, top, snr_tile)}
-    chance, cut = artefact_chances(models, drawn, device=resolve_device(cfg.device))
-    keep = np.flatnonzero(chance <= cut)[:n]
-    print(f"{int((chance > cut).sum())} of the top {len(chance)} look like artefacts")
-    k = len(keep)
-    out = top.iloc[keep].reset_index(drop=True)
-    return out.assign(
-        artefact=chance[keep], rank=range(1, k + 1), tile=range(k)
-    ), tiles[keep]
 
 
 def _score_batch(
@@ -977,6 +935,10 @@ def _score_batch(
     models: Path,
     device: Any,  # noqa: ANN401 torch.device
 ) -> tuple[pd.DataFrame, npt.NDArray[np.uint8], int]:
+    from jwst_peculiar.embed import (  # noqa: PLC0415 Keep cut workers free of torch/timm.
+        artefact_chances,
+    )
+
     peak, snr = _stamps_both(cfg, batch)
     chance, cut = artefact_chances(models, {"peak": peak, "snr": snr}, device=device)
     good = np.flatnonzero(chance <= cut)
@@ -987,6 +949,10 @@ def _score_batch(
 def _screen_artefacts(
     cfg: Config, pool: pd.DataFrame, *, models: Path, n: int
 ) -> tuple[pd.DataFrame, npt.NDArray[np.uint8]]:
+    from jwst_peculiar.embed import (  # noqa: PLC0415 Keep cut workers free of torch/timm.
+        resolve_device,
+    )
+
     # Expand candidate depth in chunks if artefact rejection leaves fewer than n
     # unique candidates.
     device = resolve_device(cfg.device)
@@ -1042,6 +1008,30 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _write_compact_outputs(
+    out: Path, top: pd.DataFrame, tiles: npt.NDArray[np.uint8]
+) -> None:
+    # Move the old list aside before publishing stamps so a locked list fails
+    # before stamps change, while a locked stamps file restores the old list.
+    list_path = out / LIST
+    backup = out / f".{LIST}.bak"
+    moved = False
+    with written(list_path) as list_to:
+        top.to_csv(list_to, index=False)
+        try:
+            with written(out / STAMPS) as tiles_to:
+                np.save(tiles_to, tiles)
+                if list_path.is_file():
+                    list_path.replace(backup)
+                    moved = True
+        except BaseException:
+            if moved and backup.is_file() and not list_path.exists():
+                backup.replace(list_path)
+            raise
+    if moved:
+        backup.unlink(missing_ok=True)
+
+
 def main(cfg: Config, argv: list[str]) -> int:
     """Rank the unflagged compact candidates and cut tiles for the top of the list."""
     a = _parse_args(argv)
@@ -1068,9 +1058,6 @@ def main(cfg: Config, argv: list[str]) -> int:
     top = top.iloc[keep].reset_index(drop=True)
     top = top.assign(rank=range(1, len(top) + 1), tile=range(len(top)))
     tiles = stamps(cfg, top) if tiles is None else tiles[keep]
-    # Both files land together, or a list could index the last run's tiles.
-    with written(cfg.out / STAMPS) as tiles_to, written(cfg.out / LIST) as list_to:
-        np.save(tiles_to, tiles)
-        top.to_csv(list_to, index=False)
+    _write_compact_outputs(cfg.out, top, tiles)
     print(f"{len(t)} compact candidates, list in {cfg.out / LIST}")
     return 0

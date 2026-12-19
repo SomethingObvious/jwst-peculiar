@@ -23,7 +23,8 @@ dependencies = [
   "numpy",
   "torch>=2.8",
   "timm>=1.0",  # loads the Zoobot encoder
-  "huggingface_hub",
+  "huggingface_hub>=1.0",
+  "safetensors",
   "astropy",
   "Pillow>=9.1",
   "scipy",
@@ -41,6 +42,7 @@ dependencies = [
 dev = [
   "basedpyright",
   "mypy",
+  "numpy<2.6",  # avoid 2.6.0rc1 pulled in by scipy-stubs 1.18.1.2
   "pandas-stubs",
   "pre-commit",
   "pytest",
@@ -71,8 +73,7 @@ jwst_peculiar = ["viewer_static/**/*"]
 [tool.ruff]
 line-length = 88
 target-version = "py311"
-# The training script is kept exactly as it ran for the published weights.
-extend-exclude = ["training"]
+extend-exclude = ["colab/tierb/*.ipynb"]
 preview = true
 
 [tool.ruff.lint]
@@ -171,13 +172,6 @@ reportMissingTypeStubs = false
 reportUnknownMemberType = false
 reportUnknownArgumentType = false
 reportUnknownVariableType = false
-
-[tool.vulture]
-min_confidence = 60
-paths = ["jwst_peculiar", "tests"]
-
-[tool.bandit]
-skips = ["B101"]
 
 [tool.typos.default]
 # Short commit hashes referenced in the documentation.

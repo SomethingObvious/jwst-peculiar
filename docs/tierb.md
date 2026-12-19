@@ -1,19 +1,18 @@
 # Tier B Multi-Engine Anomaly Discovery Modules
 
-`jwst_peculiar.tierb` implements a physics-calibrated multi-engine architecture for JWST anomaly discovery. It is built for hosted Google Colab H100 FP8/BF16 training and chunked Windows RTX 4070 Laptop deployment.
+`jwst_peculiar.tierb` implements a physics-calibrated multi-engine architecture for JWST anomaly discovery. It is built for hosted Google Colab BF16 training (`vit_l_plus_36` and `jwst_vit_1b`) and local GPU inference.
 
 ## Architecture
 
 1. **Radiometric Harmonisation and Zero-Leakage Splits (`jwst_peculiar.tierb.harmonize`)**
-   - 34-band static optical registry covering NIRCam SW/LW, MIRI, and HST ACS/WFC3.
+   - 34-band static optical registry covering 24 NIRCam SW/LW and 10 MIRI imaging filters.
    - ROI-sliced exact affine box-overlap resampling (`resample_affine_area`) using rotated subcells and exact repeated-source-pixel variance multiplicity.
    - Depth-quartile sky-noise calibration (`calibrate_sky_noise`) and 9x9 empirical drizzle autocorrelation $\hat{R}_k$.
    - Sanitised FP24+BF16 storage codec (`pack_sanitized_pair` and `unpack_sanitized_pair`).
-   - Local-density Bayesian astrometric deduplication (`constrained_dedup`) with intra-survey cannot-link constraints that preserve close dual AGN and lensed pairs.
-   - `SplitManifest` with raw blind field cores, 60-arcsec lockout dead zones, 10-arcsec train/val boundary exclusion, and cross-survey `entity_ids` unification.
+   - `SplitManifest` with raw blind field cores, 60-arcsec lockout dead zones, and 10-arcsec train/val boundary exclusion (`constrained_dedup` is available as a helper for multi-survey catalogues).
 
 2. **Engine 1: Variable-Band Foundation Backbone (`jwst_peculiar.tierb.backbone`)**
-   - `PackedFilmDofaStem` with a non-overlapping 2x2 stride-2 stem, 2D physical Axial RoPE at a unified 0.24-arcsec cadence (`T = 224`), leak-free visible band pooling, and mask-token spatial occlusion.
+   - `PackedFilmDofaStem` with a non-overlapping 2x2 stride-2 stem, 2D physical Axial RoPE at a unified 0.24-arcsec cadence (`T = 224` for `vit_l_plus`, `T = 236` for `vit_l_plus_36`), leak-free visible band pooling, and mask-token spatial occlusion.
    - `JWSTFoundationBackbone` with pre-RMSNorm SwiGLU blocks, QK-RMSNorm, LayerScale, optional gradient checkpointing, an asymmetric `JEPAPredictor`, and a masked `PixelReconstructionDecoder`.
    - `FP32MasterEMA` storing serializable FP32 master shadow weights so BF16 EMA updates do not freeze at $\tau = 0.9998$.
    - `engine1_total_loss` combining JEPA latent prediction, depth-invariant `pseudo_huber_wht_loss`, and LeJEPA trapezoidal `sigreg_loss`.
@@ -38,5 +37,7 @@
 
 - **Stage 0 Smoke Gates:** [tierb_stage0_smoke.ipynb](../colab/tierb/tierb_stage0_smoke.ipynb) or `python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 0.2,0.3,0.4,0.5`.
 - **Stage 0 DJA v7 Harvester (CPU High-RAM):** [tierb_stage0_harvest.ipynb](../colab/tierb/tierb_stage0_harvest.ipynb) or `python -m jwst_peculiar.tierb.harvest --out-dir /content/drive/MyDrive/jwst_tierb_shards --max-fields 8`.
-- **Stage 1 Training (H100):** [tierb_stage1_train.ipynb](../colab/tierb/tierb_stage1_train.ipynb) or `python -m jwst_peculiar.tierb.cloud train --preset jwst_vit_1b --work-dir /content/tierb_run --sync-dir /content/drive/MyDrive/jwst_tierb_ckpts --shard-manifest /content/drive/MyDrive/jwst_tierb_shards/shard_manifest.json`.
-- **Windows RTX 4070 Deployment:** `python -m jwst_peculiar.tierb.deploy_laptop --work-dir <dir> --n-objects 200000 --plan-only`.
+- **Stage 1 Training (L4/H100):** [tierb_stage1_train.ipynb](../colab/tierb/tierb_stage1_train.ipynb) or `python -m jwst_peculiar.tierb.cloud train --preset vit_l_plus_36 --max-steps 50000 --batch-size 8 --grad-accum-steps 8 --work-dir /content/tierb_run --sync-dir /content/drive/MyDrive/jwst_tierb_ckpts --shard-manifest /content/drive/MyDrive/jwst_tierb_shards/shard_manifest.json` (`--max-steps` defaults to 100).
+- **Engine 2 Spectral Alignment:** `python -m jwst_peculiar.tierb.stage_e2 --backbone-preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <img_manifest> --nirspec-manifest <nirspec_manifest> --work-dir <dir>`.
+- **Engine 3 and Engine 4 Blind Scoring:** `python -m jwst_peculiar.tierb.stage_e34 engine4_blind --preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <ref_manifest> --blind-manifest <blind_manifest> --work-dir <dir>`.
+- **Local 8 GB Laptop Deployment (`jwst_peculiar.tierb.deploy_laptop`):** Isolated chunked multi-pass inference with memmap outputs and per-chunk resume markers for RTX 4070-class laptop GPUs.

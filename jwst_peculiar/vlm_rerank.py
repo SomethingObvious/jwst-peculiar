@@ -36,7 +36,7 @@ def _stretch_u8(arr: npt.NDArray[np.generic]) -> npt.NDArray[np.uint8]:
     # A soft arcsinh stretch keeps faint outskirts visible alongside bright cores.
     curved = np.arcsinh(5.0 * scaled) / np.arcsinh(5.0)
     out = np.where(finite, curved * 255.0, 0.0)
-    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+    return np.asarray(np.clip(out, 0.0, 255.0), dtype=np.uint8)
 
 
 def _rgb_panel(rgb: npt.NDArray[np.generic]) -> Image.Image:

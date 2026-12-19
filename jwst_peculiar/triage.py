@@ -44,7 +44,6 @@ BLOCK_FLOATS = 2_000_000
 DPP_QUALITY = 0.65
 DPP_MIN_WEIGHT = 0.01
 DPP_MAX_WEIGHT = 0.99
-DPP_SCORE_Q = 0.9999
 GPD_SHAPE_MIN = -0.20
 GPD_SHAPE_MAX = 0.50
 # A small isotropic ridge keeps the DPP kernel full-rank even when k > embedding dim.
@@ -70,13 +69,6 @@ def _robust_standardize(x: Floats) -> Floats:
     std = np.std(x, axis=0)
     scale = np.where(mad > EPS, mad, np.where(std > EPS, std, 1.0))
     return np.asarray((x - med) / scale, dtype=float)
-
-
-def _robust_z(v: Floats) -> Floats:
-    med = float(np.median(v))
-    mad = MAD_SCALE * float(np.median(np.abs(v - med)))
-    scale = mad if mad > EPS else float(np.std(v))
-    return np.asarray((v - med) / (scale if scale > EPS else 1.0), dtype=float)
 
 
 def _unit_rows(x: Floats) -> Floats:
@@ -211,8 +203,8 @@ def cross_modal_tension(
         return out
     m_pca = _top_pca(m_arr[idx], PCA_DIM)
     s_std = _robust_standardize(s_arr[idx])
-    z_m2s = _robust_z(_loo_ridge_rms(m_pca, s_std, alpha))
-    z_s2m = _robust_z(_loo_ridge_rms(s_std, m_pca, alpha))
+    z_m2s = _robust_standardize(_loo_ridge_rms(m_pca, s_std, alpha))
+    z_s2m = _robust_standardize(_loo_ridge_rms(s_std, m_pca, alpha))
     out[idx] = np.maximum(z_m2s, z_s2m)
     return out
 
@@ -444,60 +436,32 @@ def _lane_quotas(
 def _top_unseen(scores: Floats, taken: set[int], quota: int) -> list[int]:
     if quota <= 0:
         return []
-    picks: list[int] = []
-    for i in np.argsort(-scores):
-        idx = int(i)
-        if not np.isfinite(scores[idx]):
-            continue
-        if idx in taken:
-            continue
-        picks.append(idx)
-        taken.add(idx)
-        if len(picks) == quota:
-            break
+    picks = [
+        int(i)
+        for i in np.argsort(-scores)
+        if np.isfinite(scores[int(i)]) and int(i) not in taken
+    ][:quota]
+    taken.update(picks)
     return picks
 
 
 def _interleave_lanes(
     lanes: list[tuple[str, list[int], Floats]],
 ) -> list[tuple[int, str, float]]:
-    cursors = [0] * len(lanes)
-    totals = [max(len(items), 1) for _, items, _ in lanes]
-    rows: list[tuple[int, str, float]] = []
-    while True:
-        best_lane = -1
-        best_progress = np.inf
-        for lane_i, (_, items, _) in enumerate(lanes):
-            pos = cursors[lane_i]
-            if pos < len(items):
-                progress = pos / totals[lane_i]
-                if progress < best_progress:
-                    best_progress = progress
-                    best_lane = lane_i
-        if best_lane < 0:
-            break
-        name, items, sc = lanes[best_lane]
-        idx = items[cursors[best_lane]]
-        cursors[best_lane] += 1
-        rows.append((idx, name, float(sc[idx])))
-    return rows
+    keyed = sorted(
+        (pos / len(items), li, idx, name, float(sc[idx]))
+        for li, (name, items, sc) in enumerate(lanes)
+        for pos, idx in enumerate(items)
+    )
+    return [(idx, name, s) for _, _, idx, name, s in keyed]
 
 
-def _queue_frame(merged: list[tuple[int, str, float]]) -> pd.DataFrame:
-    if not merged:
-        return pd.DataFrame({
-            "index": pd.Series(dtype=int),
-            "lane": pd.Series(dtype=str),
-            "score": pd.Series(dtype=float),
-            "rank": pd.Series(dtype=int),
-        })
-    indices, lane_names, lane_scores = zip(*merged, strict=True)
-    return pd.DataFrame({
-        "index": list(indices),
-        "lane": list(lane_names),
-        "score": list(lane_scores),
-        "rank": list(range(1, len(merged) + 1)),
-    })
+def queue_frame(merged: list[tuple[int, str, float]]) -> pd.DataFrame:
+    """Format `(index, lane, score)` rows as a ranked triage queue DataFrame."""
+    out = pd.DataFrame(merged, columns=["index", "lane", "score"])
+    return out.astype({"index": int, "score": float}).assign(
+        rank=range(1, len(out) + 1)
+    )
 
 
 def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus embedding and queue options
@@ -533,4 +497,4 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
         ("explore", explore_picks, exp_s),
         ("disagree", _top_unseen(dis_s, taken, q_dis), dis_s),
     ])
-    return _queue_frame(merged)
+    return queue_frame(merged)

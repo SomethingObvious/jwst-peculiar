@@ -124,7 +124,7 @@ function csvRecords(text: string): [string, Record<string, string>][] {
   const fields = ['verdict', 'star', 'note'].filter((f) => head.includes(f));
   if (k < 0 || !fields.length) {
     throw new Error(
-      `The file needs a key column and one of verdict, star and note. Its header is ${head.join(', ').slice(0, 80)}`,
+      `The file needs a key column and one of verdict, star, and note. Its header is ${head.join(', ').slice(0, 80)}`,
     );
   }
   return rows.flatMap((r): [string, Record<string, string>][] => {
@@ -208,9 +208,13 @@ export class Verdicts {
             updated: v.updated ?? '',
           });
         }
+      } else if (this.writable) {
+        throw new Error(await reason(res));
       }
-    } catch {
-      // A run with no verdicts yet has no verdicts.json, which is fine.
+    } catch (err) {
+      if (this.writable) {
+        throw err;
+      }
     }
     if (this.writable) {
       const pending = (readJson(this.pendingKey) as Pending[] | null) ?? [];
@@ -226,12 +230,7 @@ export class Verdicts {
         void this.flush();
       }
     } else {
-      const local =
-        (readJson(this.localKey) as Record<string, VerdictRecord> | null) ?? {};
-      for (const [k, v] of Object.entries(local)) {
-        this.map.set(k, v);
-      }
-      this.state = { kind: 'local', count: this.reviewedCount() };
+      this.mergeLocal();
       addEventListener('storage', (e) => {
         if (e.key === this.localKey) {
           this.mergeLocal();
@@ -306,6 +305,9 @@ export class Verdicts {
   private settle(key: string, item: Pending, refused: boolean) {
     // Only drop it if nothing newer for this key arrived while the request was out.
     if (this.queue.get(key) !== item) {
+      if (!refused) {
+        this.confirmed.set(key, { ...item, updated: now() });
+      }
       return;
     }
     this.queue.delete(key);

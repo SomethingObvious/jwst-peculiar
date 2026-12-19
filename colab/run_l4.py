@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -48,12 +49,21 @@ def unpack_to_local(drive_dir: Path, tar_name: str, dest: Path) -> Path:
     if dest.exists():
         return dest
     t0 = time.monotonic()
-    dest.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.with_name(f"{dest.name}.tmp")
+    if tmp_dest.exists():
+        shutil.rmtree(tmp_dest)
+    tmp_dest.mkdir(parents=True, exist_ok=True)
     local_tar = dest.parent / tar_name
     shutil.copy2(src, local_tar)
-    with tarfile.open(local_tar, "r") as archive:
-        archive.extractall(dest, filter="data")
-    local_tar.unlink()
+    try:
+        with tarfile.open(local_tar, "r") as archive:
+            archive.extractall(tmp_dest, filter="data")
+        tmp_dest.replace(dest)
+    except BaseException:
+        shutil.rmtree(tmp_dest, ignore_errors=True)
+        raise
+    finally:
+        local_tar.unlink(missing_ok=True)
     sys.stdout.write(
         f"Unpacked {tar_name} to {dest} in {time.monotonic() - t0:.1f}s\n",
     )
@@ -80,7 +90,8 @@ def _field_tokens(
     patch_size: int | None,
 ) -> tuple[np.ndarray, np.ndarray, int | None]:
     """Extract float16 spatial patch tokens and a sky mask for one stamp file."""
-    device = torch.device("cuda")
+    first_param = next(net.parameters(), None)
+    device = first_param.device if first_param is not None else torch.device("cpu")
     stamps = np.load(sf, mmap_mode="r")
     batches: list[np.ndarray] = []
     for start in range(0, len(stamps), batch_size):
@@ -99,13 +110,20 @@ def _extract_tokens(
     net: torch.nn.Module,
     stamp_files: list[Path],
     batch_size: int,
-) -> tuple[np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Extract float16 spatial patch tokens and sky masks across stamp files."""
+    first_param = next(net.parameters(), None)
+    dev_type = first_param.device.type if first_param is not None else "cpu"
     all_tokens: list[np.ndarray] = []
     all_masks: list[np.ndarray] = []
     patch_size: int | None = None
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+    with (
+        torch.inference_mode(),
+        torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type == "cuda"),
+    ):
         for sf in stamp_files:
+            if len(np.load(sf, mmap_mode="r")) == 0:
+                continue
             tok, mask, patch_size = _field_tokens(
                 net,
                 sf,
@@ -114,15 +132,20 @@ def _extract_tokens(
             )
             all_tokens.append(tok)
             all_masks.append(mask)
+    if not all_tokens:
+        return np.zeros((0, 0, 0), dtype=np.float16), np.zeros((0, 0), dtype=bool)
     tokens = np.concatenate(all_tokens, axis=0)
-    masks: np.ndarray | None = np.concatenate(all_masks, axis=0)
-    if masks is not None and masks.shape[1] != tokens.shape[1]:
-        masks = None
+    masks = np.concatenate(all_masks, axis=0)
+    if masks.shape[1] != tokens.shape[1]:
+        msg = f"Mask patch count {masks.shape[1]} != token count {tokens.shape[1]}"
+        raise ValueError(msg)
     return tokens, masks
 
 
-def _score_cohorts(tokens: np.ndarray, masks: np.ndarray | None) -> np.ndarray:
+def _score_cohorts(tokens: np.ndarray, masks: np.ndarray) -> np.ndarray:
     """Run MuSc patch scoring in shuffled 128-object cohorts to bound memory."""
+    if len(tokens) < 2:  # noqa: PLR2004 MuSc needs at least two objects to compare.
+        return np.zeros(len(tokens), dtype=np.float32)
     rng = np.random.default_rng(0)
     perm = rng.permutation(len(tokens))
     scores = np.zeros(len(tokens), dtype=np.float32)
@@ -130,10 +153,9 @@ def _score_cohorts(tokens: np.ndarray, masks: np.ndarray | None) -> np.ndarray:
         idx = perm[start : start + COHORT_SIZE]
         if len(idx) < MIN_COHORT:
             idx = perm[-COHORT_SIZE:]
-        m_sub = masks[idx] if masks is not None else None
         sc, _ = musc_patch_scores(
             tokens[idx].astype(np.float32),
-            masks=m_sub,
+            masks=masks[idx],
             k=5,
             top_q=3,
         )
@@ -141,28 +163,49 @@ def _score_cohorts(tokens: np.ndarray, masks: np.ndarray | None) -> np.ndarray:
     return scores
 
 
+def _write_field_patch_ood(
+    fields_out: Path,
+    stamp_files: list[Path],
+    *,
+    counts: list[int],
+    scores: np.ndarray,
+) -> None:
+    off = 0
+    for sf, count in zip(stamp_files, counts, strict=True):
+        fdir = fields_out / sf.parent.name
+        fdir.mkdir(parents=True, exist_ok=True)
+        np.save(fdir / "patch_ood.npy", scores[off : off + count])
+        off += count
+
+
 def run_euclid_patch_ood(work: Path, out_dir: Path, batch_size: int = 256) -> Path:
-    """Compute euclid-dr1-mae localised patch OOD scores and write patch_ood.npy."""
-    device = torch.device("cuda")
-    net = timm.create_model(
-        ENCODERS["euclid-mae"],
-        pretrained=True,
-        num_classes=0,
+    """Compute euclid-dr1-mae localised patch OOD scores per field."""
+    net = (
+        timm
+        .create_model(
+            ENCODERS["euclid-mae"],
+            pretrained=True,
+            num_classes=0,
+        )
+        .eval()
+        .to(torch.device("cuda"))
     )
-    net = net.eval().to(device)
-    compiled = torch.compile(net, mode="reduce-overhead")
     stamp_files = sorted(work.glob("fields/*/stamps.npy"))
     if not stamp_files:
         msg = f"No fields/*/stamps.npy found in {work}"
         raise FileNotFoundError(msg)
     t0 = time.monotonic()
-    tokens, masks = _extract_tokens(compiled, stamp_files, batch_size)  # type: ignore[arg-type]
+    counts = [len(np.load(sf, mmap_mode="r")) for sf in stamp_files]
+    tokens, masks = _extract_tokens(net, stamp_files, batch_size)
     scores = _score_cohorts(tokens, masks)
-    dest = out_dir / "patch_ood.npy"
-    np.save(dest, scores)
+    fields_out = out_dir / "fields"
+    _write_field_patch_ood(fields_out, stamp_files, counts=counts, scores=scores)
     elapsed = time.monotonic() - t0
-    sys.stdout.write(f"Saved {dest} ({len(scores)} objects) in {elapsed:.1f}s\n")
-    return dest
+    sys.stdout.write(
+        f"Saved per-field patch_ood.npy under {fields_out} ({len(scores)} objects) "
+        f"in {elapsed:.1f}s\n",
+    )
+    return fields_out
 
 
 def _train_epoch(
@@ -214,21 +257,33 @@ def _load_mae_data(
     )
 
 
+def _restore_mae_scheduler(
+    opt: torch.optim.Optimizer,
+    sched: torch.optim.lr_scheduler.CosineAnnealingLR,
+    *,
+    saved_sched: dict[str, object],
+    mae_epochs: int,
+    mae_lr: float,
+) -> None:
+    sched.load_state_dict(saved_sched)
+    sched.T_max = mae_epochs
+    sched.base_lrs = [mae_lr] * len(opt.param_groups)
+    for g, base in zip(opt.param_groups, sched.base_lrs, strict=True):
+        g["lr"] = (
+            base * (1.0 + math.cos(math.pi * sched.last_epoch / sched.T_max)) / 2.0
+        )
+
+
 def run_native_fits_mae(cfg: RunConfig, out_dir: Path, local_dir: Path) -> Path:
     """Train NativeFitsMAE in BF16 on local SSD cutouts with Drive checkpoints."""
     device = torch.device("cuda")
     tensors = _load_mae_data(cfg, local_dir, device)
     model = NativeFitsMAE(
-        img_size=int(tensors[0].shape[-1]),
         patch_size=DEFAULT_PATCH_SIZE,
         embed_dim=256,
         depth=6,
         heads=8,
     ).to(device)
-    ckpt = out_dir / "native_fits_mae.pt"
-    if ckpt.exists():
-        model.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
-    compiled = torch.compile(model, mode="reduce-overhead")
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.mae_lr,
@@ -236,8 +291,28 @@ def run_native_fits_mae(cfg: RunConfig, out_dir: Path, local_dir: Path) -> Path:
         fused=True,
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.mae_epochs)
+    ckpt = out_dir / "native_fits_mae.pt"
+    start_epoch = 1
+    if ckpt.exists():
+        saved = torch.load(ckpt, map_location=device, weights_only=True)
+        if isinstance(saved, dict) and "model" in saved:
+            model.load_state_dict(saved["model"])
+            if "opt" in saved:
+                opt.load_state_dict(saved["opt"])
+            if "sched" in saved:
+                _restore_mae_scheduler(
+                    opt,
+                    sched,
+                    saved_sched=saved["sched"],
+                    mae_epochs=cfg.mae_epochs,
+                    mae_lr=cfg.mae_lr,
+                )
+            start_epoch = int(saved.get("epoch", 0)) + 1
+        else:
+            model.load_state_dict(saved)
+    compiled = torch.compile(model, mode="reduce-overhead")
     t0 = time.monotonic()
-    for epoch in range(1, cfg.mae_epochs + 1):
+    for epoch in range(start_epoch, cfg.mae_epochs + 1):
         loss = _train_epoch(
             compiled,  # type: ignore[arg-type]
             model,
@@ -247,10 +322,19 @@ def run_native_fits_mae(cfg: RunConfig, out_dir: Path, local_dir: Path) -> Path:
         )
         sched.step()
         if epoch % CHECKPOINT_EVERY == 0 or epoch == cfg.mae_epochs:
-            torch.save(model.state_dict(), ckpt)
-            elapsed = time.monotonic() - t0
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model": model.state_dict(),
+                    "opt": opt.state_dict(),
+                    "sched": sched.state_dict(),
+                },
+                ckpt.with_suffix(".tmp"),
+            )
+            ckpt.with_suffix(".tmp").replace(ckpt)
             sys.stdout.write(
-                f"epoch {epoch:03d}/{cfg.mae_epochs} loss={loss:.4f} {elapsed:.0f}s\n",
+                f"epoch {epoch:03d}/{cfg.mae_epochs} loss={loss:.4f} "
+                f"{time.monotonic() - t0:.0f}s\n",
             )
     return ckpt
 

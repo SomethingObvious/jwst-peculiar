@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { parseRank, passesReview, runBase } from '../src/lib/checks';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { focusKind, parseRank, passesReview, runBase } from '../src/lib/checks';
 import { TileFrame } from '../src/lib/frame';
 import type { Filters, MosaicInfo, TileInfo, VerdictRecord } from '../src/lib/types';
 import { tanOf } from '../src/lib/wcs';
@@ -88,5 +88,41 @@ describe('passesReview', () => {
     expect(passesReview(f('all'), 'ring', 'a:1 jw01', ring)).toBe(true);
     expect(passesReview(f('all'), 'jw01', 'a:1 jw01', undefined)).toBe(true);
     expect(passesReview(f('all'), 'arc', 'a:1 jw01', ring)).toBe(false);
+  });
+});
+
+describe('focusKind', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('treats text inputs and selects as typing, but not checkboxes or files', () => {
+    const Input = function Input(
+      this: { isContentEditable: boolean; type: string },
+      type: string,
+    ) {
+      this.isContentEditable = false;
+      this.type = type;
+    } as unknown as new (type: string) => HTMLElement;
+    const TextArea = function TextArea(this: { isContentEditable: boolean }) {
+      this.isContentEditable = false;
+    } as unknown as new () => HTMLElement;
+    const Select = function Select(this: { isContentEditable: boolean }) {
+      this.isContentEditable = false;
+    } as unknown as new () => HTMLElement;
+    vi.stubGlobal('HTMLInputElement', Input);
+    vi.stubGlobal('HTMLTextAreaElement', TextArea);
+    vi.stubGlobal('HTMLSelectElement', Select);
+
+    expect(focusKind(new Input('text'))).toBe(true);
+    expect(focusKind(new TextArea())).toBe(true);
+    expect(focusKind(new Select())).toBe(true);
+    expect(focusKind(new Input('checkbox'))).toBe(false);
+    expect(focusKind(new Input('file'))).toBe(false);
+    expect(focusKind(new Input('button'))).toBe(false);
+    expect(focusKind({ isContentEditable: true } as unknown as HTMLElement)).toBe(true);
+    expect(focusKind({ isContentEditable: false } as unknown as HTMLElement)).toBe(
+      false,
+    );
   });
 });

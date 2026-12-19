@@ -201,10 +201,12 @@ def _score_snr_point(
         float(np.std(null_arr)), 1e-6
     )
     auc = float(
-        roc_auc_score(
-            np.concatenate([np.zeros(len(null_arr)), np.ones(len(pos))]),
-            np.concatenate([null_arr, pos]),
-        )
+        np.asarray(
+            roc_auc_score(
+                np.concatenate([np.zeros(len(null_arr)), np.ones(len(pos))]),
+                np.concatenate([null_arr, pos]),
+            )
+        ).item()
     )
     return CeilingPoint(
         target_snr=snr,
@@ -270,7 +272,7 @@ def _sed_auroc(
         all_f, np.ones_like(all_f), lam_um=lam, dlam_um=dlam
     )[key]
     labels = np.concatenate([np.zeros(len(neg)), np.ones(len(pos))])
-    return float(roc_auc_score(labels, bf))
+    return float(np.asarray(roc_auc_score(labels, bf)).item())
 
 
 def _offgrid_background(rng: np.random.Generator, lam: Floats, n_per: int) -> Floats:

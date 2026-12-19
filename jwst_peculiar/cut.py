@@ -28,6 +28,7 @@ from PIL import Image
 import pyvo
 import requests
 from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from scipy.ndimage import maximum as ndimage_max
 from scipy.spatial import cKDTree
 from typing_extensions import override
 
@@ -49,6 +50,7 @@ from jwst_peculiar.config import (
     written,
 )
 from jwst_peculiar.flags import blobs, flags, grid, stamp_pixels
+from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -291,9 +293,11 @@ def _same_grid(a: Band, b: Band) -> bool:
     if a.wcs is None or b.wcs is None:
         return True
     return bool(
-        np.allclose(a.wcs.wcs.crpix, b.wcs.wcs.crpix)
-        and np.allclose(a.wcs.wcs.crval, b.wcs.wcs.crval)
-        and np.allclose(a.wcs.pixel_scale_matrix, b.wcs.pixel_scale_matrix)
+        np.allclose(a.wcs.wcs.crpix, b.wcs.wcs.crpix, rtol=0.0, atol=1e-3)
+        and np.allclose(a.wcs.wcs.crval, b.wcs.wcs.crval, rtol=0.0, atol=1e-8)
+        and np.allclose(
+            a.wcs.pixel_scale_matrix, b.wcs.pixel_scale_matrix, rtol=1e-6, atol=1e-12
+        )
     )
 
 
@@ -378,23 +382,48 @@ def _union_miri(
     return pd.concat([base_t, kept], ignore_index=True), out_map
 
 
+def _chi2_flux_max(
+    t: pd.DataFrame,
+    segmap: npt.NDArray[np.int32],
+    *,
+    bands: dict[str, Band],
+    ref: Band,
+) -> None:
+    """Replace chi-sigma max_value with peak flux over the aligned flux bands."""
+    peak = np.full(ref.data.shape, -np.inf, dtype=np.float32)
+    for b in bands.values():
+        aligned, _ = _align_to_ref(b, ref)
+        peak = np.fmax(peak, aligned)
+    labels = t["label"].to_numpy(int)
+    vals = np.asarray(ndimage_max(peak, labels=segmap, index=labels), dtype=np.float64)
+    t["max_value"] = np.where(np.isfinite(vals), vals, 0.0)
+
+
 def detect_chi2(
     bands: dict[str, Band],
     ref_name: str,
     *,
     s: Settings = compact.DEFAULT,
+    max_bands: tuple[str, ...] | None = None,
 ) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
     """Detect on an inverse-variance chi2 stack, unioned with MIRI if present."""
     stack = chi2_band(bands, ref_name)
     t, segmap = detect(stack, s=s)
     miri = tuple(b for b in bands if is_miri(b))
-    if not miri or len(miri) == len(bands):
-        return t, segmap
-    try:
-        extra = detect(chi2_band(bands, ref_name, include=miri), s=s)
-    except NoData:
-        return t, segmap
-    return _union_miri((t, segmap), extra, bands[ref_name])
+    if miri and len(miri) != len(bands):
+        try:
+            extra = detect(chi2_band(bands, ref_name, include=miri), s=s)
+        except NoData:
+            pass
+        else:
+            t, segmap = _union_miri((t, segmap), extra, bands[ref_name])
+    flux_bands = (
+        {b: bands[b] for b in max_bands if b in bands}
+        if max_bands is not None
+        else bands
+    )
+    _chi2_flux_max(t, segmap, bands=flux_bands, ref=bands[ref_name])
+    return t, segmap
 
 
 def blank_sky(
@@ -478,7 +507,7 @@ def photometry(
         factor = factors[r]
         tag = f"{name}_{round(r * 100):02d}"
         t[f"f_{tag}"] = flux * njy
-        t[f"e_{tag}"] = factor * noise * njy
+        t[f"e_{tag}"] = np.where(bad, np.nan, factor * noise * njy)
         # With no blank sky in this band to measure noise on, it counts as
         # uncovered.
         t["cover"] &= ~bad & np.isfinite(factor)
@@ -579,27 +608,50 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     return got
 
 
+def _gaia_once(url: str, q: str) -> pd.DataFrame:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pyvo.dal.DALOverflowWarning)
+        got: pd.DataFrame = (
+            pyvo.dal
+            .TAPService(url, session=PatientSession())
+            .run_sync(q)
+            .to_table()
+            .to_pandas()
+        )
+        return got
+
+
 def _query_gaia(q: str, name: str) -> pd.DataFrame:
     """Run a query on each of GAIA_TAP in turn and retry after each of GAIA_WAITS."""
     errors: list[Exception] = []
+    overflowed: set[str] = set()
     for wait in (0, *GAIA_WAITS):
         time.sleep(wait)
         for url in GAIA_TAP:
+            if url in overflowed:
+                continue
             try:
-                got: pd.DataFrame = (
-                    pyvo.dal
-                    .TAPService(url, session=PatientSession())
-                    .run_sync(q)
-                    .to_table()
-                    .to_pandas()
-                )
+                return _gaia_once(url, q)
+            except pyvo.dal.DALOverflowWarning as err:
+                overflowed.add(url)
+                errors.append(err)
             except (pyvo.dal.DALAccessError, requests.RequestException) as err:
                 errors.append(err)
-            else:
-                return got
-    msg = f"Couldn't query Gaia for {name} ({errors[-1]})."
+        if len(overflowed) == len(GAIA_TAP):
+            break
+    overflow = next(
+        (e for e in errors if isinstance(e, pyvo.dal.DALOverflowWarning)), None
+    )
+    if overflow is not None:
+        msg = (
+            f"Gaia query for {name} was truncated by the server. "
+            "Pass a local gaia CSV or set gaia: false to skip spikes."
+        )
+        raise SystemExit(msg) from overflow
+    last = errors[-1]
+    msg = f"Couldn't query Gaia for {name} ({last})."
     msg += " Set gaia: false to skip spikes."
-    raise SystemExit(msg) from errors[-1]
+    raise SystemExit(msg) from last
 
 
 def _cone(t: pd.DataFrame) -> str:
@@ -650,6 +702,7 @@ class Measured:
     origin: tuple[int, int] = (0, 0)
     all_seg: pd.DataFrame | None = None
     factors: dict[str, dict[float, float]] | None = None
+    red: pd.DataFrame | None = None
 
 
 def _own(
@@ -701,7 +754,7 @@ def _run_detect(
     cfg: Config, bands: dict[str, Band]
 ) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
     if cfg.detect == CHI2_DETECT:
-        return detect_chi2(bands, cfg.ref_band(), s=cfg.settings)
+        return detect_chi2(bands, cfg.ref_band(), s=cfg.settings, max_bands=cfg.colour)
     return detect(bands[cfg.detect], s=cfg.settings)
 
 
@@ -823,6 +876,112 @@ def _margin_big(m: Measured, s: Settings) -> pd.DataFrame:
     return out
 
 
+def _label_sky_map(name: str, frame: pd.DataFrame) -> dict[str, tuple[float, float]]:
+    return {
+        f"{name}:{int(lab)}": (float(ra), float(dec))
+        for lab, ra, dec in zip(
+            frame["label"].to_numpy(int),
+            frame["ra"].to_numpy(float),
+            frame["dec"].to_numpy(float),
+            strict=True,
+        )
+    }
+
+
+def _sky_moved(p0: tuple[float, float], p1: tuple[float, float]) -> bool:
+    dra = ((p1[0] - p0[0] + 180.0) % 360.0 - 180.0) * np.cos(np.radians(p0[1]))
+    return float(np.hypot(dra, p1[1] - p0[1])) * 3600.0 > 0.3  # noqa: PLR2004 Match radius is 0.3 arcsec.
+
+
+def _verdict_label(key: str) -> int | None:
+    _, _, tail = key.rpartition(":")
+    return int(tail) if tail.isdigit() else None
+
+
+def _red_verdict_maps(
+    cfg: Config, name: str, *, out: Path, m: Measured
+) -> tuple[
+    dict[str, tuple[float, float]],
+    dict[str, tuple[float, float]],
+    pd.DataFrame | None,
+]:
+    old_compact = out / compact.LIST
+    if not old_compact.is_file():
+        old_compact = out / f".{compact.LIST}.prev"
+    if not old_compact.is_file():
+        return {}, {}, None
+    prior = pd.read_csv(old_compact, usecols=["label", "ra", "dec"])
+    prior_red = prior.loc[prior["label"].to_numpy(int) >= compact.OFFSET]
+    if prior_red.empty:
+        return {}, {}, None
+    old_map = _label_sky_map(name, prior_red)
+    if not compact.has_bands(cfg):
+        return old_map, {}, None
+    try:
+        new_red = red_only(cfg, name, m)
+    except NoData:
+        new_red = m.seg.iloc[:0]
+    return old_map, _label_sky_map(name, new_red), new_red
+
+
+def _check_verdict_positions(
+    cfg: Config, name: str, *, out: Path, m: Measured
+) -> pd.DataFrame | None:
+    """Stop a recut if any saved verdict's FIELD:LABEL moved over 0.3 arcsec."""
+    keys = [k for k in read_verdicts(cfg.out) if k.startswith(f"{name}:")]
+    if not keys:
+        return None
+    old_map: dict[str, tuple[float, float]] = {}
+    new_map: dict[str, tuple[float, float]] = {}
+    old_seg = (
+        out / "segments.csv"
+        if (out / "segments.csv").is_file()
+        else out / "objects.csv"
+    )
+    if not old_seg.is_file():
+        msg = (
+            f"{name} has {len(keys)} verdict(s) but no earlier cut to check them "
+            "against. Move verdicts.csv aside or start a new run folder."
+        )
+        raise SystemExit(msg)
+    old_map.update(
+        _label_sky_map(name, pd.read_csv(old_seg, usecols=["label", "ra", "dec"]))
+    )
+    new_map.update(_label_sky_map(name, m.seg))
+    pre_red: pd.DataFrame | None = None
+    if any(
+        (lab := _verdict_label(k)) is not None and lab >= compact.OFFSET for k in keys
+    ):
+        old_red, new_red_map, pre_red = _red_verdict_maps(cfg, name, out=out, m=m)
+        old_map.update(old_red)
+        new_map.update(new_red_map)
+    moved = [
+        k
+        for k in keys
+        if k in old_map and (k not in new_map or _sky_moved(old_map[k], new_map[k]))
+    ]
+    if moved:
+        sample = ", ".join(moved[:5])
+        msg = (
+            f"Recutting {name} would renumber {len(moved)} verdicted object(s) "
+            f"({sample}). Move verdicts.csv aside or start a new run folder."
+        )
+        raise SystemExit(msg)
+    return pre_red
+
+
+def _clear_field_markers(out: Path) -> None:
+    # Keep the old compact list aside until cut_compact finishes so an
+    # interrupted redo still guards red-only verdicts on retry.
+    if (out / compact.LIST).is_file():
+        (out / compact.LIST).replace(out / f".{compact.LIST}.prev")
+    for marker in ("stamps.npy", "patch_ood.npy"):
+        (out / marker).unlink(missing_ok=True)
+    # Embeddings of the stamps these replace would be paired with the wrong objects.
+    for old in out.glob("embeddings*.npy"):
+        old.unlink()
+
+
 def cut_objects(
     cfg: Config, name: str, m: Measured, *, lone: pd.DataFrame
 ) -> pd.DataFrame:
@@ -846,6 +1005,7 @@ def cut_objects(
     t["flag_outshone"] = outshone(cut)
     t["flags_version"] = OBJECT_VERSION
     out = cfg.out / "fields" / name
+    _clear_field_markers(out)
     with written(out / "segments.csv") as tmp:
         seg.to_csv(tmp, index=False)
     with written(out / "objects.csv") as tmp:
@@ -853,9 +1013,6 @@ def cut_objects(
     with written(out / "noise.json") as tmp:
         tmp.write_text(json.dumps(m.noise), encoding="utf-8")
     describe(out, bands[cfg.colour[1]], cfg.colour)
-    # Embeddings of the stamps these replace would be paired with the wrong objects.
-    for old in out.glob("embeddings*.npy"):
-        old.unlink()
     # Write stamps.npy last because a field with stamps.npy counts as cut.
     with written(out / "stamps.npy") as tmp:
         np.save(tmp, cut)
@@ -866,10 +1023,13 @@ def cut_compact(
     cfg: Config, name: str, m: Measured, *, objects: pd.DataFrame, lone: pd.DataFrame
 ) -> pd.DataFrame:
     """Flag and write one field's compact candidates."""
-    try:
-        small = pd.concat([m.seg, red_only(cfg, name, m)], ignore_index=True)
-    except NoData:
-        small = m.seg
+    if m.red is not None:
+        small = pd.concat([m.seg, m.red], ignore_index=True)
+    else:
+        try:
+            small = pd.concat([m.seg, red_only(cfg, name, m)], ignore_index=True)
+        except NoData:
+            small = m.seg
     small = small.loc[compact.is_candidate(small, s=cfg.settings)].reset_index(
         drop=True
     )
@@ -889,8 +1049,10 @@ def cut_compact(
         lone=lone,
     )
     small["flags_version"] = COMPACT_VERSION
-    with written(cfg.out / "fields" / name / compact.LIST) as tmp:
+    field_out = cfg.out / "fields" / name
+    with written(field_out / compact.LIST) as tmp:
         small.to_csv(tmp, index=False)
+    (field_out / f".{compact.LIST}.prev").unlink(missing_ok=True)
     return small
 
 
@@ -908,12 +1070,21 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
         if split_tile(name)[1] is None:
             msg = f"{name}: {err}"
             raise SystemExit(msg) from err
+        verdicted = [k for k in read_verdicts(cfg.out) if k.startswith(f"{name}:")]
+        if verdicted:
+            sample = ", ".join(verdicted[:5])
+            msg = (
+                f"Recutting {name} would orphan {len(verdicted)} verdicted object(s) "
+                f"({sample}). Move verdicts.csv aside or start a new run folder."
+            )
+            raise SystemExit(msg) from err
         out.mkdir(parents=True, exist_ok=True)
         (out / EMPTY).touch()
         return f"{name}: left out at the mosaic's edge. {err}"
     out.mkdir(parents=True, exist_ok=True)
     # A square left out on an earlier cut counts again once it measures.
     (out / EMPTY).unlink(missing_ok=True)
+    m.red = _check_verdict_positions(cfg, name, out=out, m=m)
     lone = blobs(m.bands, cfg.bands)
     if redo or not (out / "stamps.npy").exists():
         t = cut_objects(cfg, name, m, lone=lone)
@@ -960,6 +1131,99 @@ def _watch_parent() -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
+TILE_STAMP = "tile_size.txt"
+REDO_MARKER = ".redo"
+
+
+def _check_stale_tiles(cfg: Config, expected: list[str]) -> None:
+    root = cfg.out / "fields"
+    if not root.is_dir():
+        return
+    dirs = [f for f in root.iterdir() if f.is_dir()]
+    if not dirs:
+        return
+    stamp = cfg.out / TILE_STAMP
+    if stamp.is_file():
+        saved = int(stamp.read_text(encoding="utf-8").strip())
+        if saved != cfg.tile:
+            msg = (
+                f"Run folder {cfg.out} was cut with tile: {saved}, not {cfg.tile}. "
+                f"Use a fresh out folder, or move verdicts.csv aside before "
+                f"removing {root}."
+            )
+            raise SystemExit(msg)
+    mosaics = set(cfg.mosaics())
+    if cfg.tile:
+        mosaics -= set(expected)
+    want = set(expected)
+    stale = sorted(
+        f.name for f in dirs if split_tile(f.name)[0] in mosaics and f.name not in want
+    )
+    if stale:
+        shown = ", ".join(stale[:5])
+        msg = (
+            f"Stale field/tile folder(s) from an earlier grid sit in {root}: "
+            f"{shown}. Remove them or use a fresh out folder."
+        )
+        raise SystemExit(msg)
+
+
+def _prepare_cut_dir(cfg: Config, expected: list[str]) -> None:
+    _check_stale_tiles(cfg, expected)
+    cfg.out.mkdir(parents=True, exist_ok=True)
+    with written(cfg.out / TILE_STAMP) as tmp:
+        tmp.write_text(f"{cfg.tile}\n", encoding="utf-8")
+
+
+def _pending_fields(
+    cfg: Config, expected: list[str], want: list[str], *, redo: bool
+) -> list[tuple[str, bool]]:
+    if redo:
+        for name in expected:
+            fdir = cfg.out / "fields" / name
+            if fdir.is_dir():
+                (fdir / REDO_MARKER).touch()
+    pending: list[tuple[str, bool]] = []
+    for name in expected:
+        fdir = cfg.out / "fields" / name
+        needs_redo = redo or (fdir / REDO_MARKER).exists()
+        done = (fdir / EMPTY).exists() or all((fdir / f).exists() for f in want)
+        if needs_redo or not done:
+            pending.append((name, needs_redo))
+    return pending
+
+
+def _run_cut_jobs(
+    cfg: Config, waiting: list[tuple[str, bool]], workers: int
+) -> list[str]:
+    failed: list[str] = []
+
+    def said(name: str, job: Callable[[], str]) -> None:
+        try:
+            print(job(), flush=True)
+        except SystemExit as err:
+            failed.append(f"{name}: {err}")
+        except Exception as err:  # noqa: BLE001 printed whole and named at the end
+            traceback.print_exception(err)
+            failed.append(f"{name}: {err}")
+        else:
+            (cfg.out / "fields" / name / REDO_MARKER).unlink(missing_ok=True)
+
+    if workers <= 1:
+        for name, do_redo in waiting:
+            said(name, partial(cut_field, cfg, name, redo=do_redo))
+    else:
+        print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
+        with ProcessPoolExecutor(workers, initializer=_watch_parent) as pool:
+            jobs = {
+                pool.submit(cut_field, cfg, name, redo=do_redo): name
+                for name, do_redo in waiting
+            }
+            for job in as_completed(jobs):
+                said(jobs[job], job.result)
+    return failed
+
+
 def main(cfg: Config, argv: list[str]) -> int:
     """Cut every field that has not been cut yet."""
     p = argparse.ArgumentParser(prog="jwst-peculiar cut CONFIG")
@@ -973,38 +1237,11 @@ def main(cfg: Config, argv: list[str]) -> int:
     )
     a = p.parse_args(argv)
     want = ["stamps.npy", compact.LIST] if compact.has_bands(cfg) else ["stamps.npy"]
-    waiting = [
-        name
-        for name in cfg.field_names()
-        if a.redo
-        or not (
-            (cfg.out / "fields" / name / EMPTY).exists()
-            or all((cfg.out / "fields" / name / f).exists() for f in want)
-        )
-    ]
-    workers = a.workers or fitting_workers(cfg, waiting)
-    failed: list[str] = []
-
-    def said(name: str, job: Callable[[], str]) -> None:
-        try:
-            print(job(), flush=True)
-        except SystemExit as err:
-            failed.append(f"{name}: {err}")
-        except Exception as err:  # noqa: BLE001 printed whole and named at the end
-            traceback.print_exception(err)
-            failed.append(f"{name}: {err}")
-
-    if workers <= 1:
-        for name in waiting:
-            said(name, partial(cut_field, cfg, name, redo=a.redo))
-    else:
-        print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
-        with ProcessPoolExecutor(workers, initializer=_watch_parent) as pool:
-            jobs = {
-                pool.submit(cut_field, cfg, name, redo=a.redo): name for name in waiting
-            }
-            for job in as_completed(jobs):
-                said(jobs[job], job.result)
+    expected = cfg.field_names()
+    _prepare_cut_dir(cfg, expected)
+    waiting = _pending_fields(cfg, expected, want, redo=a.redo)
+    workers = a.workers or fitting_workers(cfg, [name for name, _ in waiting])
+    failed = _run_cut_jobs(cfg, waiting, workers)
     if failed:
         msg = "These failed, and the rest are cut. Cut again to retry just these.\n"
         raise SystemExit(msg + "\n".join(failed))

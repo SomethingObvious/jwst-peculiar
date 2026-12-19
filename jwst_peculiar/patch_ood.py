@@ -130,7 +130,7 @@ def musc_patch_scores(
     k: int = 5,
     top_q: int = 3,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-    """Score localised patch anomalies via sky-masked mutual nearest neighbours."""
+    """Score localised patch anomalies via sky-masked nearest neighbours."""
     if tokens.ndim != _NDIM_3D:
         msg = f"Expected (N, P, D) tokens, got shape {tokens.shape}."
         raise ValueError(msg)

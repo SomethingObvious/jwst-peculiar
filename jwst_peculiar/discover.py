@@ -9,22 +9,20 @@ graph anomalies, and optional localised patch OOD into a calibrated
 from __future__ import annotations
 
 import argparse
-from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pandas as pd
 
-from jwst_peculiar.config import is_medium_band, model_file, written
+from jwst_peculiar.axes import graph_anomalies, sed_invariants
+from jwst_peculiar.config import Settings, is_medium_band, written
 from jwst_peculiar.rank import (
     ENCODERS,
-    MODEL,
     ORDINARY,
     Objects,
-    Sky,
     load,
+    load_label_model,
     p_classes,
-    read_labels,
+    ranked,
 )
 from jwst_peculiar.triage import (
     DEFAULT_COHORT,
@@ -34,11 +32,13 @@ from jwst_peculiar.triage import (
     covariate_knn_ood,
     cross_modal_tension,
     evt_surprise,
+    queue_frame,
     split_budget_queue,
 )
 
 if TYPE_CHECKING:
     import numpy.typing as npt
+    import pandas as pd
 
     from jwst_peculiar.config import Config
 
@@ -58,6 +58,7 @@ MIN_SED_BANDS = 2
 MIN_SIZE_ARCSEC = 1e-4
 AXIS_MIN_SPREAD = 1e-12
 DISAGREE_BAD_CUT = 0.25
+GRAPH_EXEMPT = ("merged", "piece", "outshone")
 OUT_NAME = "discover.csv"
 
 
@@ -102,77 +103,75 @@ def _sed_features(cfg: Config, t: pd.DataFrame) -> Floats | None:
     return np.column_stack(cols)
 
 
-def _optional_axes_module() -> Any:  # noqa: ANN401 optional sibling module
-    try:
-        return import_module("jwst_peculiar.axes")
-    except ModuleNotFoundError:
-        return None
-
-
-def _call_axes_fn(fn: Any, t: pd.DataFrame, bands: tuple[str, ...]) -> Any:  # noqa: ANN401 optional sibling module
-    try:
-        return fn(t, bands)
-    except TypeError:
-        return fn(t)
-
-
 def _extract_named(
-    result: Any,  # noqa: ANN401 DataFrame or dict from sibling module
+    result: pd.DataFrame,
     names: tuple[str, ...],
     pool: npt.NDArray[np.bool_],
 ) -> dict[str, Floats]:
     out: dict[str, Floats] = {}
-    if isinstance(result, pd.DataFrame):
-        getter = {c: result[c].to_numpy(float) for c in names if c in result.columns}
-    elif isinstance(result, dict):
-        getter = {c: np.asarray(result[c], dtype=float) for c in names if c in result}
-    else:
-        return out
-    for name, vals in getter.items():
-        if len(vals) == len(pool):
-            masked = np.where(pool, vals, -np.inf)
-            fin = masked[np.isfinite(masked)]
-            if len(fin) > 0 and float(np.ptp(fin)) > AXIS_MIN_SPREAD:
-                out[name] = masked
+    for name in names:
+        if name not in result.columns:
+            continue
+        vals = result[name].to_numpy(float)
+        masked = np.where(pool, vals, -np.inf)
+        fin = masked[np.isfinite(masked)]
+        if len(fin) > 0 and float(np.ptp(fin)) > AXIS_MIN_SPREAD:
+            out[name] = masked
     return out
 
 
-def _load_patch_ood(cfg: Config, n_rows: int) -> Floats | None:
-    root = cfg.out / "patch_ood.npy"
-    if root.is_file():
-        arr = np.asarray(np.load(root), dtype=float).ravel()
-        return arr if len(arr) == n_rows else None
-    parts: list[Floats] = []
-    for field in cfg.cut_fields():
-        path = cfg.out / "fields" / field / "patch_ood.npy"
-        if not path.is_file():
-            return None
-        parts.append(np.asarray(np.load(path), dtype=float).ravel())
-    if not parts:
+def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
+    fields = cfg.cut_fields()
+    paths = [cfg.out / "fields" / field / "patch_ood.npy" for field in fields]
+    if not any(p.is_file() for p in paths):
         return None
-    joined = np.concatenate(parts)
-    return joined if len(joined) == n_rows else None
+    remedy = (
+        "Rerun colab/run_l4.py, or delete the remaining patch_ood.npy files "
+        "to skip this axis."
+    )
+    missing = [f for f, p in zip(fields, paths, strict=True) if not p.is_file()]
+    if missing:
+        msg = f"Missing patch_ood.npy for field(s): {', '.join(missing[:3])}. {remedy}"
+        raise SystemExit(msg)
+    counts: dict[str, int] = (
+        {str(k): int(v) for k, v in t["field"].value_counts().items()}
+        if "field" in t
+        else {}
+    )
+    parts: list[Floats] = []
+    for field, p in zip(fields, paths, strict=True):
+        arr = np.asarray(np.load(p), dtype=float).ravel()
+        expected = int(counts.get(field, 0))
+        if len(arr) != expected:
+            msg = (
+                f"{field}/patch_ood.npy has {len(arr)} rows, "
+                f"expected {expected}. {remedy}"
+            )
+            raise SystemExit(msg)
+        parts.append(arr)
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=float)
 
 
 def _optional_axes(
-    cfg: Config, t: pd.DataFrame, pool: npt.NDArray[np.bool_]
+    cfg: Config,
+    obj: Objects,
+    pool: npt.NDArray[np.bool_],
 ) -> dict[str, Floats]:
-    axes_mod = _optional_axes_module()
-    if axes_mod is None:
-        return {}
+    t = obj.t
     sed_names = (
         SED_AXIS_NAMES
         if any(is_medium_band(b) for b in cfg.bands)
         else tuple(n for n in SED_AXIS_NAMES if n != "sed_mb_excess")
     )
+    # Keep deblended companions (merged/piece/outshone) as graph nodes while
+    # still excluding artefacts and masking the returned scores to `pool`.
+    graph_pool = ~Settings(skip=(*obj.skip, *GRAPH_EXEMPT)).flagged(t)
     out: dict[str, Floats] = {}
-    for fn_name, col_names in (
-        ("sed_invariants", sed_names),
-        ("graph_anomalies", GRAPH_AXIS_NAMES),
+    for frame, col_names in (
+        (sed_invariants(t.loc[pool], cfg.bands), sed_names),
+        (graph_anomalies(t.loc[graph_pool], cfg.bands), GRAPH_AXIS_NAMES),
     ):
-        fn = getattr(axes_mod, fn_name, None)
-        if fn is not None:
-            out.update(_extract_named(_call_axes_fn(fn, t, cfg.bands), col_names, pool))
+        out.update(_extract_named(frame.reindex(t.index), col_names, pool))
     return out
 
 
@@ -192,44 +191,17 @@ def build_axes(
         )
     sed_feats = _sed_features(cfg, obj.t)
     if sed_feats is not None and obj.e.shape[1] > 0:
-        masked = np.where(pool, cross_modal_tension(obj.e, sed_feats), -np.inf)
+        clean_sed = np.where(pool[:, None], sed_feats, np.nan)
+        masked = np.where(pool, cross_modal_tension(obj.e, clean_sed), -np.inf)
         if np.isfinite(masked).any():
             raw["cross_modal"] = masked
-    raw.update(_optional_axes(cfg, obj.t, pool))
-    patch = _load_patch_ood(cfg, len(obj.t))
+    raw.update(_optional_axes(cfg, obj, pool))
+    patch = _load_patch_ood(cfg, obj.t)
     if patch is not None:
         masked_patch = np.where(pool, patch, -np.inf)
         if np.isfinite(masked_patch).any():
             raw["patch_ood"] = masked_patch
     return raw
-
-
-def _load_label_model(cfg: Config) -> dict[str, Any] | None:
-    path = cfg.out / MODEL
-    if not path.exists():
-        if cfg.label_model is None:
-            return None
-        path = model_file(cfg.label_model, MODEL)
-        if not path.is_file():
-            msg = f"The config names a label model at {path}, but there's none."
-            raise SystemExit(msg)
-    return dict(np.load(path))
-
-
-def _dedupe_candidates(
-    cfg: Config,
-    obj: Objects,
-    surprise: Floats,
-    *,
-    n: int,
-    dedupe_arcsec: float | None = None,
-) -> list[int]:
-    lab = read_labels(cfg)
-    known = obj.t.id.isin(set(lab.id[lab.label == "known"])).to_numpy()
-    shown = np.where(obj.flagged | known, -np.inf, surprise)
-    pool_n = min(len(obj.t), max(n * QUEUE_POOL_MULT, QUEUE_POOL_FLOOR))
-    order = Sky(obj.t).unique(np.argsort(-shown), pool_n, tight_arcsec=dedupe_arcsec)
-    return [i for i in order if np.isfinite(shown[i])]
 
 
 def _queue_table(
@@ -273,12 +245,7 @@ def _build_queue(
     total: int,
 ) -> pd.DataFrame:
     if not cand:
-        return pd.DataFrame({
-            "index": pd.Series(dtype=int),
-            "lane": pd.Series(dtype=str),
-            "score": pd.Series(dtype=float),
-            "rank": pd.Series(dtype=int),
-        })
+        return queue_frame([])
     emb_c = obj.e[cand] if obj.e.shape[1] > 0 else np.eye(len(cand), dtype=float)
     explore_s = max_surprise[cand]
     if model is None or obj.e.shape[1] == 0:
@@ -347,15 +314,22 @@ def main(cfg: Config, argv: list[str]) -> int:
         raise SystemExit(msg)
     summary = combine_axes(raw_axes)
     calibrated = {name: evt_surprise(vals) for name, vals in raw_axes.items()}
-    cand = _dedupe_candidates(
-        cfg, obj, summary[0], n=a.n, dedupe_arcsec=a.dedupe_arcsec
+    cand = ranked(
+        cfg,
+        obj,
+        summary[0],
+        n=min(len(obj.t), max(a.n * QUEUE_POOL_MULT, QUEUE_POOL_FLOOR)),
+        dedupe_arcsec=a.dedupe_arcsec,
     )
-    model = None if a.image_only else _load_label_model(cfg)
+    model = None if a.image_only else load_label_model(cfg)
     queue = _build_queue(cand, obj, summary[0], model=model, total=a.n)
     out = _queue_table(obj, queue, cand, summary=summary, calibrated=calibrated)
     path = cfg.out / OUT_NAME
     with written(path) as tmp:
         out.to_csv(tmp, index=False)
     mode = "40/40/20 triage" if model is not None else "pure diverse explore"
-    print(f"{len(out)} systems across {len(raw_axes)} axes ({mode}) in {path}")
+    print(
+        f"{len(out)} systems across {len(raw_axes)} axes "
+        f"({', '.join(raw_axes)}; {mode}) in {path}"
+    )
     return 0

@@ -482,7 +482,11 @@ def test_label_model_probabilities_match_scikit_learn() -> None:
     e = rng.normal(size=(90, 8)).astype(np.float32)
     y = np.repeat([0, 1, 2], 30)
     e[y == CLASSES["interesting"]] += 1
-    clf = LogisticRegression(C=0.1, class_weight="balanced", max_iter=5000).fit(e, y)
+    clf = (
+        LogisticRegression(class_weight="balanced", max_iter=5000)
+        .set_params(C=0.1)
+        .fit(e, y)
+    )
     model = {"coef": clf.coef_, "intercept": clf.intercept_, "classes": clf.classes_}
     assert np.allclose(p_worth(model, e), clf.predict_proba(e)[:, 2], atol=1e-6)
 

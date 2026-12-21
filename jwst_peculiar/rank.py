@@ -192,7 +192,11 @@ def read_labels(cfg: Config) -> pd.DataFrame:
 
 def fit(e: npt.NDArray[np.float32], y: npt.NDArray[np.intp]) -> dict[str, Any]:
     """Fit the label model, a balanced multinomial logistic regression with C 0.1."""
-    clf = LogisticRegression(C=0.1, class_weight="balanced", max_iter=5000).fit(e, y)
+    clf = (
+        LogisticRegression(class_weight="balanced", max_iter=5000)
+        .set_params(C=0.1)
+        .fit(e, y)
+    )
     return {"coef": clf.coef_, "intercept": clf.intercept_, "classes": clf.classes_}
 
 

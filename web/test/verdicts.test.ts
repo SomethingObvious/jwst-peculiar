@@ -135,4 +135,54 @@ describe('Verdicts', () => {
     });
     expect(v.get('a.png')).toBeUndefined();
   });
+
+  it('posts only changed fields so concurrent tab edits are not overwritten', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, val: string) => store.set(k, val),
+    });
+    const sent: unknown[] = [];
+    vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && typeof init.body === 'string') {
+        sent.push(JSON.parse(init.body));
+        return Promise.resolve(
+          new Response(JSON.stringify({ saved: '2026-01-01T00:00:00Z' })),
+        );
+      }
+      return Promise.resolve(new Response('{}'));
+    });
+    const v = new Verdicts(makeBundle(true), './run/');
+    v.update('a.png', { star: true });
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    expect(sent[0]).toEqual({ key: 'a.png', star: true });
+  });
+
+  it('neutralises spreadsheet formulas on CSV export and unescapes on import', () => {
+    const bundle = makeBundle(false);
+    const first = bundle.tiles[0];
+    if (!first) {
+      throw new Error('missing tile');
+    }
+    first.dec = -27.5;
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, val: string) => store.set(k, val),
+    });
+    const v = new Verdicts(bundle, './run/');
+    v.update('a.png', { note: '=HYPERLINK("http://x")' });
+    v.update('b.png', { note: "'=quoted" });
+    const csv = v.toCsv(bundle);
+    expect(csv).toContain("'=HYPERLINK");
+    expect(csv).toContain("''=quoted");
+    expect(csv).toContain(',-27.5,');
+    const parsed = readImport(csv, known);
+    expect(parsed.changes).toEqual([
+      ['a.png', { verdict: null, star: false, note: '=HYPERLINK("http://x")' }],
+      ['b.png', { verdict: null, star: false, note: "'=quoted" }],
+    ]);
+  });
 });

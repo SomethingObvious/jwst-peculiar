@@ -17,17 +17,32 @@
 <!-- The countdown sits outside the live region, or a reader would hear it every
 second. -->
 <span class="save">
+  {#if save.kind === 'retrying'}
+    <button
+      class="ctl mini"
+      onclick={() => {
+        verdicts.retryNow();
+      }}
+    >
+      Retry Now
+    </button>
+    <span>Retrying in {save.inSeconds} s</span>
+  {/if}
   <span class="save" role="status">
     {#if save.kind === 'saved'}
       <i class="led ok"></i>Saved {clock(save.at)}
     {:else if save.kind === 'saving'}
       <i class="led busy"></i>Saving {save.pending}
     {:else if save.kind === 'retrying'}
-      <i class="led bad"></i>Not saved, {save.pending} waiting ({save.error}).
+      <i class="led bad"></i><span class="err" title={save.error}>
+        Not saved, {save.pending} waiting ({save.error}).
+      </span>
     {:else if save.kind === 'rejected'}
       {@const r = rankOf(save.key)}
-      <i class="led bad"></i>The server turned down the verdict on rank {r} ({save.error}),
-      so it was dropped.
+      <i class="led bad"></i><span class="err" title={save.error}>
+        The server turned down the verdict on rank {r} ({save.error}), so it was
+        dropped.
+      </span>
     {:else if save.kind === 'local' && !verdicts.storageOk}
       <i class="led bad"></i>This browser won't store verdicts. Export them before you
       close the tab.
@@ -40,17 +55,6 @@ second. -->
       <i class="led ok"></i>Every verdict saved
     {/if}
   </span>
-  {#if save.kind === 'retrying'}
-    Retrying in {save.inSeconds} s
-    <button
-      class="ctl mini"
-      onclick={() => {
-        verdicts.retryNow();
-      }}
-    >
-      Retry Now
-    </button>
-  {/if}
 </span>
 
 <style>
@@ -58,7 +62,15 @@ second. -->
     display: inline-flex;
     gap: 6px;
     align-items: center;
+    min-width: 0;
     color: var(--chalk-2);
+  }
+  .err {
+    display: inline-block;
+    max-width: 40vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .led {
     width: 6px;

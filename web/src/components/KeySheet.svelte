@@ -8,7 +8,7 @@
     [['PgDn', 'PgUp'], 'Ten forward or back'],
     [['g'], 'Go to a rank'],
     [['1'], 'Interesting'],
-    [['2'], 'Artifact'],
+    [['2'], 'Artefact'],
     [['3'], 'Known object'],
     [['4'], 'Not anomalous'],
     [['Del'], 'Clear the verdict'],
@@ -19,6 +19,7 @@
     [['0'], 'One image pixel per screen pixel'],
     [['+', '-'], 'Zoom in or out'],
     [['Shift', 'Arrows'], 'Pan the stamp'],
+    [['Tab', 'Arrows'], 'Focus readout to scroll it, Esc to leave'],
     [['?'], 'This sheet'],
   ];
 </script>

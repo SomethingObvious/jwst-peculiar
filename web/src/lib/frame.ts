@@ -66,8 +66,8 @@ export class TileFrame {
   }
 
   get arcsecPerPx(): number {
-    // A compact tile packs four panels 2x2, so one panel spans width/2, not width.
-    const panels = this.tile.compact ? 2 : 1;
+    // A compact tile packs panels on a grid, so one panel spans width / panels.
+    const panels = this.tile.panels ?? (this.tile.compact ? 2 : 1);
     return this.mosaic.pixel_scale_arcsec * this.scaleX * panels;
   }
 

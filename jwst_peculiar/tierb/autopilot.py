@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 WALL_STOP_EXIT_CODE = 75
+SESSION_START_ENV = "TIERB_SESSION_START_EPOCH"
 DEFAULT_HF_REPO = "hoyporti/jwst-tierb-runs"
 DEFAULT_QUEUE_REL = "colab/tierb/queue.json"
 DEFAULT_RETRY_WAIT_SEC = 600
@@ -71,21 +72,32 @@ def _git_output(repo_dir: Path, args: list[str]) -> str:
     return proc.stdout.strip()
 
 
+def _git_ref() -> str:
+    return os.environ.get("TIERB_GIT_REF", "main").strip() or "main"
+
+
+def _reset_to_fetched(repo_dir: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "reset", "--hard", "FETCH_HEAD^{commit}"],  # noqa: S607 Git is on PATH.
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def _sync_repo_head(repo_dir: Path) -> str:
-    subprocess.run(
-        ["git", "fetch", "origin", "main"],  # noqa: S607 The git executable is on PATH.
+    ref = _git_ref()
+    proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
+        ["git", "fetch", "origin", ref],  # noqa: S607 The git executable is on PATH.
         cwd=repo_dir,
         capture_output=True,
         text=True,
         check=False,
     )
-    subprocess.run(
-        ["git", "reset", "--hard", "origin/main"],  # noqa: S607 Git is on PATH.
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    if proc.returncode == 0:
+        _reset_to_fetched(repo_dir)
     return _git_output(repo_dir, ["rev-parse", "--short", "HEAD"])
 
 
@@ -190,19 +202,24 @@ def _run_job_subprocess(
 def _wait_for_git_fix(
     repo_dir: Path, *, current_sha: str, wait_sec: int, poll_sec: int
 ) -> str | None:
+    ref = _git_ref()
     deadline = time.monotonic() + max(wait_sec, 0)
     while time.monotonic() < deadline:
         time.sleep(max(poll_sec, 1))
-        subprocess.run(
-            ["git", "fetch", "origin", "main"],  # noqa: S607 Git is on PATH.
+        proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
+            ["git", "fetch", "origin", ref],  # noqa: S607 Git is on PATH.
             cwd=repo_dir,
             capture_output=True,
             text=True,
             check=False,
         )
-        remote_sha = _git_output(repo_dir, ["rev-parse", "--short", "origin/main"])
-        if remote_sha != current_sha:
-            return _sync_repo_head(repo_dir)
+        if proc.returncode != 0:
+            continue
+        remote_sha = _git_output(
+            repo_dir, ["rev-parse", "--short", "FETCH_HEAD^{commit}"]
+        )
+        if remote_sha != current_sha and _reset_to_fetched(repo_dir):
+            return _git_output(repo_dir, ["rev-parse", "--short", "HEAD"])
     return None
 
 
@@ -298,6 +315,8 @@ def _execute_one_job(
 
 def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     """Execute queued jobs, upload logs to HF, and retry automatically on git fixes."""
+    if not os.environ.get(SESSION_START_ENV, "").strip():
+        os.environ[SESSION_START_ENV] = repr(time.time())
     hf_tok = token if token is not None else os.environ.get("HF_TOKEN")
     hw = _hardware_summary()
     completed = _download_completed_ids(cfg.hf_repo, token=hf_tok)

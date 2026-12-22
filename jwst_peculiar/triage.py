@@ -1,10 +1,10 @@
 """Run open-set de-confounded multi-axis anomaly triage and diverse queue selection.
 
-This module scores objects within covariate-matched cohorts, removes conditional
-drift, and detects cross-modal morphology and SED tension via closed-form
-leave-one-out Ridge regression. It also calibrates tails with generalised Pareto
-extreme-value theory and builds a diverse explore, exploit, and disagreement review
-queue via greedy MAP determinantal point processes.
+This module scores objects within covariate-matched cohorts and detects
+cross-modal morphology and SED tension via closed-form leave-one-out Ridge
+regression. It also calibrates tails with generalised Pareto extreme-value theory
+and builds a diverse explore, exploit, and disagreement review queue via greedy
+MAP determinantal point processes.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     Ints = npt.NDArray[np.intp]
 
 EPS = 1e-12
-EPS_SCALE = 1e-6
 MAD_SCALE = 1.4826
 MIN_POOL = 2
 MIN_CROSS_MODAL = 4
@@ -35,9 +34,6 @@ MIN_TAIL = 10
 MAX_SURPRISE = 30.0
 PCA_DIM = 16
 LOO_FLOOR = 1e-6
-MIN_QUANTILE_K = 20
-MAX_QUANTILE_K = 512
-QUANTILE_BLOCK = 2048
 MIN_BLOCK = 16
 MAX_BLOCK = 512
 BLOCK_FLOATS = 2_000_000
@@ -50,7 +46,6 @@ GPD_SHAPE_MAX = 0.50
 DPP_REG = 1e-3
 DEFAULT_COHORT = 200
 DEFAULT_K = 15
-DEFAULT_BINS = 8
 DEFAULT_ALPHA = 10.0
 DEFAULT_TAIL_FRAC = 0.05
 DEFAULT_PARETO_LAYERS = 20
@@ -118,48 +113,6 @@ def covariate_knn_ood(
         _unit_rows(e_arr[idx]), nbrs, min(max(1, k), m_cohort - 1)
     )
     return out
-
-
-def quantile_residualize(
-    score: npt.NDArray[np.floating[Any]],
-    covariates: npt.NDArray[np.floating[Any]],
-    *,
-    n_bins: int = DEFAULT_BINS,
-) -> Floats:
-    """Standardise `score` by local conditional median and upper-tail spread."""
-    s = np.asarray(score, dtype=float)
-    cov = _as_2d(covariates)
-    out = np.where(np.isfinite(s), np.nan, s)
-    idx = np.flatnonzero(np.isfinite(s) & np.isfinite(cov).all(axis=1))
-    if len(idx) < MIN_POOL:
-        if len(idx) == 1:
-            out[idx] = 0.0
-        return out
-    s_fin = s[idx]
-    target_k = int(np.ceil(len(idx) / max(n_bins, 1)))
-    k_loc = min(len(idx), max(MIN_QUANTILE_K, min(MAX_QUANTILE_K, target_k)))
-    q50, q95 = _local_quantiles(_robust_standardize(cov[idx]), s_fin, k_loc)
-    g_spread = float(np.quantile(s_fin, 0.95) - np.quantile(s_fin, 0.5))
-    eps = max(EPS, EPS_SCALE * max(g_spread, 0.0))
-    out[idx] = (s_fin - q50) / (np.maximum(q95 - q50, 0.0) + eps)
-    return out
-
-
-def _local_quantiles(
-    c_std: Floats, values: Floats, k_loc: int
-) -> tuple[Floats, Floats]:
-    m = len(values)
-    tree = cKDTree(c_std)
-    q50 = np.empty(m, dtype=float)
-    q95 = np.empty(m, dtype=float)
-    for start in range(0, m, QUANTILE_BLOCK):
-        end = min(start + QUANTILE_BLOCK, m)
-        _, raw_nbrs = tree.query(c_std[start:end], k=k_loc)
-        nbrs = np.asarray(raw_nbrs, dtype=np.intp).reshape(end - start, k_loc)
-        vals = values[nbrs]
-        q50[start:end] = np.quantile(vals, 0.5, axis=1)
-        q95[start:end] = np.quantile(vals, 0.95, axis=1)
-    return q50, q95
 
 
 def _top_pca(x: Floats, max_dim: int) -> Floats:
@@ -323,12 +276,12 @@ def pareto_peel(
 def combine_axes(
     axes: Mapping[str, npt.NDArray[np.floating[Any]]],
 ) -> tuple[Floats, list[str], Ints]:
-    """EVT-calibrate each axis and return max-axis surprise, winning axis and front."""
+    """Return max-axis surprise, winning axis, and Pareto front from surprise axes."""
     if not axes:
         msg = "combine_axes requires at least one anomaly axis."
         raise ValueError(msg)
     names = list(axes)
-    mat = np.column_stack([evt_surprise(axes[name]) for name in names])
+    mat = np.column_stack([np.asarray(axes[name], dtype=float) for name in names])
     n = len(mat)
     has_any = np.isfinite(mat).any(axis=1)
     safe = np.where(np.isfinite(mat), mat, -np.inf)
@@ -424,12 +377,17 @@ def _lane_quotas(
     r_sum = r_exp + r_xpl + r_dis
     if total <= 0 or r_sum <= 0.0:
         return 0, 0, 0
-    q_exp = min(round(total * r_exp / r_sum), total)
-    q_xpl = min(round(total * r_xpl / r_sum), total - q_exp)
-    q_dis = max(0, total - q_exp - q_xpl)
-    if r_dis == 0.0 and q_dis > 0:
-        q_exp += q_dis
-        q_dis = 0
+    q_dis = min(round(total * r_dis / r_sum), total)
+    q_exp = min(round(total * r_exp / r_sum), total - q_dis)
+    rem = max(0, total - q_exp - q_dis)
+    if r_xpl > 0.0:
+        q_xpl = rem
+    elif r_exp > 0.0:
+        q_exp += rem
+        q_xpl = 0
+    else:
+        q_dis += rem
+        q_xpl = 0
     return q_exp, q_xpl, q_dis
 
 
@@ -492,9 +450,16 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
         exp_s, emb, k=q_exp, quality_weight=quality_weight, group_ids=group_ids
     )
     taken = set(explore_picks)
+    xpl_quota = q_xpl + (q_exp - len(explore_picks) if ratios[1] > 0.0 else 0)
+    exploit_picks = _top_unseen(xpl_s, taken, xpl_quota)
+    dis_quota = q_dis + (
+        max(0, total - len(explore_picks) - len(exploit_picks) - q_dis)
+        if ratios[2] > 0.0
+        else 0
+    )
     merged = _interleave_lanes([
-        ("exploit", _top_unseen(xpl_s, taken, q_xpl), xpl_s),
+        ("exploit", exploit_picks, xpl_s),
         ("explore", explore_picks, exp_s),
-        ("disagree", _top_unseen(dis_s, taken, q_dis), dis_s),
+        ("disagree", _top_unseen(dis_s, taken, dis_quota), dis_s),
     ])
     return queue_frame(merged)

@@ -36,17 +36,19 @@ STEP_HELP = """steps:
   init     write a config from a folder of mosaics (give the folder for CONFIG)
   unzip    expand the .gz mosaics in a folder (give the folder for CONFIG)
   check    say what the config finds and anything wrong with it
-  run      run check, cut, embed, rank, the colour list, and compact in turn
+  run      run check, cut, embed, rank, plus colour and compact when all four
+           compact bands are present
   cut      find sources, flag artefacts, and cut stamps
   embed    compute Zoobot embeddings of the stamps on the GPU if there is one
-  rank     build the rarity list with the label model once there are verdicts,
-           or list the oddest colours with --colour
+  rank     build the rarity list (weighted by the label model after `label`
+           or with `label_model:` set), or list odd colours with --colour
   discover build the multi-axis EVT discovery queue with diverse
            explore/exploit lanes
   like     find the objects that look most like the ones you give
   label    fit the label model on the verdicts given in the viewer
   view     open a list in the browser
-  compact  build the list of sources too small for a stamp
+  compact  rank unstamped detection-band sources (S/N >= 10) and small or
+           star-like F444W-only sources
 
 jwst-peculiar STEP --help shows a step's own options."""
 

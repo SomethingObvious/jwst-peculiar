@@ -423,6 +423,17 @@
     return true;
   }
 
+  const READOUT_SCROLL_KEYS = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'PageUp',
+    'PageDown',
+    'Home',
+    'End',
+  ]);
+  const isReadoutScroll = (e: KeyboardEvent, el: HTMLElement) =>
+    !e.shiftKey && READOUT_SCROLL_KEYS.has(e.key) && el.classList.contains('readout');
+
   function onkeydown(e: KeyboardEvent) {
     const el = e.target as HTMLElement;
     const typing = focusKind(el);
@@ -430,7 +441,7 @@
       if (goto !== null) {
         goto = null;
       }
-      if (typing) {
+      if (typing || el.classList.contains('readout')) {
         el.blur();
       }
       return;
@@ -438,7 +449,7 @@
     if (typing || e.ctrlKey || e.metaKey || e.altKey || !bundle) {
       return;
     }
-    if (sheet?.open && e.key !== '?') {
+    if ((sheet?.open && e.key !== '?') || isReadoutScroll(e, el)) {
       return;
     }
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;

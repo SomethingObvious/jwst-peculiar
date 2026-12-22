@@ -10,18 +10,22 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
-from torch.utils.checkpoint import checkpoint
 from typing_extensions import override
 
 from jwst_peculiar.tierb.backbone import apply_axial_rope
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import numpy.typing as npt
 
     Floats = npt.NDArray[np.float64]
 
-SLIT_FWHM_CAP_ARCSEC = 0.20
 OIII_5007_REST_UM = 0.5007
+HALPHA_REST_UM = 0.6563
+# Line flux ratios of 0.3 and 1.0, times (0.6563 / 0.5007)^2 to convert to f_nu.
+HALPHA_OIII_FNU_RATIOS = (0.52, 1.72)
+MEDIUM_BAND_MAX_FRAC = 0.14
 NIRSPEC_RED_EDGE_UM = 5.25
 # This value sets the ~9.485 / 9.59 guard.
 OIII_MAX_REDSHIFT = NIRSPEC_RED_EDGE_UM / OIII_5007_REST_UM - 1.0
@@ -30,6 +34,8 @@ LYA_1216_REST_UM = 0.1216
 BALMER_BREAK_REST_UM = 0.3646
 BD_TROUGH_CENTERS_UM = (1.40, 1.68, 1.90, 2.30, 2.70, 3.30)
 BD_TEFF_GRID_K = (500.0, 750.0, 1000.0, 1300.0)
+# J-band light escapes from layers near 1.6 Teff, so a Teff blackbody alone is too red.
+BD_J_HEATING = (1.0, 1.6)
 SIGLIP_INIT_LOG_TEMP = math.log(10.0)
 SIGLIP_INIT_BIAS = -5.0
 MIN_CHI2_DENOM = 1e-24
@@ -38,7 +44,7 @@ MIN_SED_BANDS = 3
 MAX_READOUT_HEADS = 16
 MAX_READOUT_HEAD_DIM = 96
 MIN_READOUT_HEAD_DIM = 16
-SED_CHUNK_SIZE = 4096
+SED_CHUNK_SIZE = 512
 SED_CLASS_KEYS = (
     "lrd",
     "brown_dwarf",
@@ -61,8 +67,6 @@ class SpectralConfig:
     num_heads: int = 6
     mlp_dim: int = 1024
     out_dim: int = 512
-    grad_checkpointing: bool = False
-    max_seq_len: int = 1024
 
 
 SPECTRAL_PRESETS: dict[str, SpectralConfig] = {
@@ -79,11 +83,6 @@ class _SedChunkContext:
     ivar: Floats
     y2: Floats
     log_n: Floats
-
-
-def clamp_effective_fwhm(fwhm_src_arcsec: float) -> float:
-    """Clamp source FWHM to the NIRSpec 0.20-arcsec MSA shutter width."""
-    return min(max(float(fwhm_src_arcsec), 0.02), SLIT_FWHM_CAP_ARCSEC)
 
 
 def _precompute_log_lambda_rope(log_lam: torch.Tensor, head_dim: int) -> SpecRopeTable:
@@ -134,41 +133,12 @@ class _SpecBlock(nn.Module):
         return cast("torch.Tensor", h + self.w3(F.silu(g) * u))
 
 
-def _downsample_long_seq(
-    h: torch.Tensor,
-    log_lam: torch.Tensor,
-    valid: torch.Tensor,
-    *,
-    max_seq_len: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pool long grating spectra (T > max_seq_len) via valid-aware strided averaging."""
-    bsz, seq, dim = h.shape
-    stride = math.ceil(seq / max(1, max_seq_len))
-    pad = (stride - (seq % stride)) % stride
-    if pad > 0:
-        h = F.pad(h, (0, 0, 0, pad))
-        log_lam = F.pad(log_lam, (0, pad))
-        valid = F.pad(valid, (0, pad), value=False)
-    v_win = valid.view(bsz, -1, stride)
-    w_f = v_win.float()
-    cnt = w_f.sum(dim=2).clamp(min=1.0)
-    h_pool = (h.view(bsz, -1, stride, dim) * w_f.to(dtype=h.dtype)[..., None]).sum(
-        dim=2
-    ) / cnt.to(dtype=h.dtype)[..., None]
-    return (
-        h_pool,
-        (log_lam.view(bsz, -1, stride) * w_f).sum(dim=2) / cnt,
-        v_win.any(dim=2),
-    )
-
-
 class OmniSpectraEncoder(nn.Module):
     """A wavelength-native 1D NIRSpec encoder uses continuous log-lambda RoPE."""
 
     def __init__(self, cfg: SpectralConfig | None = None) -> None:
         super().__init__()
         self.cfg = SpectralConfig() if cfg is None else cfg
-        self.grad_checkpointing = self.cfg.grad_checkpointing
         self.head_dim = self.cfg.embed_dim // self.cfg.num_heads
         self.in_proj = nn.Sequential(
             nn.Linear(5, self.cfg.embed_dim),
@@ -245,22 +215,12 @@ class OmniSpectraEncoder(nn.Module):
     ) -> torch.Tensor:
         """Encode variable-grid NIRSpec spectra into unit-normalised embeddings."""
         h, log_lam, valid = self._prepare_tokens(flux, ivar, lam_um=lam_um, res_r=res_r)
-        if h.shape[1] > self.cfg.max_seq_len:
-            h, log_lam, valid = _downsample_long_seq(
-                h, log_lam, valid, max_seq_len=self.cfg.max_seq_len
-            )
         row_has_valid = valid.any(dim=-1, keepdim=True)
         safe_valid = valid.clone()
         safe_valid[:, 0] |= ~row_has_valid.squeeze(-1)
         rope = _precompute_log_lambda_rope(log_lam, self.head_dim)
         for blk in self.blocks:
-            if self.grad_checkpointing and self.training:
-                h = cast(
-                    "torch.Tensor",
-                    checkpoint(blk, h, rope, safe_valid, use_reentrant=False),
-                )
-            else:
-                h = blk(h, rope, safe_valid)
+            h = blk(h, rope, safe_valid)
         h = self.norm(h)
         w = valid.to(dtype=h.dtype).unsqueeze(-1)
         pooled = (h * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
@@ -452,8 +412,9 @@ def nonparametric_nirspec_retrieval(
     return out_idx, out_sim, out_ood
 
 
-def _brown_dwarf_template(lam_um: Floats, teff_k: float) -> Floats:
-    x_bb = np.clip(14388.0 / (lam_um * teff_k), 0.1, 40.0)
+def _brown_dwarf_template(lam_um: Floats, teff_k: float, heating: float) -> Floats:
+    t_bright = teff_k * np.interp(lam_um, (1.3, 4.0), (heating, 1.0))
+    x_bb = np.clip(14388.0 / (lam_um * t_bright), 0.1, 40.0)
     base = 1.0 / (np.power(lam_um, 3.0) * np.expm1(x_bb))
     for c_trough in BD_TROUGH_CENTERS_UM:
         base *= 1.0 - 0.80 * np.exp(-0.5 * ((lam_um - c_trough) / 0.15) ** 2)
@@ -512,6 +473,45 @@ def _line_templates_from_masks(masks: list[Floats], dlam: Floats) -> Floats:
     return np.asarray(raw / scale, dtype=np.float64)
 
 
+def _oiii_halpha_comb(lam: Floats, dlam: Floats) -> Floats:
+    """Return templates that light [O III] and H-alpha at one shared redshift."""
+    zp1 = np.arange(3.0, NIRSPEC_RED_EDGE_UM / HALPHA_REST_UM, 0.02)[:, None]
+    oiii, halpha = (
+        np.abs(lam - rest * zp1) <= 0.5 * dlam
+        for rest in (OIII_5007_REST_UM, HALPHA_REST_UM)
+    )
+    # Two broad bands can mimic a break, so a medium band must see a line.
+    medium = (oiii | halpha) & (dlam < MEDIUM_BAND_MAX_FRAC * lam)
+    keep = oiii.any(axis=1) & halpha.any(axis=1) & medium.any(axis=1)
+    pairs = np.unique(np.hstack([oiii, halpha])[keep], axis=0).astype(np.float64)
+    if pairs.shape[0] == 0:
+        return np.empty((0, len(lam)), dtype=np.float64)
+    n = len(lam)
+    raw = np.vstack([
+        (pairs[:, :n] + r * pairs[:, n:]) / dlam for r in HALPHA_OIII_FNU_RATIOS
+    ])
+    return np.asarray(raw / np.max(raw, axis=1, keepdims=True), dtype=np.float64)
+
+
+def _break_templates(
+    lam: Floats,
+    z_grid: tuple[float, ...],
+    *,
+    rest_um: float,
+    fn: Callable[[Floats, float], Floats],
+) -> Floats:
+    # Keep only redshifts where measured filters straddle the break; otherwise a
+    # one-sided constant or power law mimics the null continuum.
+    rows = [
+        fn(lam, z)
+        for z in z_grid
+        if bool(
+            np.any(lam < rest_um * (1.0 + z)) and np.any(lam >= rest_um * (1.0 + z))
+        )
+    ]
+    return np.vstack(rows) if rows else np.empty((0, len(lam)), dtype=np.float64)
+
+
 def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
     oiii_masks = _line_masks_for_rest(
         lam,
@@ -536,16 +536,32 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
             ]
         ),
         "brown_dwarf": np.vstack([
-            _brown_dwarf_template(lam, t_eff) for t_eff in BD_TEFF_GRID_K
+            _brown_dwarf_template(lam, t_eff, heating)
+            for t_eff in BD_TEFF_GRID_K
+            for heating in BD_J_HEATING
         ]),
-        "lrd": np.vstack([_lrd_vshape_template(lam, z) for z in (4.5, 6.0, 7.5, 9.0)]),
-        "dropout_z10": np.vstack([
-            _dropout_template(lam, z) for z in (10.5, 12.0, 14.0, 16.0)
+        "lrd": _break_templates(
+            lam,
+            (4.5, 6.0, 7.5, 9.0),
+            rest_um=BALMER_BREAK_REST_UM,
+            fn=_lrd_vshape_template,
+        ),
+        "dropout_z10": _break_templates(
+            lam,
+            (10.5, 12.0, 14.0, 16.0),
+            rest_um=LYA_1216_REST_UM,
+            fn=_dropout_template,
+        ),
+        "balmer_break": _break_templates(
+            lam,
+            (3.5, 5.0, 6.5, 8.0),
+            rest_um=BALMER_BREAK_REST_UM,
+            fn=_balmer_break_template,
+        ),
+        "oiii_lines": np.vstack([
+            _line_templates_from_masks(oiii_masks, dlam),
+            _oiii_halpha_comb(lam, dlam),
         ]),
-        "balmer_break": np.vstack([
-            _balmer_break_template(lam, z) for z in (3.5, 5.0, 6.5, 8.0)
-        ]),
-        "oiii_lines": _line_templates_from_masks(oiii_masks, dlam),
         "heii_lines": _line_templates_from_masks(heii_masks, dlam),
     }
 
@@ -631,7 +647,7 @@ def _two_param_line_log_evidence(
 ) -> Floats:
     n_obj = len(ctx.y2)
     m_c, m_l = cont_tpls.shape[0], line_tpls.shape[0]
-    if m_c == 0 or m_l == 0:
+    if m_c == 0:
         return np.full(n_obj, -np.inf, dtype=np.float64)
     wf = ctx.ivar * ctx.safe_f
     a_tt = (ctx.ivar @ (cont_tpls**2).T)[:, :, None]
@@ -672,6 +688,35 @@ def _build_sed_chunk_ctx(
     return ctx, n_valid >= MIN_SED_BANDS
 
 
+def _line_log_bf(
+    ctx: _SedChunkContext,
+    bank: dict[str, Floats],
+    key: str,
+    *,
+    z_null: Floats,
+    eligible: npt.NDArray[np.bool_],
+) -> Floats:
+    if len(bank[key]) == 0:
+        return np.full(len(ctx.y2), np.nan, dtype=np.float64)
+    return _safe_log_bf(
+        _two_param_line_log_evidence(ctx, bank["null"], bank[key]),
+        z_null,
+        eligible,
+    )
+
+
+def _break_bf(
+    z_alt: Floats,
+    z_base: Floats,
+    *,
+    eligible: npt.NDArray[np.bool_],
+    has_templates: bool,
+) -> Floats:
+    if not has_templates:
+        return np.full(len(z_alt), np.nan, dtype=np.float64)
+    return _safe_log_bf(z_alt, z_base, eligible)
+
+
 def _score_sed_chunk(
     f_chunk: Floats, e_chunk: Floats, bank: dict[str, Floats]
 ) -> dict[str, Floats]:
@@ -679,25 +724,26 @@ def _score_sed_chunk(
     z_null = _one_param_log_evidence(ctx, bank["null"])
     z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
     z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
+    has_lrd = len(bank["lrd"]) > 0
     return {
-        "lrd": _safe_log_bf(z_lrd, z_null, eligible),
+        "lrd": _break_bf(z_lrd, z_null, eligible=eligible, has_templates=has_lrd),
         "brown_dwarf": _safe_log_bf(z_bd, z_null, eligible),
-        "lrd_vs_bd": _safe_log_bf(z_lrd, z_bd, eligible),
-        "dropout_z10": _safe_log_bf(
-            _one_param_log_evidence(ctx, bank["dropout_z10"]), z_null, eligible
-        ),
-        "balmer_break": _safe_log_bf(
-            _one_param_log_evidence(ctx, bank["balmer_break"]), z_null, eligible
-        ),
-        "oiii": _safe_log_bf(
-            _two_param_line_log_evidence(ctx, bank["null"], bank["oiii_lines"]),
+        "lrd_vs_bd": _break_bf(z_lrd, z_bd, eligible=eligible, has_templates=has_lrd),
+        "dropout_z10": _break_bf(
+            _one_param_log_evidence(ctx, bank["dropout_z10"]),
             z_null,
-            eligible,
+            eligible=eligible,
+            has_templates=len(bank["dropout_z10"]) > 0,
         ),
-        "pop3_heii": _safe_log_bf(
-            _two_param_line_log_evidence(ctx, bank["null"], bank["heii_lines"]),
+        "balmer_break": _break_bf(
+            _one_param_log_evidence(ctx, bank["balmer_break"]),
             z_null,
-            eligible,
+            eligible=eligible,
+            has_templates=len(bank["balmer_break"]) > 0,
+        ),
+        "oiii": _line_log_bf(ctx, bank, "oiii_lines", z_null=z_null, eligible=eligible),
+        "pop3_heii": _line_log_bf(
+            ctx, bank, "heii_lines", z_null=z_null, eligible=eligible
         ),
     }
 

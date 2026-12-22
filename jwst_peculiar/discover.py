@@ -35,6 +35,7 @@ from jwst_peculiar.triage import (
     queue_frame,
     split_budget_queue,
 )
+from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -312,24 +313,26 @@ def main(cfg: Config, argv: list[str]) -> int:
     if not raw_axes:
         msg = "No finite anomaly axes could be computed for this run."
         raise SystemExit(msg)
-    summary = combine_axes(raw_axes)
     calibrated = {name: evt_surprise(vals) for name, vals in raw_axes.items()}
+    summary = combine_axes(calibrated)
+    judged = {k for k, v in read_verdicts(cfg.out).items() if v.get("verdict")}
     cand = ranked(
         cfg,
         obj,
         summary[0],
-        n=min(len(obj.t), max(a.n * QUEUE_POOL_MULT, QUEUE_POOL_FLOOR)),
+        n=min(len(obj.t), max(a.n * QUEUE_POOL_MULT, QUEUE_POOL_FLOOR) + len(judged)),
         dedupe_arcsec=a.dedupe_arcsec,
     )
+    if judged:
+        cand = [i for i in cand if str(obj.t.id.iloc[i]) not in judged]
     model = None if a.image_only else load_label_model(cfg)
     queue = _build_queue(cand, obj, summary[0], model=model, total=a.n)
     out = _queue_table(obj, queue, cand, summary=summary, calibrated=calibrated)
-    path = cfg.out / OUT_NAME
-    with written(path) as tmp:
+    with written(cfg.out / OUT_NAME) as tmp:
         out.to_csv(tmp, index=False)
-    mode = "40/40/20 triage" if model is not None else "pure diverse explore"
     print(
-        f"{len(out)} systems across {len(raw_axes)} axes "
-        f"({', '.join(raw_axes)}; {mode}) in {path}"
+        f"{len(out)} systems across {len(raw_axes)} axes ({', '.join(raw_axes)}; "
+        f"{'40/40/20 triage' if model is not None else 'pure diverse explore'}) "
+        f"in {cfg.out / OUT_NAME}"
     )
     return 0

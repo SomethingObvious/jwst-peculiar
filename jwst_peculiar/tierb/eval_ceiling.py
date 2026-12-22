@@ -24,10 +24,10 @@ from jwst_peculiar.tierb.harmonize import (
     constrained_dedup,
 )
 from jwst_peculiar.tierb.manifold import (
+    BatchTopKSAE,
     ConceptPairSurprisal,
     DeconfoundedReferenceIndex,
     NonCircularTensionMLP,
-    PairedArtifactEraser,
     ReferenceMetadata,
     shrinkage_mid_pc_residual,
 )
@@ -276,7 +276,7 @@ def _sed_auroc(
 
 
 def _offgrid_background(rng: np.random.Generator, lam: Floats, n_per: int) -> Floats:
-    """Draw power-law and dust-attenuated galaxies at realistic 8-16 sigma total SNR."""
+    """Draw power-law and dusty galaxies at realistic 13-24 sigma total SNR."""
     beta = rng.uniform(-1.6, 1.4, size=(n_per, 1))
     av = rng.uniform(0.0, 1.2, size=(n_per, 1))
     tau = av * np.power(lam[None, :] / 1.5, -0.7) * 0.25
@@ -304,13 +304,13 @@ def _offgrid_brown_dwarfs(rng: np.random.Generator, lam: Floats, n_per: int) -> 
     ):
         trans *= 1.0 - dep * np.exp(-0.5 * ((lam[None, :] - c_w) / w_w) ** 2)
     sed = bb * trans
-    scale = rng.uniform(6.0, 11.0, size=(n_per, 1))
+    scale = rng.uniform(4.5, 8.5, size=(n_per, 1))
     normed = sed / np.maximum(np.sqrt(np.mean(sed**2, axis=1, keepdims=True)), 1e-6)
     return np.asarray(scale * normed + rng.normal(0.0, 1.0, sed.shape), float)
 
 
 def _offgrid_lrds(rng: np.random.Generator, lam: Floats, n_per: int) -> Floats:
-    """Draw continuous off-grid redshift V-shaped LRDs at realistic 8-14 sigma SNR."""
+    """Draw continuous off-grid redshift V-shaped LRDs at realistic 13-24 sigma SNR."""
     z_lrd = rng.uniform(4.4, 8.6, size=(n_per, 1))
     b_uv = rng.uniform(-0.8, 0.0, size=(n_per, 1))
     b_opt = rng.uniform(1.6, 2.9, size=(n_per, 1))
@@ -320,7 +320,7 @@ def _offgrid_lrds(rng: np.random.Generator, lam: Floats, n_per: int) -> Floats:
         np.power(lam[None, :] / l_brk, b_uv),
         np.power(lam[None, :] / l_brk, b_opt),
     )
-    scale = rng.uniform(6.5, 11.0, size=(n_per, 1))
+    scale = rng.uniform(4.5, 8.5, size=(n_per, 1))
     normed = sed / np.maximum(np.sqrt(np.mean(sed**2, axis=1, keepdims=True)), 1e-6)
     return np.asarray(scale * normed + rng.normal(0.0, 1.0, sed.shape), float)
 
@@ -457,21 +457,25 @@ def _check_wht_and_ema() -> tuple[float, float, float, float]:
     return wht_ratio, arc_ratio, bright_ratio, _check_bf16_ema_unfreeze()
 
 
-def _check_paired_svd_steering(rng: np.random.Generator) -> tuple[float, float, float]:
-    clean = rng.normal(0.0, 0.3, size=(200, 32))
-    art_dir = np.pad([3.5, -2.5], (0, 30))
-    art = clean + art_dir[None, :]
-    eraser = PairedArtifactEraser(max_rank=4).fit(clean[:100], art[:100])
-    _, rho_art = eraser.steer(art[100:])
-    _, rho_clean = eraser.steer(clean[100:])
-    pos = np.zeros((1, 32))
+def _check_sae_steering(rng: np.random.Generator) -> tuple[float, float, float]:
+    """Verify BatchTopKSAE steering removes artefact latents while keeping signal."""
+    sae = BatchTopKSAE(in_dim=32, dict_size=32, top_k=4).eval()
+    eye = torch.eye(32, dtype=torch.float32)
+    with torch.no_grad():
+        sae.dec.weight.copy_(eye)
+        sae.enc.weight.copy_(eye)
+        sae.enc.bias.zero_()
+    clean = torch.from_numpy(rng.normal(0.0, 0.3, size=(100, 32)).astype(np.float32))
+    art_dir = torch.zeros(1, 32, dtype=torch.float32)
+    art_dir[0, 0] = 4.0
+    art_idx = torch.tensor([0], dtype=torch.long)
+    rho_art = float(sae.steer_and_score(clean + art_dir, art_idx).rho_art.median())
+    rho_clean = float(sae.steer_and_score(clean, art_idx).rho_art.median())
+    pos = torch.zeros(1, 32, dtype=torch.float32)
     pos[0, 5] = 4.0
-    steered_pos, _ = eraser.steer(pos + art_dir[None, :])
-    return (
-        float(np.median(rho_art)),
-        float(np.median(rho_clean)),
-        float(steered_pos[0] @ (pos[0] / np.linalg.norm(pos[0]))),
-    )
+    steered_pos = sae.steer_and_score(pos + art_dir, art_idx).z_steered[0]
+    pos_cos = float(torch.dot(steered_pos, pos[0] / torch.linalg.norm(pos[0])))
+    return rho_art, rho_clean, pos_cos
 
 
 def _check_cross_survey_dual_agn(rng: np.random.Generator) -> float:
@@ -491,7 +495,7 @@ def _check_cross_survey_dual_agn(rng: np.random.Generator) -> float:
 
 def _evaluate_physics_invariants(rng: np.random.Generator) -> dict[str, float]:
     wht_ratio, arc_ratio, bright_ratio, ema_ok = _check_wht_and_ema()
-    rho_art, rho_clean, pos_cos = _check_paired_svd_steering(rng)
+    rho_art, rho_clean, pos_cos = _check_sae_steering(rng)
     dpp_scores = np.concatenate([
         np.linspace(0.0, 1.0, 990),
         np.linspace(2.0, 20.0, 10),
@@ -503,8 +507,8 @@ def _evaluate_physics_invariants(rng: np.random.Generator) -> dict[str, float]:
         "arc_100sig_to_2sig_grad_ratio": arc_ratio,
         "fp32_ema_update_frac": ema_ok,
         "dual_agn_preserved": _check_cross_survey_dual_agn(rng),
-        "paired_svd_art_rho_med": rho_art,
-        "paired_svd_clean_rho_med": rho_clean,
+        "sae_art_rho_med": rho_art,
+        "sae_clean_rho_med": rho_clean,
         "spike_adjacent_pos_cos": pos_cos,
         "tied_evt_constant_max": float(np.max(evt_surprise(np.ones(200)))),
         "dpp_top1pct_order_ok": float(dpp_top == DPP_TOP_IDX),

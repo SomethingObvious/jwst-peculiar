@@ -9,16 +9,19 @@ import argparse
 import contextlib
 from dataclasses import dataclass, replace
 from functools import partial
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -28,9 +31,10 @@ import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 
-from jwst_peculiar.tierb.autopilot import WALL_STOP_EXIT_CODE
+from jwst_peculiar.tierb.autopilot import SESSION_START_ENV, WALL_STOP_EXIT_CODE
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
+    EMA_DEFAULT_DECAY,
     NUM_BAND_TOKENS,
     NUM_SPATIAL_STREAM,
     FP32MasterEMA,
@@ -53,18 +57,18 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 DEFAULT_FIFO_SLOTS = 8
 MAX_WALL_SECONDS = 11.0 * 3600.0
 CKPT_INTERVAL_SECONDS = 35.0 * 60.0
 UPLOAD_JOIN_TIMEOUT = 900.0
+MAX_NONFINITE_STEPS = 4
 FP24_REL_BAR = 1e-4
 BF16_REL_BAR = 1e-2
 SMOKE_SHARDS = 6
 SENTINEL_COUNT = 3
 SW_NUM_TOKENS = 64
-SPATIAL_NUM_TOKENS = 192
 PATCH_SIDE = 8
 CROSS_ARM_SW_PROB = 0.15
 CROSS_ARM_TOTAL_PROB = 0.30
@@ -72,8 +76,12 @@ CEILING_PT_KS_MAX = 0.10
 CEILING_ARC_KS_MAX = 0.12
 CEILING_SED_AUC_MIN = 0.80
 CEILING_WHT_TOL = 1e-2
+CEILING_BRIGHT_TOL = 0.05
+CEILING_ART_RHO_MIN = 0.50
+CEILING_CLEAN_RHO_MAX = 0.20
 CEILING_POS_COS_MIN = 0.95
 CEILING_PAIR_BITS_MIN = 4.0
+CEILING_ZHULONG_MAX_RANK = 2.0
 CEILING_EFF_RATIO_MIN = 0.50
 CEILING_RECALL_1PCT_MIN = 0.20
 ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
@@ -101,6 +109,38 @@ class TrainOptions:
     seed: int | None = None
 
 
+def step_grad_finite(
+    params: Iterable[torch.Tensor],
+    opt: torch.optim.Optimizer,
+    loss: torch.Tensor,
+    *,
+    label: str,
+) -> float | None:
+    """Backpropagate, clip grads, and skip only non-finite gradient errors."""
+    loss.backward()  # type: ignore[no-untyped-call]
+    try:
+        torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+    except RuntimeError as exc:
+        if "non-finite" not in str(exc).lower():
+            raise
+        opt.zero_grad(set_to_none=True)
+        sys.stderr.write(f"[{label}] skipped non-finite gradient step\n")
+        return None
+    opt.step()
+    return float(loss.detach())
+
+
+def _is_permanent_http(exc: BaseException | None) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return (
+            400 <= exc.code < 500  # noqa: PLR2004 HTTP 4xx client errors are permanent.
+            and exc.code not in {408, 429}
+        )
+    return isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, FileNotFoundError
+    )
+
+
 def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
     """Move a packed variable-band batch to `device`."""
     nb = device.type == "cuda"
@@ -115,12 +155,45 @@ def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInp
     )
 
 
+def file_sha256(path: Path) -> str:
+    """Return the hex SHA-256 digest of a local file."""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def git_sha() -> str:
+    """Return the current git commit SHA, or 'unknown' outside a git checkout."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607 The git executable is on PATH.
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return proc.stdout.strip()
+
+
+def _hf_owner_from_url(url: str) -> str:
+    parts = [p for p in urllib.parse.urlparse(url).path.split("/") if p]
+    if len(parts) >= 2 and parts[0] in {"datasets", "spaces"}:  # noqa: PLR2004 /datasets/<owner>/...
+        return parts[1]
+    return parts[0] if parts else ""
+
+
 def _hf_token_for_url(url: str) -> str | None:
     ext_user = os.environ.get("HF_TOKEN_EXT_USER", "").strip()
     ext_tok = os.environ.get("HF_TOKEN_EXT")
-    if ext_user and ext_tok and f"/{ext_user}/" in url:
+    if ext_user and ext_tok and _hf_owner_from_url(url) == ext_user:
         return ext_tok
     return os.environ.get("HF_TOKEN")
+
+
+def hf_token_for_repo(repo_id: str) -> str | None:
+    """Return the Hugging Face token matching `repo_id`'s owner namespace."""
+    return _hf_token_for_url(f"https://huggingface.co/{repo_id.strip('/')}/")
 
 
 def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
@@ -136,13 +209,18 @@ def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
-def _download_direct(url: str, dst: Path) -> None:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in {"http", "https", "file"}:
+def _wait_retry(attempt: int, stop: threading.Event | None) -> bool:
+    delay = min(60.0, 2.0 ** (attempt + 1))
+    if stop is not None:
+        return stop.wait(delay)
+    time.sleep(delay)
+    return False
+
+
+def _build_download_request(url: str) -> urllib.request.Request:
+    if urllib.parse.urlparse(url).scheme not in {"http", "https", "file"}:
         msg = f"Unsupported shard URL scheme: {url!r}"
         raise ValueError(msg)
-    tmp = dst.with_name(f"{dst.name}.tmp")
-    dst.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(  # noqa: S310 URL scheme validated above.
         url, headers={"User-Agent": "jwst-tierb/1.0"}
     )
@@ -150,15 +228,30 @@ def _download_direct(url: str, dst: Path) -> None:
         tok = _hf_token_for_url(url)
         if tok:
             req.add_unredirected_header("Authorization", f"Bearer {tok}")
-    for attempt in range(3):
+    return req
+
+
+def _download_direct(
+    url: str, dst: Path, *, stop: threading.Event | None = None
+) -> None:
+    req = _build_download_request(url)
+    tmp = dst.with_name(f"{dst.name}.tmp")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(8):
         try:
             _fetch_once(req, tmp, dst)
         except BaseException:
+            exc = sys.exc_info()[1]
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            if attempt == 2 or not isinstance(sys.exc_info()[1], OSError):  # noqa: PLR2004 Transient IO retries up to 3 times.
+            if (
+                attempt == 7  # noqa: PLR2004 Transient IO retries up to 8 times (~3 min).
+                or not isinstance(exc, OSError)
+                or _is_permanent_http(exc)
+            ):
                 raise
-            time.sleep(2.0 * (attempt + 1))
+            if _wait_retry(attempt, stop):
+                return
         else:
             return
 
@@ -221,10 +314,10 @@ def stream_shards_fifo(
     downloader: Callable[[str, Path], None] | None = None,
 ) -> Iterator[Path]:
     """Stream shards into a bounded FIFO directory and unlink each path after yield."""
-    fetch = _download_direct if downloader is None else downloader
     fifo_dir.mkdir(parents=True, exist_ok=True)
     buf: queue.Queue[Path | BaseException | None] = queue.Queue(maxsize=max_slots)
     stop = threading.Event()
+    fetch = partial(_download_direct, stop=stop) if downloader is None else downloader
     worker = threading.Thread(
         target=_fifo_producer,
         args=(shard_urls,),
@@ -248,6 +341,28 @@ def stream_shards_fifo(
         _drain_fifo_queue(buf)
 
 
+def _session_start_monotonic(now_mono: float) -> float:
+    raw = os.environ.get(SESSION_START_ENV, "").strip()
+    if not raw:
+        return now_mono
+    try:
+        epoch = float(raw)
+    except ValueError:
+        sys.stderr.write(
+            f"[cloud] Ignoring invalid {SESSION_START_ENV}={raw!r}; "
+            "using per-process wall clock.\n"
+        )
+        return now_mono
+    now_wall = time.time()
+    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > now_wall:
+        sys.stderr.write(
+            f"[cloud] Ignoring out-of-range {SESSION_START_ENV}={raw!r}; "
+            "using per-process wall clock.\n"
+        )
+        return now_mono
+    return now_mono - (now_wall - epoch)
+
+
 class AtomicCheckpointSyncer:
     """Manage atomic local checkpoint staging and asynchronous remote backup.
 
@@ -266,8 +381,9 @@ class AtomicCheckpointSyncer:
         self.sync_fn = sync_fn
         self.interval_s = interval_s
         self.max_wall_s = max_wall_s
-        self.t_start = time.monotonic()
-        self.t_last_ckpt = self.t_start
+        now_mono = time.monotonic()
+        self.t_start = _session_start_monotonic(now_mono)
+        self.t_last_ckpt = now_mono
         self._thread: threading.Thread | None = None
         self._sync_error: BaseException | None = None
         self._consecutive_failures = 0
@@ -357,7 +473,7 @@ def _atomic_copy(src: Path, dst: Path) -> None:
 
 
 def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
-    api = huggingface_hub.HfApi(token=os.environ.get("HF_TOKEN"))
+    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
     if hf_repo not in created:
         api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
         created.add(hf_repo)
@@ -427,7 +543,7 @@ def _restore_checkpoint_from_sync(
         if remote_ckpt.exists():
             candidates.append(remote_ckpt)
     if hf_repo is not None:
-        token = os.environ.get("HF_TOKEN")
+        token = hf_token_for_repo(hf_repo)
         huggingface_hub.HfApi(token=token).create_repo(
             repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
         )
@@ -444,7 +560,11 @@ def _restore_checkpoint_from_sync(
             )
     if not candidates:
         return
-    newest = max(candidates, key=_ckpt_step)
+    scored = [(_ckpt_step(p), p) for p in candidates]
+    best_step, newest = max(scored, key=lambda item: item[0])
+    if best_step < 0:
+        msg = "All remote checkpoints are corrupt or unreadable."
+        raise RuntimeError(msg)
     _atomic_copy(newest, local_ckpt)
 
 
@@ -460,16 +580,25 @@ def safe_colab_unassign() -> None:
         pass
 
 
-def export_inference_safetensors(model: JWSTFoundationBackbone, dst: Path) -> Path:
+def export_inference_safetensors(
+    model: JWSTFoundationBackbone,
+    dst: Path,
+    *,
+    preset: str,
+    seed: int | None = None,
+) -> Path:
     """Export a BF16 inference-only safetensors milestone for HF PRO and laptop sync."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tensors = {
         k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         for k, v in model.state_dict().items()
     }
+    meta = {"flux_unit": "nJy", "preset": preset}
+    if seed is not None:
+        meta["seed"] = str(seed)
     tmp = dst.with_name(f"{dst.name}.tmp")
     try:
-        save_file(tensors, str(tmp))
+        save_file(tensors, str(tmp), metadata=meta)
         tmp.replace(dst)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -582,12 +711,16 @@ def _expand_stream_pix_mask(sp_mask: torch.Tensor, stream_id: int) -> torch.Tens
     return expanded.to(dtype=torch.float32)
 
 
-def _select_recon_stream(packed: PackedBandInputs) -> tuple[int, torch.Tensor]:
-    for sid in (0, 1, 2):
-        idx = torch.nonzero(packed.stream_id == sid, as_tuple=False).flatten()
-        if idx.numel() > 0:
-            return sid, idx
-    return 0, torch.empty(0, device=packed.stream_id.device, dtype=torch.long)
+def _select_recon_stream(
+    s_packed: PackedBandInputs, packed: PackedBandInputs
+) -> tuple[int, torch.Tensor]:
+    present = [sid for sid in (0, 1, 2) if bool((s_packed.stream_id == sid).any())]
+    if not present:
+        return 0, torch.empty(0, device=packed.stream_id.device, dtype=torch.long)
+    sid = present[int(torch.randint(len(present), ()).item())]
+    keep_b = torch.unique(s_packed.batch_idx[s_packed.stream_id == sid])
+    mask = (packed.stream_id == sid) & torch.isin(packed.batch_idx, keep_b)
+    return sid, torch.nonzero(mask, as_tuple=False).flatten()
 
 
 def _sample_block_grid(
@@ -750,7 +883,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
         )
     else:
         s_packed = _apply_band_dropout(packed) if student.training else packed
-    tgt_stream, tgt_idx = _select_recon_stream(packed)
+    tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
     with torch.amp.autocast(
         device_type=device.type,
         dtype=torch.bfloat16,
@@ -824,6 +957,7 @@ class _TrainState:
     start_step: int
     preset: str
     seed: int | None = None
+    ramp_ema: bool = False
 
 
 def _train_one_step(
@@ -984,6 +1118,13 @@ def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
 def _validate_ckpt_identity(
     st: dict[str, Any], *, preset: str, seed: int | None
 ) -> None:
+    if "flux_unit_njy" not in st.get("student", {}):
+        msg = (
+            "Legacy MJy/sr checkpoint cannot resume in nJy mode; check out tag "
+            "legacy-mjysr-fcb7962 (set TIERB_GIT_REF and TIERB_SYNC_DIR in the "
+            "notebooks) or use a fresh --work-dir, --sync-dir, and --hf-repo."
+        )
+        raise ValueError(msg)
     saved_preset = st.get("preset")
     if saved_preset is not None and str(saved_preset) != preset:
         msg = f"Checkpoint preset {saved_preset!r} does not match {preset!r}."
@@ -1033,12 +1174,24 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
                 cfg,
             )
         )
-    ema = FP32MasterEMA(student, decay=0.9998)
+    ema = FP32MasterEMA(student, decay=EMA_DEFAULT_DECAY)
     if ema_state is not None:
         ema.load_state_dict(ema_state)
         ema.to(device)
     ema.copy_to(teacher)
-    return _TrainState(student, teacher, ema, opt, start_step, preset=preset, seed=seed)
+    ramp_ema = (
+        start_step == 0 and init_weights is None
+    ) or ema.decay < EMA_DEFAULT_DECAY
+    return _TrainState(
+        student,
+        teacher,
+        ema,
+        opt,
+        start_step,
+        preset=preset,
+        seed=seed,
+        ramp_ema=ramp_ema,
+    )
 
 
 def _snapshot_teacher_ema_cpu(
@@ -1143,12 +1296,21 @@ def _ceiling_passes(ceil: dict[str, Any]) -> bool:
     )
     inv_ok = (
         abs(float(inv.get("wht_1e4x_loss_ratio", 0.0)) - 1.0) < CEILING_WHT_TOL
+        and abs(float(inv.get("bright_1000sig_calib_ratio", 0.0)) - 1.0)
+        < CEILING_BRIGHT_TOL
         and float(inv.get("fp32_ema_update_frac", 0.0)) == 1.0
         and float(inv.get("dual_agn_preserved", 0.0)) == 1.0
+        and float(inv.get("sae_art_rho_med", 0.0)) > CEILING_ART_RHO_MIN
+        and float(inv.get("sae_clean_rho_med", 1.0)) < CEILING_CLEAN_RHO_MAX
         and float(inv.get("spike_adjacent_pos_cos", 0.0)) > CEILING_POS_COS_MIN
         and float(inv.get("tied_evt_constant_max", 1.0)) == 0.0
+        and float(inv.get("dpp_top1pct_order_ok", 0.0)) == 1.0
     )
-    man_ok = float(man.get("zhulong_eb_pair_bits", 0.0)) > CEILING_PAIR_BITS_MIN
+    man_ok = (
+        float(man.get("zhulong_eb_pair_bits", 0.0)) > CEILING_PAIR_BITS_MIN
+        and float(man.get("zhulong_tension_rank", math.inf)) <= CEILING_ZHULONG_MAX_RANK
+        and float(man.get("unseen_ood_margin", 0.0)) > 0.0
+    )
     detect_ok = (
         bool(pt_c)
         and bool(arc_c)
@@ -1234,13 +1396,22 @@ def _try_train_step(
         state.opt.zero_grad(set_to_none=True)
         bad_steps += 1
         sys.stderr.write(
-            f"[train] skipped non-finite gradient at step={step + 1} ({bad_steps}/5)\n"
+            f"[train] skipped non-finite gradient at step={step + 1} "
+            f"({bad_steps}/{MAX_NONFINITE_STEPS})\n"
         )
         sys.stderr.flush()
-        if bad_steps >= 5:  # noqa: PLR2004 Abort after 5 consecutive bad steps.
+        if bad_steps > MAX_NONFINITE_STEPS:
             raise
         return None, {}, bad_steps
     return loss, stats, 0
+
+
+def _update_ema(state: _TrainState, step: int) -> None:
+    # Ramp EMA only on fresh runs so resumed and warm-start runs stay smooth.
+    if state.ramp_ema:
+        state.ema.decay = min(EMA_DEFAULT_DECAY, (1.0 + step) / (10.0 + step))
+    state.ema.update(state.student)
+    state.ema.copy_to(state.teacher)
 
 
 def _run_training_loop(
@@ -1275,8 +1446,7 @@ def _run_training_loop(
             raise
         if step_loss is not None:
             last_loss = step_loss
-            state.ema.update(state.student)
-            state.ema.copy_to(state.teacher)
+            _update_ema(state, step)
         completed = step + 1
         if step_loss is not None and (
             completed in {1, max_steps} or completed % log_every == 0
@@ -1295,6 +1465,34 @@ def _run_training_loop(
     return completed, last_loss, wall_stopped
 
 
+def _finish_sync_and_export(
+    state: _TrainState,
+    syncer: AtomicCheckpointSyncer,
+    *,
+    work_dir: Path,
+    preset: str,
+    export: tuple[bool, int | None],
+) -> str:
+    do_export, seed = export
+    mile = (
+        export_inference_safetensors(
+            state.teacher,
+            work_dir / "milestones" / f"{preset}_bf16.safetensors",
+            preset=preset,
+            seed=seed,
+        )
+        if do_export
+        else None
+    )
+    if syncer.sync_fn is not None:
+        try:
+            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+        finally:
+            if mile is not None:
+                syncer.sync_fn(mile)
+    return "" if mile is None else str(mile)
+
+
 def train_steps(
     *,
     preset: str,
@@ -1305,9 +1503,10 @@ def train_steps(
 ) -> dict[str, Any]:
     """Run the resumable Engine 1 training loop with atomic 35-minute checkpoints."""
     opts = TrainOptions() if options is None else options
-    sync_fn = _make_remote_sync_fn(opts.sync_dir, opts.hf_repo)
     syncer = AtomicCheckpointSyncer(
-        work_dir / "ckpts", sync_fn=sync_fn, interval_s=opts.ckpt_interval_s
+        work_dir / "ckpts",
+        sync_fn=_make_remote_sync_fn(opts.sync_dir, opts.hf_repo),
+        interval_s=opts.ckpt_interval_s,
     )
     device = (
         opts.device
@@ -1331,19 +1530,18 @@ def train_steps(
         completed, last_loss, wall_stopped = _run_training_loop(
             state, syncer, max_steps=max_steps, device=device, opts=opts
         )
-        mile = export_inference_safetensors(
-            state.teacher, work_dir / "milestones" / f"{preset}_bf16.safetensors"
+        milestone = _finish_sync_and_export(
+            state,
+            syncer,
+            work_dir=work_dir,
+            preset=preset,
+            export=(completed >= max_steps and not wall_stopped, opts.seed),
         )
-        if sync_fn is not None:
-            try:
-                syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
-            finally:
-                sync_fn(mile)
         return {
             "preset": preset,
             "steps_completed": completed,
             "last_loss": float(last_loss),
-            "milestone": str(mile),
+            "milestone": milestone,
             "wall_stopped": wall_stopped,
         }
     finally:
@@ -1371,7 +1569,7 @@ def _resolve_shard_manifest(
             repo_id=hf_shard_repo,
             filename="shard_manifest.json",
             repo_type="dataset",
-            token=os.environ.get("HF_TOKEN"),
+            token=hf_token_for_repo(hf_shard_repo),
         )
     )
 
@@ -1380,7 +1578,7 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the Tier B Colab cloud runner.")
     parser.add_argument("mode", choices=("stage0", "train"))
     parser.add_argument(
-        "--preset", choices=tuple(BACKBONE_PRESETS), default="vit_l_plus"
+        "--preset", choices=tuple(BACKBONE_PRESETS), default="vit_l_plus_36"
     )
     parser.add_argument("--work-dir", type=Path, default=Path("/content/tierb_run"))
     parser.add_argument("--max-steps", type=int, default=100)
@@ -1461,7 +1659,7 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             options=opts,
         )
         finite = bool(np.isfinite(float(out["last_loss"])))
-        if out.get("wall_stopped") and finite:
+        if out.get("wall_stopped"):
             rc = WALL_STOP_EXIT_CODE
         elif finite and int(out["steps_completed"]) >= args.max_steps:
             rc = 0

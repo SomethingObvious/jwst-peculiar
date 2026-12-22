@@ -6,6 +6,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import io
 import itertools
 import json
@@ -17,7 +18,9 @@ import sys
 import tarfile
 import tempfile
 from typing import TYPE_CHECKING, Any
+import urllib.parse
 import urllib.request
+import warnings
 import zipfile
 import zlib
 
@@ -33,16 +36,17 @@ from jwst_peculiar.tierb.backbone import (
     PackedBandInputs,
     apply_d4_transform,
 )
-from jwst_peculiar.tierb.cloud import stream_shards_fifo
+from jwst_peculiar.tierb.cloud import file_sha256, stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import (
     BAND_REGISTRY,
     BLIND_LOCKOUT_ARCSEC,
+    MJY_SR_TO_NJY_ARCSEC2,
+    MJY_SR_TO_NJY_PIX,
     ResampleSpec,
     SplitManifest,
     band_optical_meta,
     calibrate_sky_noise,
-    canonical_surface_brightness,
-    constrained_dedup,
+    log_depth,
     pack_sanitized_pair,
     resample_affine_area,
     sky_xyz,
@@ -75,6 +79,7 @@ DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
     (24.35, -8.45, 360.0),  # WHL0137 / Sunrise is a blind holdout core.
     (110.83, -73.45, 360.0),  # SMACS 0723 is a blind holdout core.
 )
+_BLIND_GUARD = SplitManifest(list(DEFAULT_BLIND_HOLDOUTS))
 _HREF_RE = re.compile(
     r'href=["\'](https://s3\.amazonaws\.com/grizli-v2/JwstMosaics/v7/[^"\']+)["\']'
 )
@@ -90,19 +95,6 @@ _PHOT_RE = re.compile(
 _BAND_SLOT_MAP: dict[str, int] = {
     name: idx % NUM_BAND_TOKENS for idx, name in enumerate(sorted(BAND_REGISTRY))
 }
-
-
-def wavelength_band_slot_map(num_slots: int = NUM_BAND_TOKENS) -> dict[str, int]:
-    """Map bands to unique slots in wavelength order, omitting any that do not fit.
-
-    Every registered band needs `num_slots >= len(BAND_REGISTRY)`. The default of 24
-    covers NIRCam exactly, so a MIRI lookup raises `KeyError` instead of sharing a slot.
-
-    Returns:
-        The slot index of each band that fits.
-    """
-    ordered = sorted(BAND_REGISTRY, key=lambda name: (BAND_REGISTRY[name].lam_um, name))
-    return {name: slot for slot, name in enumerate(ordered[: max(0, num_slots)])}
 
 
 def assert_blind_disjoint(  # noqa: PLR0917 Two coordinate pairs read in order.
@@ -141,7 +133,6 @@ class DjaBandPair:
     """Store matched public science and weight mosaic URLs for one field band."""
 
     band: str
-    version: tuple[int, int]
     sci_url: str
     wht_url: str
 
@@ -167,6 +158,7 @@ class HarvestConfig:
     samples_per_shard: int = DEFAULT_SAMPLES_PER_SHARD
     val_fraction: float = 0.08
     seed: int = 42
+    blind: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,7 +221,6 @@ def parse_dja_v7_index(html_text: str) -> dict[str, DjaFieldAssets]:
         if "sci" in parts and "wht" in parts:
             by_field[field][band] = DjaBandPair(
                 band=band,
-                version=min(parts["sci"][0], parts["wht"][0]),
                 sci_url=parts["sci"][1],
                 wht_url=parts["wht"][1],
             )
@@ -288,9 +279,10 @@ def _read_phot_catalog(
         dec = np.asarray(data[cols["dec"]], dtype=np.float64)
         ok = np.isfinite(ra) & np.isfinite(dec)
         if "flag" in cols:
-            ok &= np.asarray(data[cols["flag"]], dtype=np.int64) == 0
+            # SEP bit 1 (0x01) marks deblended sources (arcs, pairs), not defects.
+            ok &= (np.asarray(data[cols["flag"]], dtype=np.int64) & ~1) == 0
         ra, dec = ra[ok], dec[ok]
-    if len(ra) > max_sources:
+    if max_sources > 0 and len(ra) > max_sources:
         rng = np.random.default_rng(seed)
         pick = np.sort(rng.choice(len(ra), size=max_sources, replace=False))
         ra, dec = ra[pick], dec[pick]
@@ -319,13 +311,15 @@ def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
     wcs = sky_wcs(hdr)
     pix_arcsec = arcsec_per_pixel(wcs)
     scale = to_mjy_sr(hdr)
-    if scale is not None and scale > 0.0:
-        raw_f *= np.float32(scale)
-        raw_w /= np.float32(scale**2)
-    else:
-        raw_f, raw_w = canonical_surface_brightness(
-            raw_f, raw_w, unit="10njy", pix_area_arcsec2=pix_arcsec**2
+    if scale is None or scale <= 0.0:
+        # Shards hold MJy/sr only, so an unusable BUNIT is read as the DJA 10 nJy.
+        warnings.warn(
+            f"{sci_path} has an unusable BUNIT; assuming DJA 10 nJy per pixel.",
+            stacklevel=2,
         )
+        scale = 10.0 / (pix_arcsec**2 * MJY_SR_TO_NJY_ARCSEC2)
+    raw_f *= np.float32(scale)
+    raw_w /= np.float32(scale**2)
     w_cal, _, _ = calibrate_sky_noise(raw_f, raw_w)
     del raw_w
     return _LoadedMosaic(flux=raw_f, wht=w_cal, wcs=wcs, pix_arcsec=pix_arcsec)
@@ -441,9 +435,13 @@ def _write_tar_shards(
     prefix: str,
     samples_per_shard: int,
 ) -> list[str]:
+    if samples_per_shard < 1:
+        msg = f"samples_per_shard must be at least 1, got {samples_per_shard}."
+        raise ValueError(msg)
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-    for s_idx, start in enumerate(range(0, len(samples), max(1, samples_per_shard))):
+    for s_idx, start in enumerate(range(0, len(samples), samples_per_shard)):
         chunk = samples[start : start + samples_per_shard]
         dst = out_dir / f"{prefix}_{s_idx:04d}.tar"
         tmp = dst.with_name(f"{dst.name}.tmp")
@@ -461,6 +459,64 @@ def _write_tar_shards(
     return written
 
 
+SKY_SPLIT_CELL_DEG = 0.05
+
+
+def _cell_bucket(dec_idx: int, ra_idx: int, n_tiles: int) -> int:
+    digest = hashlib.blake2b(f"{dec_idx}:{ra_idx}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little") % n_tiles
+
+
+def _sky_tile_ids(
+    ra_deg: Floats, dec_deg: Floats, n_tiles: int
+) -> npt.NDArray[np.int64]:
+    """Hash each source's equal-area sky cell into [0, n_tiles) across mosaics."""
+    ra_safe = np.where(np.isfinite(ra_deg), np.mod(ra_deg, 360.0), 0.0)
+    dec_safe = np.where(np.isfinite(dec_deg), np.clip(dec_deg, -90.0, 90.0), 0.0)
+    dec_bin = np.floor(dec_safe / SKY_SPLIT_CELL_DEG).astype(np.int64)
+    dec_mid = (dec_bin.astype(np.float64) + 0.5) * SKY_SPLIT_CELL_DEG
+    cos_dec = np.maximum(np.cos(np.radians(np.clip(dec_mid, -89.9, 89.9))), 0.05)
+    ra_bin = np.floor((ra_safe * cos_dec) / SKY_SPLIT_CELL_DEG).astype(np.int64)
+    tile_ids = np.empty(len(ra_deg), dtype=np.int64)
+    cache: dict[tuple[int, int], int] = {}
+    for i, key in enumerate(zip(dec_bin.tolist(), ra_bin.tolist(), strict=True)):
+        bucket = cache.get(key)
+        if bucket is None:
+            bucket = _cell_bucket(key[0], key[1], n_tiles)
+            cache[key] = bucket
+        tile_ids[i] = bucket
+    return tile_ids
+
+
+def _near_split_boundary(
+    ra_deg: Floats,
+    dec_deg: Floats,
+    *,
+    is_val: npt.NDArray[np.bool_],
+    n_tiles: int,
+    buf_arcsec: float,
+) -> npt.NDArray[np.bool_]:
+    """Flag sources within `buf_arcsec` of a sky cell with opposite train/val split."""
+    if buf_arcsec <= 0.0 or len(ra_deg) == 0:
+        return np.zeros(len(ra_deg), dtype=np.bool_)
+    d_deg = buf_arcsec / 3600.0
+    cos_pt = np.maximum(np.cos(np.radians(np.clip(dec_deg, -89.9, 89.9))), 0.05)
+    d_ra = d_deg / cos_pt
+    val_bucket = n_tiles - 1
+    bad = np.zeros(len(ra_deg), dtype=np.bool_)
+    for s_dec in (-1.0, 0.0, 1.0):
+        for s_ra in (-1.0, 0.0, 1.0):
+            if s_dec == 0.0 and s_ra == 0.0:
+                continue
+            nb = _sky_tile_ids(
+                ra_deg + s_ra * d_ra,
+                np.clip(dec_deg + s_dec * d_deg, -90.0, 90.0),
+                n_tiles,
+            )
+            bad |= (nb == val_bucket) != is_val
+    return bad
+
+
 def _assign_field_splits(
     ra_deg: Floats,
     dec_deg: Floats,
@@ -471,14 +527,21 @@ def _assign_field_splits(
     n = len(ra_deg)
     if n == 0:
         return np.empty(0, dtype="<U20")
-    eids = constrained_dedup(ra_deg, dec_deg, np.zeros(n, dtype=np.int64))
     n_tiles = max(10, round(1.0 / max(val_fraction, 0.02)))
-    order = np.argsort(ra_deg)
-    tile_ids = np.zeros(n, dtype=np.int64)
-    tile_ids[order] = (np.arange(n) * n_tiles) // max(n, 1)
-    return manifest.assign_splits(
-        ra_deg, dec_deg, tile_ids, val_tiles={n_tiles - 1}, entity_ids=eids
+    tile_ids = _sky_tile_ids(ra_deg, dec_deg, n_tiles)
+    splits = manifest.assign_splits(ra_deg, dec_deg, tile_ids, val_tiles={n_tiles - 1})
+    # Geometrically exclude the train/val cell border so overlapping mosaics cannot
+    # leak across a cell edge even when independently subsampled.
+    geom_bad = _near_split_boundary(
+        ra_deg,
+        dec_deg,
+        is_val=tile_ids == (n_tiles - 1),
+        n_tiles=n_tiles,
+        buf_arcsec=manifest.val_buffer_arcsec,
     )
+    active = (splits == "train") | (splits == "val")
+    splits[active & geom_bad] = "boundary_exclude"
+    return splits
 
 
 def _pack_buffers_to_shards(
@@ -500,11 +563,12 @@ def _pack_buffers_to_shards(
                 sid, ra=float(ra_k[i]), dec=float(dec_k[i]), bands=b_list
             ),
         ))
+    sub = "blind" if cfg.blind else None
     return {
         sp: _write_tar_shards(
             items,
-            out_dir=cfg.out_dir / sp,
-            prefix=f"{field_name}_{sp}",
+            out_dir=cfg.out_dir / (sub or sp),
+            prefix=f"{field_name}_{sub or sp}",
             samples_per_shard=cfg.samples_per_shard,
         )
         for sp, items in by_split.items()
@@ -518,17 +582,23 @@ def _select_allowed_coords(
     cfg: HarvestConfig,
     manifest: SplitManifest | None,
 ) -> tuple[Floats, Floats, npt.NDArray[np.str_]] | None:
-    split_m = (
-        SplitManifest(list(DEFAULT_BLIND_HOLDOUTS), lockout_buffer_arcsec=60.0)
-        if manifest is None
-        else manifest
-    )
+    split_m = _BLIND_GUARD if manifest is None else manifest
     splits = _assign_field_splits(
         ra_deg, dec_deg, manifest=split_m, val_fraction=cfg.val_fraction
     )
+    if cfg.blind:
+        # engine4_blind reads the train split, so held-out blind cones go there.
+        splits = np.where(splits == "test_field", "train", "boundary_exclude")
     keep = np.flatnonzero((splits == "train") | (splits == "val"))
     if len(keep) == 0:
         return None
+    if (
+        cfg.blind
+        and cfg.max_sources_per_field > 0
+        and len(keep) > cfg.max_sources_per_field
+    ):
+        rng = np.random.default_rng(cfg.seed)
+        keep = np.sort(rng.choice(keep, size=cfg.max_sources_per_field, replace=False))
     return ra_deg[keep], dec_deg[keep], splits[keep]
 
 
@@ -540,7 +610,7 @@ def harvest_local_mosaics_to_shards(
     cfg: HarvestConfig,
     manifest: SplitManifest | None = None,
 ) -> dict[str, list[str]]:
-    """Cut calibrated, blind-locked, deduplicated FP24+BF16 `.tar` shards from FITS."""
+    """Cut calibrated, blind-locked FP24+BF16 `.tar` shards from local FITS mosaics."""
     selected = _select_allowed_coords(coords[0], coords[1], cfg=cfg, manifest=manifest)
     if selected is None:
         return {"train": [], "val": []}
@@ -570,6 +640,7 @@ def _detect_coords_from_mosaic(
     tmp: Path,
     *,
     max_sources: int,
+    seed: int = 42,
 ) -> tuple[Floats, Floats]:
     sci_p = _download_file(pair.sci_url, tmp / "det_sci.fits.gz")
     wht_p = _download_file(pair.wht_url, tmp / "det_wht.fits.gz")
@@ -583,9 +654,11 @@ def _detect_coords_from_mosaic(
         peaks = (snr >= 5.0) & (snr == maximum_filter(snr, size=11))  # noqa: PLR2004 5.0 is the 5-sigma detection floor.
         ys, xs = np.nonzero(peaks[32:-32, 32:-32])
         ys, xs = ys + 32, xs + 32
-        if len(xs) > max_sources:
-            order = np.argsort(-snr[ys, xs])[:max_sources]
-            ys, xs = ys[order], xs[order]
+        if 0 < max_sources < len(xs):
+            pick = np.random.default_rng(seed).choice(
+                len(xs), size=max_sources, replace=False
+            )
+            ys, xs = ys[pick], xs[pick]
         ra, dec = mos.wcs.all_pix2world(xs.astype(np.float64), ys.astype(np.float64), 0)
         return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
     finally:
@@ -607,7 +680,9 @@ def harvest_dja_field(
         if assets.phot_url is not None:
             phot_p = _download_file(assets.phot_url, tmp / "phot.fits")
             ra, dec = _read_phot_catalog(
-                phot_p, max_sources=cfg.max_sources_per_field, seed=cfg.seed
+                phot_p,
+                max_sources=0 if cfg.blind else cfg.max_sources_per_field,
+                seed=cfg.seed,
             )
             phot_p.unlink(missing_ok=True)
         else:
@@ -615,7 +690,8 @@ def harvest_dja_field(
             ra, dec = _detect_coords_from_mosaic(
                 assets.bands[det_band],
                 tmp,
-                max_sources=cfg.max_sources_per_field,
+                max_sources=0 if cfg.blind else cfg.max_sources_per_field,
+                seed=cfg.seed,
             )
         selected = _select_allowed_coords(ra, dec, cfg=cfg, manifest=manifest)
         if selected is None:
@@ -641,7 +717,7 @@ def harvest_dja_field(
 
 
 def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
-    """Unpack one serialised FP24+BF16 `.npz` sample with a D4 transform."""
+    """Unpack one `.npz` sample from MJy/sr to nJy per pixel with a D4 transform."""
     with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as npz:
         blob = np.asarray(npz["packed_blob"], dtype=np.uint8)
         lens = np.asarray(npz["packed_lens"], dtype=np.int64).tolist()
@@ -655,11 +731,18 @@ def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor
         off += ln
         flux_list.append(f_i)
         wht_list.append(w_i)
+    # The stored depth sits at its -6 clip in MJy/sr, so the weights replace it.
+    for b_i, w_i in enumerate(wht_list):
+        seen = w_i[w_i > 0.0]
+        if seen.size:
+            m_opt[b_i, 4] = log_depth(
+                MJY_SR_TO_NJY_PIX / math.sqrt(float(np.median(seen)))
+            )
     f_t = apply_d4_transform(torch.from_numpy(np.stack(flux_list)), d4_k)
     w_t = apply_d4_transform(torch.from_numpy(np.stack(wht_list)), d4_k)
     return {
-        "flux": f_t,
-        "wht": w_t,
+        "flux": f_t * MJY_SR_TO_NJY_PIX,
+        "wht": w_t / MJY_SR_TO_NJY_PIX**2,
         "m_opt": m_opt,
         "stream_id": stream_id,
         "band_slot": band_slot,
@@ -695,9 +778,15 @@ def _iter_tar_samples(
             for member in members:
                 extracted = tf.extractfile(member)
                 if extracted is not None:
-                    yield unpack_sample_dict(
-                        extracted.read(), d4_k=int(rng.integers(0, 8))
-                    )
+                    raw = extracted.read()
+                    with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
+                        ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
+                        dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
+                    # RuntimeError bypasses the corrupt-shard handler below.
+                    if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
+                        msg = f"{member.name} in {tar_path.name} lies in a blind cone."
+                        raise RuntimeError(msg)
+                    yield unpack_sample_dict(raw, d4_k=int(rng.integers(0, 8)))
     except (
         tarfile.TarError,
         EOFError,
@@ -777,7 +866,8 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
         Packed batches of `batch_size` samples.
 
     Raises:
-        RuntimeError: If a full pass over the split yields no readable sample.
+        RuntimeError: If a full pass over the split yields no readable sample, or if
+            any training sample falls inside a blind holdout cone.
     """
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     urls: list[str] = list(manifest.get(split, []))
@@ -805,58 +895,119 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
             yield _pop_random_batch(buf, batch_size, rng)
 
 
-def write_shard_manifest(out_dir: Path, shard_map: dict[str, list[str]]) -> Path:
-    """Write `shard_manifest.json` atomically to index train/val `.tar` shard URIs."""
+def _local_shard_digests(shard_map: dict[str, list[str]]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for urls in shard_map.values():
+        for url in urls:
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme != "file":
+                continue
+            path = Path(urllib.request.url2pathname(parsed.path))
+            if path.is_file():
+                digests[path.name] = file_sha256(path)[:16]
+    return digests
+
+
+def write_shard_manifest(
+    out_dir: Path,
+    shard_map: dict[str, list[str]],
+    *,
+    filename: str = "shard_manifest.json",
+) -> Path:
+    """Write a shard manifest atomically to index train/val `.tar` shard URIs."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    dst = out_dir / "shard_manifest.json"
+    payload: dict[str, Any] = dict(shard_map)
+    digests = _local_shard_digests(shard_map)
+    if digests:
+        payload["shard_sha256"] = digests
+    dst = out_dir / filename
     tmp = dst.with_name(f"{dst.name}.tmp")
-    tmp.write_text(json.dumps(shard_map, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp.replace(dst)
     return dst
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the CLI to harvest public DJA v7 mosaics into Tier B `.tar` shards."""
+def _parse_harvest_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.harvest")
     p.add_argument("--out-dir", type=Path, default=Path("/content/tierb_shards"))
     p.add_argument("--fields", type=str, default="auto")
     p.add_argument("--max-fields", type=int, default=4)
-    p.add_argument("--max-sources-per-field", type=int, default=2000)
+    p.add_argument(
+        "--max-sources-per-field",
+        type=int,
+        default=2000,
+        help="0 keeps all sources",
+    )
     p.add_argument("--samples-per-shard", type=int, default=DEFAULT_SAMPLES_PER_SHARD)
+    p.add_argument("--blind", action="store_true", help="cut only held-out blind cones")
     p.add_argument("--list-fields", action="store_true")
     args = p.parse_args(argv)
+    if args.samples_per_shard < 1:
+        p.error("--samples-per-shard must be at least 1")
+    if args.blind and args.fields == "auto":
+        p.error("--blind requires explicit --fields overlapping a blind holdout cone")
+    return args
 
+
+def _count_shard_objects(urls: list[str]) -> int | None:
+    total = 0
+    try:
+        for url in urls:
+            path = Path(urllib.request.url2pathname(urllib.parse.urlsplit(url).path))
+            with tarfile.open(path, "r") as tf:
+                total += sum(1 for m in tf.getmembers() if m.name.endswith(".npz"))
+    except (OSError, tarfile.TarError) as exc:
+        sys.stderr.write(f"[harvest] Could not count shard objects: {exc}\n")
+        return None
+    return total
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI to harvest public DJA v7 mosaics into Tier B `.tar` shards."""
+    args = _parse_harvest_args(argv)
     index = fetch_dja_v7_index()
     if args.list_fields:
-        print(json.dumps({"total_fields": len(index), "fields": sorted(index)[:40]}))
+        print(json.dumps({"total_fields": len(index), "fields": sorted(index)}))
         return 0
     if args.fields != "auto":
         requested = [f.strip() for f in args.fields.split(",") if f.strip()]
         unknown = [f for f in requested if f not in index]
         if unknown:
-            p.error(f"Unknown DJA field(s): {', '.join(unknown)}")
+            msg = f"Unknown DJA field(s): {', '.join(unknown)}"
+            raise SystemExit(msg)
         chosen = requested
     else:
         chosen = [f for f, a in sorted(index.items()) if a.phot_url is not None][
             : args.max_fields
         ]
+    out_dir = args.out_dir.resolve()
     cfg = HarvestConfig(
-        out_dir=args.out_dir,
+        out_dir=out_dir,
         max_sources_per_field=args.max_sources_per_field,
         samples_per_shard=args.samples_per_shard,
+        blind=args.blind,
     )
     all_shards: dict[str, list[str]] = {"train": [], "val": []}
     for field in chosen:
         got = harvest_dja_field(index[field], cfg=cfg)
         all_shards["train"].extend(got["train"])
         all_shards["val"].extend(got["val"])
-    manifest_p = write_shard_manifest(args.out_dir, all_shards)
+    if args.blind and not all_shards["train"]:
+        msg = "No blind-cone shards produced for the requested fields."
+        raise SystemExit(msg)
+    manifest_p = write_shard_manifest(
+        out_dir,
+        all_shards,
+        filename="blind_manifest.json" if args.blind else "shard_manifest.json",
+    )
     print(
         json.dumps({
             "manifest": str(manifest_p),
             "fields": chosen,
             "train_shards": len(all_shards["train"]),
             "val_shards": len(all_shards["val"]),
+            "train_objects": _count_shard_objects(all_shards["train"]),
+            "val_objects": _count_shard_objects(all_shards["val"]),
         })
     )
     return 0

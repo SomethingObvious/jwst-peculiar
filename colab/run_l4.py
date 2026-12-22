@@ -1,9 +1,8 @@
-"""Run CU-efficient patch OOD and native multi-band MAE training on a Colab L4."""
+"""Run CU-efficient patch OOD scoring on a Colab L4."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from pathlib import Path
 import shutil
 import sys
@@ -15,12 +14,10 @@ import timm
 import torch
 
 from jwst_peculiar.embed import ENCODERS
-from jwst_peculiar.native_fits import NativeFitsMAE
 from jwst_peculiar.patch_ood import musc_patch_scores, source_patch_mask
 
 MIN_COHORT = 8
 COHORT_SIZE = 128
-CHECKPOINT_EVERY = 10
 DEFAULT_PATCH_SIZE = 8
 TOKENS_3D = 3
 
@@ -31,13 +28,8 @@ class RunConfig:
 
     drive_dir: Path
     stamps_tar: str = "primer_stamps.tar"
-    native_npz: str = "native_cutouts.npz"
     run_euclid_patch_ood: bool = True
-    run_native_fits_mae: bool = False
     patch_batch: int = 256
-    mae_epochs: int = 80
-    mae_batch: int = 256
-    mae_lr: float = 3e-4
 
 
 def unpack_to_local(drive_dir: Path, tar_name: str, dest: Path) -> Path:
@@ -208,137 +200,6 @@ def run_euclid_patch_ood(work: Path, out_dir: Path, batch_size: int = 256) -> Pa
     return fields_out
 
 
-def _train_epoch(
-    compiled: torch.nn.Module,
-    model: NativeFitsMAE,
-    *,
-    opt: torch.optim.Optimizer,
-    tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    batch_size: int,
-) -> float:
-    """Run one BF16 training epoch of NativeFitsMAE and return the mean loss."""
-    flux, wht, waves_gpu = tensors
-    device = waves_gpu.device
-    perm = torch.randperm(len(flux))
-    total, steps = 0.0, 0
-    for start in range(0, len(flux), batch_size):
-        idx = perm[start : start + batch_size]
-        fb = flux[idx].to(device, non_blocking=True)
-        wb = wht[idx].to(device, non_blocking=True)
-        opt.zero_grad(set_to_none=True)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss, _ = compiled(fb, wb, waves_gpu, mask_ratio=0.75)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        total += float(loss.item())
-        steps += 1
-    return total / max(steps, 1)
-
-
-def _load_mae_data(
-    cfg: RunConfig,
-    local_dir: Path,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Copy the multi-band cutout npz to local SSD and return tensors."""
-    src = cfg.drive_dir / cfg.native_npz
-    if not src.exists():
-        msg = f"Missing {src} on Drive."
-        raise FileNotFoundError(msg)
-    local_npz = local_dir / cfg.native_npz
-    if not local_npz.exists():
-        shutil.copy2(src, local_npz)
-    data = np.load(local_npz)
-    return (
-        torch.from_numpy(data["flux"].astype(np.float32)),
-        torch.from_numpy(data["wht"].astype(np.float32)),
-        torch.from_numpy(data["wavelengths"].astype(np.float32)).to(device),
-    )
-
-
-def _restore_mae_scheduler(
-    opt: torch.optim.Optimizer,
-    sched: torch.optim.lr_scheduler.CosineAnnealingLR,
-    *,
-    saved_sched: dict[str, object],
-    mae_epochs: int,
-    mae_lr: float,
-) -> None:
-    sched.load_state_dict(saved_sched)
-    sched.T_max = mae_epochs
-    sched.base_lrs = [mae_lr] * len(opt.param_groups)
-    for g, base in zip(opt.param_groups, sched.base_lrs, strict=True):
-        g["lr"] = (
-            base * (1.0 + math.cos(math.pi * sched.last_epoch / sched.T_max)) / 2.0
-        )
-
-
-def run_native_fits_mae(cfg: RunConfig, out_dir: Path, local_dir: Path) -> Path:
-    """Train NativeFitsMAE in BF16 on local SSD cutouts with Drive checkpoints."""
-    device = torch.device("cuda")
-    tensors = _load_mae_data(cfg, local_dir, device)
-    model = NativeFitsMAE(
-        patch_size=DEFAULT_PATCH_SIZE,
-        embed_dim=256,
-        depth=6,
-        heads=8,
-    ).to(device)
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg.mae_lr,
-        weight_decay=0.05,
-        fused=True,
-    )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.mae_epochs)
-    ckpt = out_dir / "native_fits_mae.pt"
-    start_epoch = 1
-    if ckpt.exists():
-        saved = torch.load(ckpt, map_location=device, weights_only=True)
-        if isinstance(saved, dict) and "model" in saved:
-            model.load_state_dict(saved["model"])
-            if "opt" in saved:
-                opt.load_state_dict(saved["opt"])
-            if "sched" in saved:
-                _restore_mae_scheduler(
-                    opt,
-                    sched,
-                    saved_sched=saved["sched"],
-                    mae_epochs=cfg.mae_epochs,
-                    mae_lr=cfg.mae_lr,
-                )
-            start_epoch = int(saved.get("epoch", 0)) + 1
-        else:
-            model.load_state_dict(saved)
-    compiled = torch.compile(model, mode="reduce-overhead")
-    t0 = time.monotonic()
-    for epoch in range(start_epoch, cfg.mae_epochs + 1):
-        loss = _train_epoch(
-            compiled,  # type: ignore[arg-type]
-            model,
-            opt=opt,
-            tensors=tensors,
-            batch_size=cfg.mae_batch,
-        )
-        sched.step()
-        if epoch % CHECKPOINT_EVERY == 0 or epoch == cfg.mae_epochs:
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model": model.state_dict(),
-                    "opt": opt.state_dict(),
-                    "sched": sched.state_dict(),
-                },
-                ckpt.with_suffix(".tmp"),
-            )
-            ckpt.with_suffix(".tmp").replace(ckpt)
-            sys.stdout.write(
-                f"epoch {epoch:03d}/{cfg.mae_epochs} loss={loss:.4f} "
-                f"{time.monotonic() - t0:.0f}s\n",
-            )
-    return ckpt
-
-
 def run(cfg: RunConfig, *, local_dir: Path = Path("/content")) -> None:
     """Run enabled GPU jobs on a Colab L4 hosted runtime."""
     if not torch.cuda.is_available():
@@ -359,5 +220,3 @@ def run(cfg: RunConfig, *, local_dir: Path = Path("/content")) -> None:
     if cfg.run_euclid_patch_ood:
         work = unpack_to_local(cfg.drive_dir, cfg.stamps_tar, local_dir / "work_stamps")
         run_euclid_patch_ood(work, out_dir, cfg.patch_batch)
-    if cfg.run_native_fits_mae:
-        run_native_fits_mae(cfg, out_dir, local_dir)

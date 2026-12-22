@@ -194,7 +194,9 @@
           </span>
           <span class="line2">
             <span class="mname name">{shortMosaic(t.mosaic)}</span>
-            <span class="coord num">{raHms(t.ra, 1)} {decDms(t.dec, 0)}</span>
+            <span class="coord num">
+              {#if t.flagged}quarantined{:else}{raHms(t.ra, 1)} {decDms(t.dec, 0)}{/if}
+            </span>
           </span>
         </button>
       {/each}

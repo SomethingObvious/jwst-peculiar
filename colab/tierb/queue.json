@@ -8,7 +8,7 @@
         "jwst_peculiar.tierb.cloud",
         "stage0",
         "--preset",
-        "vit_l_plus",
+        "vit_l_plus_36",
         "--gates",
         "0.2,0.3,0.5",
         "--work-dir",
@@ -32,7 +32,7 @@
       ]
     },
     {
-      "id": "stage0_gate04_vit_l_plus",
+      "id": "stage0_gate04_vit_l_plus_36",
       "requires_gpu": true,
       "min_vram_gb": 20,
       "cmd": [
@@ -40,12 +40,12 @@
         "jwst_peculiar.tierb.cloud",
         "stage0",
         "--preset",
-        "vit_l_plus",
+        "vit_l_plus_36",
         "--gates",
         "0.4",
         "--grad-checkpointing",
         "--work-dir",
-        "/content/tierb_stage0_l"
+        "/content/tierb_stage0_l_36"
       ]
     },
     {
@@ -66,7 +66,7 @@
       ]
     },
     {
-      "id": "stage1_vit_l_plus_block1_2000",
+      "id": "stage1_vit_l_plus_36_njy_29000",
       "requires_gpu": true,
       "min_vram_gb": 20,
       "cmd": [
@@ -74,20 +74,20 @@
         "jwst_peculiar.tierb.cloud",
         "train",
         "--preset",
-        "vit_l_plus",
+        "vit_l_plus_36",
         "--max-steps",
-        "2000",
+        "29000",
         "--batch-size",
         "8",
         "--grad-accum-steps",
         "8",
         "--grad-checkpointing",
         "--work-dir",
-        "/content/tierb_stage1",
+        "/content/tierb_stage1_36_njy_29k",
         "--hf-shard-repo",
         "hoyporti/jwst-tierb-shards",
         "--hf-repo",
-        "hoyporti/jwst-tierb-ckpts"
+        "hoyporti/jwst-tierb-ckpts-36-njy-29k"
       ]
     }
   ]

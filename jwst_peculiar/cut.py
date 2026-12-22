@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
+import hashlib
 import json
 import multiprocessing
 from multiprocessing.connection import wait as wait_sentinels
 import os
+from pathlib import Path
 import threading
 import time
 import traceback
@@ -54,7 +56,6 @@ from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     import numpy.typing as npt
 
@@ -323,6 +324,27 @@ def _align_to_ref(
     return np.asarray(data, np.float32), np.asarray(rms, np.float32)
 
 
+def _chi2_rms(chi: Floats, off: Bools) -> npt.NDArray[np.float32]:
+    arr = np.asarray(chi, np.float32)
+    try:
+        bkg = Background2D(
+            np.where(off, 0.0, arr),
+            MESH,
+            filter_size=3,
+            bkg_estimator=MedianBackground(),
+            mask=off,
+        )
+        return np.asarray(np.where(off, np.nan, bkg.background_rms), np.float32)
+    except ValueError:
+        fin = chi[~off]
+        mad = (
+            1.4826 * float(np.median(np.abs(fin - float(np.median(fin)))))
+            if fin.size
+            else 1.0
+        )
+        return np.asarray(np.where(off, np.nan, max(mad, 1e-6)), np.float32)
+
+
 def chi2_band(
     bands: dict[str, Band],
     ref_name: str,
@@ -343,11 +365,8 @@ def chi2_band(
         acc += np.where(ok, np.sign(z) * z * z, 0.0)
         count += ok.astype(np.int32)
     chi = np.where(count > 0, np.sign(acc) * np.sqrt(np.abs(acc)), np.nan)
-    # The MAD of signed sqrt(sum sign(z)*z^2) scales as k^(1/4) for k
-    # unit-variance bands.
-    sigma = np.where(count > 0, np.power(np.maximum(count, 1), 0.25), np.nan)
     arr = np.asarray(chi, np.float32)
-    return Band(arr, arr, np.asarray(sigma, np.float32), ref.wcs, ref.scale, ref.roll)
+    return Band(arr, arr, _chi2_rms(chi, count == 0), ref.wcs, ref.scale, ref.roll)
 
 
 def _novel_mask(
@@ -507,10 +526,8 @@ def photometry(
         factor = factors[r]
         tag = f"{name}_{round(r * 100):02d}"
         t[f"f_{tag}"] = flux * njy
+        # With no blank sky in this band, factor is NaN so e_{tag} is NaN.
         t[f"e_{tag}"] = np.where(bad, np.nan, factor * noise * njy)
-        # With no blank sky in this band to measure noise on, it counts as
-        # uncovered.
-        t["cover"] &= ~bad & np.isfinite(factor)
         said.append(f"{tag} {factor:.2f}")
     return ", ".join(said)
 
@@ -556,7 +573,13 @@ def stamps(t: pd.DataFrame, colour: list[Band]) -> tuple[npt.NDArray[np.uint8], 
         if not (h < x < nx - h and h < y < ny - h):
             continue
         rgb = _rgb(colour, (x, y), h)
-        if np.isfinite(rgb).all() and (rgb == 0).mean(axis=(1, 2)).max() <= MAX_ZEROS:
+        blank = ~np.isfinite(rgb) | (rgb == 0)
+        if float(np.max(blank.mean(axis=(1, 2)))) <= MAX_ZEROS:
+            if not np.isfinite(rgb).all():
+                med = np.nanmedian(rgb, axis=(1, 2), keepdims=True)
+                rgb = np.where(
+                    np.isfinite(rgb), rgb, np.where(np.isfinite(med), med, 0.0)
+                )
             out[i] = render(rgb)
             ok[i] = True
     return out, ok
@@ -774,7 +797,6 @@ def measure(cfg: Config, name: str) -> Measured:
     if not own.any():
         msg = "Every source here is centred in a neighbouring tile."
         raise NoData(msg)
-    all_seg["cover"] = True
     all_seg["field"] = name
     noise, factors = _measure_bands(
         cfg,
@@ -844,7 +866,6 @@ def red_only(cfg: Config, name: str, m: Measured) -> pd.DataFrame:
     on = on[keep]
     t["label"] += compact.OFFSET
     t["parent"] += compact.OFFSET
-    t["cover"] = True
     t["field"] = name
     blank = None if m.factors is not None else np.column_stack(blank_sky(redmap, red))
     for b in cfg.bands:
@@ -982,15 +1003,19 @@ def _clear_field_markers(out: Path) -> None:
         old.unlink()
 
 
+def _stamp_mask(seg: pd.DataFrame, s: Settings) -> pd.Series:
+    return (
+        (seg.area >= s.stamp_area) & (seg.sn > s.stamp_sn) & (seg.a_arcsec > s.stamp_a)
+    )
+
+
 def cut_objects(
     cfg: Config, name: str, m: Measured, *, lone: pd.DataFrame
 ) -> pd.DataFrame:
     """Cut, flag and write one field's stamped objects."""
     seg, bands = m.seg, m.bands
     s = cfg.settings
-    big = (
-        (seg.area >= s.stamp_area) & (seg.sn > s.stamp_sn) & (seg.a_arcsec > s.stamp_a)
-    )
+    big = _stamp_mask(seg, s)
     t = seg.loc[big.to_numpy()].reset_index(drop=True)
     t["half"] = np.maximum(MIN_HALF, HALF_PER_A * t.a_arcsec)
     cut, ok = stamps(t, [bands[b] for b in cfg.colour])
@@ -1088,9 +1113,11 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
     lone = blobs(m.bands, cfg.bands)
     if redo or not (out / "stamps.npy").exists():
         t = cut_objects(cfg, name, m, lone=lone)
+        dropped = max(0, int(_stamp_mask(m.seg, cfg.settings).sum()) - len(t))
+        note = f" ({dropped} dropped near edge/blank)" if dropped else ""
     else:
-        t = pd.read_csv(out / "objects.csv", dtype={"field": str})
-    said = f"{name}: {len(m.seg)} segments, {len(t)} with stamps"
+        t, note = pd.read_csv(out / "objects.csv", dtype={"field": str}), ""
+    said = f"{name}: {len(m.seg)} segments, {len(t)} with stamps{note}"
     said += f", {_unflagged(t, cfg.settings)} unflagged"
     if not compact.has_bands(cfg):
         return said
@@ -1132,10 +1159,85 @@ def _watch_parent() -> None:
 
 
 TILE_STAMP = "tile_size.txt"
+CUT_STAMP = "cut_config.json"
 REDO_MARKER = ".redo"
 
 
-def _check_stale_tiles(cfg: Config, expected: list[str]) -> None:
+def _file_digest(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    if not path.is_file():
+        return f"missing:{path.name}"
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cut_signature(cfg: Config) -> dict[str, Any]:
+    """Return a JSON-normalised snapshot of config keys that change cut outputs."""
+    settings = {k: v for k, v in asdict(cfg.settings).items() if k != "skip"}
+    gaia_val: bool | str | None = (
+        cfg.gaia if isinstance(cfg.gaia, bool) else _file_digest(cfg.gaia)
+    )
+    raw = {
+        "tile": cfg.tile,
+        "detect": cfg.detect,
+        "pattern": Path(cfg.pattern).name,
+        "bands": list(cfg.bands),
+        "colour": list(cfg.colour),
+        "hdu": cfg.hdu,
+        "roll": list(cfg.roll),
+        "gaia": gaia_val,
+        "stars": _file_digest(cfg.stars),
+        "settings": settings,
+    }
+    return dict(json.loads(json.dumps(raw)))
+
+
+def _check_cut_stamp(cfg: Config) -> None:
+    cut_stamp = cfg.out / CUT_STAMP
+    if not cut_stamp.is_file():
+        return
+    try:
+        saved_cfg = json.loads(cut_stamp.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as err:
+        msg = (
+            f"Run folder {cfg.out} has an unreadable {CUT_STAMP}. "
+            f"Re-run cut with --redo or use a fresh out folder."
+        )
+        raise SystemExit(msg) from err
+    if not isinstance(saved_cfg, dict):
+        msg = (
+            f"Run folder {cfg.out} has an unreadable {CUT_STAMP}. "
+            f"Re-run cut with --redo or use a fresh out folder."
+        )
+        raise SystemExit(msg)
+    cur_cfg = _cut_signature(cfg)
+    changed = sorted(
+        k for k in set(saved_cfg) | set(cur_cfg) if saved_cfg.get(k) != cur_cfg.get(k)
+    )
+    if changed:
+        keys = ", ".join(changed)
+        msg = (
+            f"Run folder {cfg.out} was cut with different {keys}. "
+            f"Re-run cut with --redo or use a fresh out folder."
+        )
+        raise SystemExit(msg)
+
+
+def _has_cut_fields(cfg: Config) -> bool:
+    root = cfg.out / "fields"
+    if not root.is_dir():
+        return False
+    return any(
+        f.is_dir() and ((f / "stamps.npy").is_file() or (f / EMPTY).is_file())
+        for f in root.iterdir()
+    )
+
+
+def _check_stale_tiles(cfg: Config, expected: list[str], *, redo: bool = False) -> None:
     root = cfg.out / "fields"
     if not root.is_dir():
         return
@@ -1166,22 +1268,51 @@ def _check_stale_tiles(cfg: Config, expected: list[str]) -> None:
             f"{shown}. Remove them or use a fresh out folder."
         )
         raise SystemExit(msg)
+    if not redo and _has_cut_fields(cfg):
+        _check_cut_stamp(cfg)
 
 
-def _prepare_cut_dir(cfg: Config, expected: list[str]) -> None:
-    _check_stale_tiles(cfg, expected)
+def _prepare_cut_dir(cfg: Config, *, redo: bool = False) -> None:
     cfg.out.mkdir(parents=True, exist_ok=True)
     with written(cfg.out / TILE_STAMP) as tmp:
         tmp.write_text(f"{cfg.tile}\n", encoding="utf-8")
+    if redo or (cfg.out / CUT_STAMP).is_file() or not _has_cut_fields(cfg):
+        with written(cfg.out / CUT_STAMP) as tmp:
+            tmp.write_text(
+                json.dumps(_cut_signature(cfg), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+    else:
+        print(
+            f"note: {cfg.out} has older cut fields without {CUT_STAMP}; "
+            f"re-run with --redo to stamp its config",
+            flush=True,
+        )
+
+
+def _cut_stamp_changed(cfg: Config) -> bool:
+    cut_stamp = cfg.out / CUT_STAMP
+    if not cut_stamp.is_file():
+        return True
+    try:
+        saved_cfg = json.loads(cut_stamp.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return True
+    return not isinstance(saved_cfg, dict) or saved_cfg != _cut_signature(cfg)
 
 
 def _pending_fields(
     cfg: Config, expected: list[str], want: list[str], *, redo: bool
 ) -> list[tuple[str, bool]]:
     if redo:
-        for name in expected:
-            fdir = cfg.out / "fields" / name
-            if fdir.is_dir():
+        root = cfg.out / "fields"
+        if root.is_dir():
+            targets = (
+                [d for d in root.iterdir() if d.is_dir()]
+                if _cut_stamp_changed(cfg)
+                else [root / n for n in expected if (root / n).is_dir()]
+            )
+            for fdir in targets:
                 (fdir / REDO_MARKER).touch()
     pending: list[tuple[str, bool]] = []
     for name in expected:
@@ -1191,6 +1322,61 @@ def _pending_fields(
         if needs_redo or not done:
             pending.append((name, needs_redo))
     return pending
+
+
+def _prefetch_gaia(cfg: Config, waiting: list[tuple[str, bool]]) -> None:
+    """Fetch each mosaic's Gaia cache once in the parent before parallel tiling."""
+    if cfg.gaia is not True:
+        return
+    mosaics = sorted({split_tile(name)[0] for name, _ in waiting})
+    for mosaic in mosaics:
+        cache = cfg.out / "gaia" / f"{mosaic}.csv"
+        if cache.exists() or not cfg.band_path(mosaic, cfg.ref_band()).is_file():
+            continue
+        try:
+            cols = "ra, dec, phot_g_mean_mag, classprob_dsc_combmod_star"
+            cone = _mosaic_cone(cfg, mosaic)
+            q = (
+                f"SELECT {cols} FROM gaiadr3.gaia_source "  # noqa: S608 only numbers go in
+                f"WHERE phot_g_mean_mag < 21 "
+                f"AND 1 = CONTAINS(POINT('ICRS', ra, dec), {cone})"
+            )
+            got = _query_gaia(q, mosaic)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with written(cache) as tmp:
+                got.to_csv(tmp, index=False)
+        except SystemExit:
+            # Stop prefetching on a Gaia outage instead of stalling every mosaic.
+            return
+        except (OSError, KeyError, IndexError, ValueError, TypeError):
+            # Leave per-mosaic failures for the field worker so other fields still cut.
+            continue
+
+
+def _run_pool_jobs(
+    cfg: Config,
+    waiting: list[tuple[str, bool]],
+    *,
+    workers: int,
+    said: Callable[[str, Callable[[], str]], None],
+) -> None:
+    _prefetch_gaia(cfg, waiting)
+    print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
+    pool = ProcessPoolExecutor(workers, initializer=_watch_parent)
+    try:
+        jobs = {
+            pool.submit(cut_field, cfg, name, redo=do_redo): name
+            for name, do_redo in waiting
+        }
+        for job in as_completed(jobs):
+            said(jobs[job], job.result)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for child in multiprocessing.active_children():
+            child.terminate()
+        raise
+    else:
+        pool.shutdown(wait=True)
 
 
 def _run_cut_jobs(
@@ -1213,14 +1399,7 @@ def _run_cut_jobs(
         for name, do_redo in waiting:
             said(name, partial(cut_field, cfg, name, redo=do_redo))
     else:
-        print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
-        with ProcessPoolExecutor(workers, initializer=_watch_parent) as pool:
-            jobs = {
-                pool.submit(cut_field, cfg, name, redo=do_redo): name
-                for name, do_redo in waiting
-            }
-            for job in as_completed(jobs):
-                said(jobs[job], job.result)
+        _run_pool_jobs(cfg, waiting, workers=workers, said=said)
     return failed
 
 
@@ -1238,8 +1417,9 @@ def main(cfg: Config, argv: list[str]) -> int:
     a = p.parse_args(argv)
     want = ["stamps.npy", compact.LIST] if compact.has_bands(cfg) else ["stamps.npy"]
     expected = cfg.field_names()
-    _prepare_cut_dir(cfg, expected)
+    _check_stale_tiles(cfg, expected, redo=a.redo)
     waiting = _pending_fields(cfg, expected, want, redo=a.redo)
+    _prepare_cut_dir(cfg, redo=a.redo)
     workers = a.workers or fitting_workers(cfg, [name for name, _ in waiting])
     failed = _run_cut_jobs(cfg, waiting, workers)
     if failed:

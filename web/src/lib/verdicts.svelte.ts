@@ -23,7 +23,12 @@ async function reason(res: Response): Promise<string> {
   return text.trim().slice(0, 200) || `the server answered ${String(res.status)}`;
 }
 
-type Pending = Omit<VerdictRecord, 'updated'> & { key: string };
+type Pending = Change & { key: string };
+
+const FORMULA_SAFE = /^'*[=+\-@\t\r]/u;
+const FORMULA_QUOTED = /^'+[=+\-@\t\r]/u;
+const csvSafe = (s: string) => (FORMULA_SAFE.test(s) ? `'${s}` : s);
+const csvUnescape = (s: string) => (FORMULA_QUOTED.test(s) ? s.slice(1) : s);
 
 function readJson(key: string): unknown {
   try {
@@ -75,17 +80,14 @@ function parseCsv(text: string): string[][] {
       if (ch === '\r' && text[i + 1] === '\n') {
         i++;
       }
-      row.push(cell);
-      rows.push(row);
+      rows.push([...row, cell]);
       row = [];
       cell = '';
     } else {
       cell += ch;
     }
   }
-  row.push(cell);
-  rows.push(row);
-  return rows;
+  return [...rows, [...row, cell]];
 }
 
 type Change = Partial<Pick<VerdictRecord, 'verdict' | 'star' | 'note'>>;
@@ -128,13 +130,15 @@ function csvRecords(text: string): [string, Record<string, string>][] {
     );
   }
   return rows.flatMap((r): [string, Record<string, string>][] => {
-    const key = r[k];
-    if (!key) {
+    const rawKey = r[k];
+    if (!rawKey) {
       return [];
     }
-    return [
-      [key, Object.fromEntries(fields.map((f) => [f, r[head.indexOf(f)] ?? '']))],
-    ];
+    const vals = fields.map((f): [string, string] => {
+      const raw = r[head.indexOf(f)] ?? '';
+      return [f, f === 'note' ? csvUnescape(raw) : raw];
+    });
+    return [[csvUnescape(rawKey), Object.fromEntries(vals)]];
   });
 }
 
@@ -223,7 +227,8 @@ export class Verdicts {
         if (!this.confirmed.has(p.key)) {
           this.confirmed.set(p.key, this.map.get(p.key));
         }
-        this.map.set(p.key, { ...p, updated: now() });
+        const base = this.map.get(p.key) ?? EMPTY;
+        this.map.set(p.key, { ...base, ...p, updated: now() });
         this.queue.set(p.key, p);
       }
       if (this.queue.size) {
@@ -285,8 +290,9 @@ export class Verdicts {
     }
     this.map.set(key, next);
     if (this.writable) {
-      const { verdict, star, note } = next;
-      this.queue.set(key, { key, verdict, star, note });
+      // ponytail: edits made mid-flight re-send in-flight fields; split in-flight
+      // vs queued maps if multi-tab edits on the same tile ever race sub-second.
+      this.queue.set(key, { ...this.queue.get(key), key, ...change });
     }
     return true;
   }
@@ -306,7 +312,8 @@ export class Verdicts {
     // Only drop it if nothing newer for this key arrived while the request was out.
     if (this.queue.get(key) !== item) {
       if (!refused) {
-        this.confirmed.set(key, { ...item, updated: now() });
+        const prior = this.confirmed.get(key) ?? EMPTY;
+        this.confirmed.set(key, { ...prior, ...item, updated: now() });
       }
       return;
     }
@@ -430,22 +437,19 @@ export class Verdicts {
       if (!t) {
         continue;
       }
-      rows.push(
-        [
-          key,
-          t.rank,
-          t.mosaic,
-          t.ra,
-          t.dec,
-          t.score ?? '',
-          v.verdict ?? '',
-          v.star ? 'true' : 'false',
-          v.note,
-          v.updated,
-        ]
-          .map((x) => esc(String(x)))
-          .join(','),
-      );
+      const cols = [
+        csvSafe(key),
+        t.rank,
+        csvSafe(t.mosaic),
+        t.ra,
+        t.dec,
+        t.score ?? '',
+        v.verdict ?? '',
+        v.star ? 'true' : 'false',
+        csvSafe(v.note),
+        v.updated,
+      ];
+      rows.push(cols.map((x) => esc(String(x))).join(','));
     }
     return `${rows.join('\n')}\n`;
   }

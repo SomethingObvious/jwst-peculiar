@@ -1,6 +1,6 @@
 """Provide Engine 3 base host subtraction and 3C maps.
 
-This module also defines the gated 35M heteroscedastic U-Net.
+This module also defines the ~21M pure-checkerboard heteroscedastic U-Net.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from scipy.fft import irfft2, next_fast_len, rfft2
-from scipy.stats import norm
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
@@ -37,16 +36,15 @@ MIN_VALID_VAR = 1e-24
 CHECKER_CORE = 8
 CHECKER_GUARD = 2
 MIN_CHI2_PIX = 4.0
-MIN_CHROM_BANDS = 2
-MAX_CHROM_TABLE_K = 32
+MIN_CHROM_BANDS = 3
+CHROM_SYS_FRAC = 0.05
+CHROM_POWER_BETAS = (-2.0, -1.0, 1.0, 2.0)
 MIN_RING_PIX = 12
 MIN_OUTER_RING_PIX = 4
 INNER_RING_LIMIT = 2
 MIN_PT_COVERAGE = 0.5
 NDIM_3D = 3
 _ARC_MC_SAMPLES = 8192
-_CHROM_MC_SAMPLES = 16384
-_CHROM_KNOTS = 256
 _TWO_RINGS = 2
 
 
@@ -56,18 +54,15 @@ class LocalizationContext:
 
     autocorr_9x9: npt.NDArray[np.floating[Any]]
     fwhm_px: npt.NDArray[np.floating[Any]]
-    g_eff: float = math.inf
     var_epi: npt.NDArray[np.floating[Any]] | None = None
 
 
 @dataclass(frozen=True)
 class ResidualUNetConfig:
-    """Configure the gated Engine 3 dual-mode heteroscedastic ConvNeXt-U-Net."""
+    """Configure the Engine 3 checkerboard-masked heteroscedastic ConvNeXt-U-Net."""
 
     base_ch: int = 96
-    vib_dim: int = 128
     meta_dim: int = 6
-    target_kl_nats: float = 25.0
     ch_mults: tuple[int, ...] = (1, 2, 4, 8)
     blocks_per_stage: int = 3
 
@@ -75,13 +70,11 @@ class ResidualUNetConfig:
 RESIDUAL_PRESETS: dict[str, ResidualUNetConfig] = {
     "tiny": ResidualUNetConfig(
         base_ch=16,
-        vib_dim=16,
         ch_mults=(1, 2),
         blocks_per_stage=1,
     ),
     "het_35m": ResidualUNetConfig(
         base_ch=96,
-        vib_dim=128,
         ch_mults=(1, 2, 4, 8),
         blocks_per_stage=3,
     ),
@@ -271,24 +264,8 @@ class _ConvNeXtStage(nn.Module):
         return h
 
 
-def _spatial_coord_grid(
-    batch: int,
-    height: int,
-    width: int,
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    ys = torch.linspace(-1.0, 1.0, height, device=device, dtype=torch.float32)
-    xs = torch.linspace(-1.0, 1.0, width, device=device, dtype=torch.float32)
-    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-    gr = torch.hypot(gx, gy)
-    coords = torch.stack([gx, gy, gr], dim=0).unsqueeze(0).to(dtype=dtype)
-    return coords.expand(batch, -1, -1, -1)
-
-
 class HeteroscedasticResidualUNet(nn.Module):
-    """Implement a gated dual-mode multi-stage heteroscedastic ConvNeXt-U-Net."""
+    """Implement a multi-stage heteroscedastic ConvNeXt-U-Net for host modelling."""
 
     def __init__(self, cfg: ResidualUNetConfig | None = None) -> None:
         super().__init__()
@@ -303,12 +280,6 @@ class HeteroscedasticResidualUNet(nn.Module):
             nn.Conv2d(chs[i], chs[i + 1], kernel_size=2, stride=2)
             for i in range(len(chs) - 1)
         ])
-        c_bot = chs[-1]
-        self.vib_mu = nn.Linear(c_bot, self.cfg.vib_dim)
-        self.vib_logvar = nn.Linear(c_bot, self.cfg.vib_dim)
-        self.vib_up = nn.Linear(self.cfg.vib_dim, c_bot)
-        self.vib_coord_proj = nn.Conv2d(c_bot + 3, c_bot, kernel_size=1)
-        self.vib_dec = _ConvNeXtStage(c_bot, self.cfg.meta_dim, max(1, depth))
         self.ups = nn.ModuleList([
             nn.ConvTranspose2d(chs[i + 1], chs[i], kernel_size=2, stride=2)
             for i in range(len(chs) - 2, -1, -1)
@@ -319,35 +290,13 @@ class HeteroscedasticResidualUNet(nn.Module):
         ])
         self.head = nn.Conv2d(chs[0], 2, kernel_size=1)
 
-    def _vib_bottleneck(
-        self, h_bot: torch.Tensor, meta: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        pooled = h_bot.mean(dim=(-2, -1))
-        mu_z = self.vib_mu(pooled)
-        lv_z = self.vib_logvar(pooled).clamp(-8.0, 4.0)
-        z = (
-            mu_z + torch.exp(0.5 * lv_z) * torch.randn_like(lv_z)
-            if self.training
-            else mu_z
-        )
-        kl = -0.5 * torch.sum(
-            1.0 + lv_z.float() - mu_z.float().pow(2) - lv_z.float().exp(), dim=-1
-        )
-        bsz, _, hb, wb = h_bot.shape
-        z_map = self.vib_up(z)[:, :, None, None].expand(bsz, -1, hb, wb)
-        coords = _spatial_coord_grid(bsz, hb, wb, device=z.device, dtype=z_map.dtype)
-        h_sbd = self.vib_coord_proj(torch.cat([z_map, coords], dim=1))
-        return cast("torch.Tensor", self.vib_dec(h_sbd, meta)), kl
-
     @override
     def forward(
         self,
         x4: torch.Tensor,
         meta: torch.Tensor,
-        *,
-        use_vib: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (mu_pred [B,H,W], log_var_epi [B,H,W], kl_nats [B])."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (mu_pred [B,H,W], log_var_epi [B,H,W])."""
         skips: list[torch.Tensor] = []
         h = self.stem(x4)
         for idx, stage in enumerate(self.enc_stages):
@@ -355,10 +304,6 @@ class HeteroscedasticResidualUNet(nn.Module):
             if idx < len(self.downs):
                 skips.append(h)
                 h = self.downs[idx](h)
-        if use_vib:
-            h, kl = self._vib_bottleneck(h, meta)
-        else:
-            kl = torch.zeros(x4.shape[0], device=x4.device, dtype=torch.float32)
         for up, dec, skip in zip(
             self.ups, self.dec_stages, reversed(skips), strict=True
         ):
@@ -367,9 +312,10 @@ class HeteroscedasticResidualUNet(nn.Module):
                 u = F.interpolate(
                     u, size=skip.shape[-2:], mode="bilinear", align_corners=False
                 )
-            h = dec(u if use_vib else u + skip, meta)
+            h = dec(u + skip, meta)
         out = self.head(h)
-        return out[:, 0], out[:, 1].clamp(-12.0, 12.0), kl
+        # -16.0 lowers the epistemic noise floor to ~0.0033 nJy for ultra-deep bands.
+        return out[:, 0], out[:, 1].clamp(-16.0, 12.0)
 
 
 def direct_heteroscedastic_nll(
@@ -615,74 +561,44 @@ def _satterthwaite_chi2_z(
     )
 
 
-def _extreme_loo_diff(s_sorted: Floats, k_vec: npt.NDArray[np.intp]) -> Floats:
-    """Compute exact O(N) extreme leave-one-out median diffs on sorted (C, N) arrays."""
-    c_max, n_pix = s_sorted.shape
-    idx_n = np.arange(n_pix)
-    k_c = np.maximum(k_vec, MIN_CHROM_BANDS)
-    half = k_c // 2
-    is_odd = (k_c % 2) == 1
-    med_lo = np.where(
-        is_odd,
-        0.5
-        * (s_sorted[half, idx_n] + s_sorted[np.minimum(half + 1, c_max - 1), idx_n]),
-        s_sorted[half, idx_n],
-    )
-    med_hi = np.where(
-        is_odd,
-        0.5 * (s_sorted[half - 1, idx_n] + s_sorted[half, idx_n]),
-        s_sorted[half - 1, idx_n],
-    )
-    diff_lo = s_sorted[0, idx_n] - med_lo
-    diff_hi = s_sorted[k_c - 1, idx_n] - med_hi
-    return np.asarray(
-        np.where(np.abs(diff_hi) >= np.abs(diff_lo), diff_hi, diff_lo), dtype=np.float64
-    )
+def _loglinear_residual(
+    y: Floats, g: Floats, x: Floats
+) -> tuple[Floats, npt.NDArray[np.bool_]]:
+    """Return studentised residuals from a flux linear in `x`, with fit validity."""
+    s0, s1, s2 = (np.sum(g**2 * x**p, axis=0) for p in range(3))
+    t0, t1 = (np.sum(g * y * x**p, axis=0) for p in range(2))
+    det = s0 * s2 - s1**2
+    ok = (np.sum(g > 0.0, axis=0) >= MIN_CHROM_BANDS) & (det > 1e-9 * s0 * s2)
+    safe = np.where(ok, det, 1.0)
+    fit = g * (s2 * t0 - s1 * t1 + x * (s0 * t1 - s1 * t0)) / safe
+    lever = g**2 * (s2 - 2.0 * x * s1 + x**2 * s0) / safe
+    return (y - fit) / np.sqrt(np.maximum(1.0 - lever, 1e-6)), ok
 
 
-@lru_cache(maxsize=MAX_CHROM_TABLE_K)
-def _chrom_null_knots(k_val: int) -> tuple[Floats, Floats]:
-    rng = np.random.default_rng(202500 + k_val)
-    samples = np.sort(rng.standard_normal((k_val, _CHROM_MC_SAMPLES)), axis=0)
-    k_vec = np.full(_CHROM_MC_SAMPLES, k_val, dtype=np.intp)
-    raw = np.abs(_extreme_loo_diff(samples, k_vec))
-    probs = np.linspace(0.0, 0.999, _CHROM_KNOTS)
-    x_knots = np.quantile(raw, probs).astype(np.float64)
-    z_knots = np.asarray(norm.ppf(0.5 + 0.5 * probs), dtype=np.float64)
-    z_knots[0] = 0.0
-    return x_knots, z_knots
+def _signed_peak_excess(y: Floats, g: Floats, x: Floats, *, trials: Floats) -> Floats:
+    z, ok = _loglinear_residual(y, g, x)
+    z = np.where(g > 0.0, z, 0.0)
+    hi, lo = np.max(z, axis=0), np.min(z, axis=0)
+    peak = np.where(hi >= -lo, hi, lo)
+    out = np.sign(peak) * np.sqrt(np.maximum(peak**2 - trials, 0.0))
+    return np.where(ok, out, 0.0)
 
 
-def _calibrate_k_subset(raw_sub: Floats, kv: int) -> Floats:
-    x_knots, z_knots = _chrom_null_knots(min(kv, MAX_CHROM_TABLE_K))
-    shift = (
-        math.sqrt(2.0 * math.log(kv)) - math.sqrt(2.0 * math.log(MAX_CHROM_TABLE_K))
-        if kv > MAX_CHROM_TABLE_K
-        else 0.0
-    )
-    adj = np.maximum(np.abs(raw_sub) - shift, 0.0)
-    x_max, z_max = float(x_knots[-1]), float(z_knots[-1])
-    z_abs = np.where(
-        adj <= x_max, np.interp(adj, x_knots, z_knots), z_max + (adj - x_max)
-    )
-    return np.asarray(np.copysign(z_abs, raw_sub), dtype=np.float64)
-
-
-def _calibrate_chromatic_map(s_pt: Floats, valid_b: npt.NDArray[np.bool_]) -> Floats:
-    """Map signed K_valid-calibrated null order-statistic chromatic excess/trough."""
-    c, h, w = s_pt.shape
-    if c < MIN_CHROM_BANDS:
-        return np.zeros((h, w), dtype=np.float64)
-    s_sorted = np.sort(np.where(valid_b, s_pt, np.inf), axis=0).reshape(c, h * w)
-    k_flat = np.sum(valid_b, axis=0, dtype=np.intp).ravel()
-    raw = _extreme_loo_diff(s_sorted, k_flat)
-    out = np.zeros(h * w, dtype=np.float64)
-    for k_val in np.unique(k_flat):
-        kv = int(k_val)
-        if kv >= MIN_CHROM_BANDS:
-            sel = k_flat == kv
-            out[sel] = _calibrate_k_subset(raw[sel], kv)
-    return out.reshape(h, w)
+def chromatic_excess(s_pt: Floats, gain: Floats, log_fwhm: Floats) -> Floats:
+    """Return the strongest one-band excess over a smooth SED, in signed sigma."""
+    # PSF width tracks wavelength, so log FWHM stands in for log wavelength.
+    x = (log_fwhm - float(np.mean(log_fwhm)))[:, None, None]
+    damp = 1.0 / np.sqrt(1.0 + (CHROM_SYS_FRAC * s_pt) ** 2)
+    y = s_pt * damp
+    g0 = gain * damp
+    # In a Gaussian tail, K trials lower the squared significance by 2 ln K.
+    trials = 2.0 * np.log(np.maximum(np.sum(gain > 0.0, axis=0), 1))
+    # Power-law slopes in [-2, 2] keep smooth stars and dusty galaxies near zero.
+    best = _signed_peak_excess(y, g0, x, trials=trials)
+    for beta in CHROM_POWER_BETAS:
+        cand = _signed_peak_excess(y, g0 * np.exp(beta * x), x, trials=trials)
+        best = np.where(np.abs(cand) < np.abs(best), cand, best)
+    return best
 
 
 def _rescale_hole_pixels(
@@ -751,7 +667,7 @@ def _apply_pt_variance_mask(
     filt: _BandFilterCache,
     *,
     fwhm_q: float,
-) -> tuple[Floats, npt.NDArray[np.bool_]]:
+) -> tuple[Floats, npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
     h, w = pt_raw.shape
     valid_f = valid_band.astype(np.float64)
     pt_ok = _pt_coverage_mask(
@@ -770,7 +686,8 @@ def _apply_pt_variance_mask(
     pt_map = _rescale_border_pixels(pt_raw.copy(), border_only, filt)
     hole_mask = pt_ok & (small_stamp | (cnt_kw < box_area - 0.5))
     pt_map = _rescale_hole_pixels(pt_map, valid_f, hole_mask=hole_mask, filt=filt)
-    return np.where(pt_ok, pt_map, 0.0), pt_ok
+    full_ok = pt_ok & ~border_only & ~hole_mask
+    return np.where(pt_ok, pt_map, 0.0), pt_ok, full_ok
 
 
 def _band_whitened_maps(
@@ -779,7 +696,7 @@ def _band_whitened_maps(
     *,
     rk: Floats,
     fwhm_px: float,
-) -> tuple[Floats, Floats, Floats]:
+) -> tuple[Floats, Floats, Floats, npt.NDArray[np.bool_], float]:
     rk64 = np.ascontiguousarray(rk, dtype=np.float64)
     fwhm_q = round(fwhm_px, 4)
     rk_key = (rk64.tobytes(), (rk64.shape[0], rk64.shape[1]), fwhm_q)
@@ -795,12 +712,17 @@ def _band_whitened_maps(
         k_size=PREWHITEN_KERNEL_SIZE,
         fft_shape=fft_shape,
     )
-    s_pt, pt_ok = _apply_pt_variance_mask(resp[0], valid_band, filt, fwhm_q=fwhm_q)
-    arc_cal = (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std
+    s_pt, pt_ok, full_ok = _apply_pt_variance_mask(
+        resp[0], valid_band, filt, fwhm_q=fwhm_q
+    )
+    pad = (PREWHITEN_KERNEL_SIZE - filt.pk.shape[0]) // 2
+    unit = float(np.sum(filt.w_pt[pad:-pad, pad:-pad] * filt.pk)) / filt.sig_pt
     return (
         s_pt,
-        np.where(pt_ok, arc_cal, 0.0),
+        np.where(pt_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
         _satterthwaite_chi2_z(z_clean, valid_band, rk64),
+        full_ok,
+        unit,
     )
 
 
@@ -810,21 +732,19 @@ def _compute_z_res(
     w_arr: Floats,
     *,
     ctx: LocalizationContext,
-) -> tuple[Floats, npt.NDArray[np.bool_]]:
+) -> tuple[Floats, npt.NDArray[np.bool_], Floats]:
     valid = (
         np.isfinite(f_arr) & np.isfinite(fh_arr) & np.isfinite(w_arr) & (w_arr > 0.0)
     )
-    var_tot = total_pixel_variance(
-        fh_arr, w_arr, g_eff=ctx.g_eff, alpha_sys=DEFAULT_ALPHA_SYS
-    ).astype(np.float64)
+    var_tot = total_pixel_variance(fh_arr, w_arr, alpha_sys=DEFAULT_ALPHA_SYS).astype(
+        np.float64
+    )
     if ctx.var_epi is not None:
         ve = np.asarray(ctx.var_epi, dtype=np.float64)
         valid &= np.isfinite(ve)
         var_tot = var_tot + np.where(np.isfinite(ve), np.maximum(ve, 0.0), 0.0)
-    z_res = np.where(
-        valid, (f_arr - fh_arr) / np.sqrt(np.maximum(var_tot, MIN_VALID_VAR)), 0.0
-    )
-    return z_res, valid
+    sig = np.sqrt(np.maximum(var_tot, MIN_VALID_VAR))
+    return np.where(valid, (f_arr - fh_arr) / sig, 0.0), valid, sig
 
 
 def whitened_localization_maps(
@@ -835,7 +755,7 @@ def whitened_localization_maps(
     ctx: LocalizationContext,
 ) -> dict[str, Float32s]:
     """Compute Engine 3C Fourier pre-whitened optimal localisation maps."""
-    z_res, valid = _compute_z_res(
+    z_res, valid, sig = _compute_z_res(
         np.asarray(flux, dtype=np.float64),
         np.asarray(flux_hat, dtype=np.float64),
         np.asarray(wht_cal, dtype=np.float64),
@@ -846,15 +766,18 @@ def whitened_localization_maps(
     s_pt = np.zeros_like(z_res)
     s_arc = np.zeros_like(z_res)
     z_chi2 = np.zeros_like(z_res)
+    gain = np.zeros_like(z_res)
     for b in range(z_res.shape[0]):
         rk = rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr
-        s_pt[b], s_arc[b], z_chi2[b] = _band_whitened_maps(
+        s_pt[b], s_arc[b], z_chi2[b], full_ok, unit = _band_whitened_maps(
             z_res[b], valid[b], rk=rk, fwhm_px=float(fwhm_arr[b])
         )
+        # Skip border and hole-adjacent pixels whose clipped PSF would fake a trough.
+        gain[b] = np.where(full_ok, unit / sig[b], 0.0)
     return {
         "s_pt": s_pt.astype(np.float32),
         "s_arc": s_arc.astype(np.float32),
         "z_chi2": z_chi2.astype(np.float32),
-        "s_chrom": _calibrate_chromatic_map(s_pt, valid).astype(np.float32),
+        "s_chrom": chromatic_excess(s_pt, gain, np.log(fwhm_arr)).astype(np.float32),
         "z_res": z_res.astype(np.float32),
     }

@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import TYPE_CHECKING, Any, TypeAlias
 import warnings
 
@@ -61,41 +62,53 @@ COMPACT_TESTS = (
 FLAGS = tuple(dict.fromkeys((*OBJECT_TESTS, *COMPACT_TESTS)))
 # Raise a version whenever its tests flag differently so runs cut earlier are
 # cut again.
-OBJECT_VERSION, COMPACT_VERSION = 3, 5
+OBJECT_VERSION, COMPACT_VERSION = 4, 7
 # A model key set to this path reads the published model of that name.
 HUB = Path("hub")
 HUB_REPO = "hoyporti/jwst-peculiar-artefacts"
 NIRCAM_SHARPEST = (("f115w", "f150w", "f277w", "f444w"), (0.88, 0.865, 0.70, 0.61))
 CHI2_DETECT = "chi2"
 MIRI_MIN_UM = 5.0
+# The NIRCam dichroic splits short-wave (< 2.4 um) and long-wave (>= 2.4 um) channels.
+SW_LW_SPLIT_UM = 2.4
 _BAND_RE = re.compile(r"f(\d{3,4})([wmn])2?$")
-# These are JWST NIRCam wide/medium and MIRI imaging pivot wavelengths in microns.
+# JWST NIRCam wide/medium/narrow, NIRISS, and MIRI imaging pivot wavelengths (um).
 BAND_PIVOT_UM: dict[str, float] = {
     "f070w": 0.704,
     "f090w": 0.901,
     "f115w": 1.154,
     "f140m": 1.404,
     "f150w": 1.501,
+    "f158m": 1.582,
     "f162m": 1.626,
+    "f164n": 1.644,
     "f150w2": 1.671,
     "f182m": 1.845,
+    "f187n": 1.874,
     "f200w": 1.990,
     "f210m": 2.093,
+    "f212n": 2.120,
     "f250m": 2.503,
     "f277w": 2.786,
     "f300m": 2.996,
     "f322w2": 3.247,
+    "f323n": 3.237,
     "f335m": 3.365,
     "f356w": 3.563,
     "f360m": 3.621,
+    "f380m": 3.825,
+    "f405n": 4.055,
     "f410m": 4.092,
     "f430m": 4.280,
     "f444w": 4.421,
     "f460m": 4.624,
+    "f466n": 4.654,
+    "f470n": 4.707,
     "f480m": 4.834,
     "f560w": 5.635,
     "f770w": 7.639,
     "f1000w": 9.954,
+    "f1130w": 11.309,
     "f1280w": 12.810,
     "f1500w": 15.064,
     "f1800w": 17.984,
@@ -105,18 +118,14 @@ BAND_PIVOT_UM: dict[str, float] = {
 
 
 def band_wavelength(name: str) -> float | None:
-    """Return a JWST filter's pivot wavelength in microns, or None if unknown."""
-    key = name.lower()
-    if key in BAND_PIVOT_UM:
-        return BAND_PIVOT_UM[key]
-    m = _BAND_RE.match(key)
-    return int(m.group(1)) / 100.0 if m else None
+    """Return a known JWST filter's pivot wavelength in microns, or None."""
+    return BAND_PIVOT_UM.get(name.lower())
 
 
 def is_medium_band(name: str) -> bool:
-    """Return whether `name` is a JWST medium-band filter."""
+    """Return whether `name` is a JWST medium- or narrow-band filter."""
     m = _BAND_RE.match(name.lower())
-    return bool(m and m.group(2) == "m")
+    return bool(m and m.group(2) != "w")
 
 
 def is_miri(name: str) -> bool:
@@ -298,6 +307,8 @@ class Config:
     fields: tuple[str, ...] = ()
     stars: Path | None = None
     gaia: bool | Path = True
+    # Optional PA_V3 roll angles in degrees for mosaics whose headers omit PA_V3.
+    roll: tuple[float, ...] = ()
     # These are the fine-tuned models that drop artefacts from the compact list.
     artefacts: Path | None = None
     # This is the label model that rank uses until the run fits its own.
@@ -425,6 +436,9 @@ class Config:
         return names
 
 
+_REPLACE_TRIES = 25
+
+
 @contextmanager
 def written(path: Path) -> Generator[Path]:
     """Yield a path beside `path` to write to and move it onto `path` once done."""
@@ -433,7 +447,16 @@ def written(path: Path) -> Generator[Path]:
     tmp = path.with_name(f"{path.stem}.part-{os.getpid()}{path.suffix}")
     try:
         yield tmp
-        tmp.replace(path)
+        # Windows can briefly refuse a rename while a reader or scanner holds dst.
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                tmp.replace(path)
+            except PermissionError:
+                if attempt == _REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.02)
+            else:
+                break
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -552,12 +575,35 @@ def _check_tile(path: Path, raw: dict[str, Any]) -> None:
         raise SystemExit(msg)
 
 
+def _parse_roll(path: Path, value: object) -> tuple[float, ...]:
+    items = [value] if isinstance(value, int | float) else value
+    if isinstance(value, bool) or not isinstance(items, list):
+        msg = (
+            f"{path}'s roll must be an angle or list of angles in degrees, "
+            f"not {value!r}."
+        )
+        raise SystemExit(msg)
+    out: list[float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            msg = f"{path}'s roll entries must be numbers in degrees, not {item!r}."
+            raise SystemExit(msg)
+        ang = float(item)
+        if not math.isfinite(ang):
+            msg = f"{path}'s roll entries must be finite numbers, not {item!r}."
+            raise SystemExit(msg)
+        out.append(ang)
+    return tuple(out)
+
+
 def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
     here = path.resolve().parent
     args = dict(raw)
     args["out"] = here / raw["out"]
     args["pattern"] = (here / raw["pattern"]).as_posix()
     _check_tile(path, raw)
+    if "roll" in raw:
+        args["roll"] = _parse_roll(path, raw["roll"])
     for key in ("stars", "gaia", "artefacts", "label_model"):
         if isinstance(raw.get(key), str):
             args[key] = _path_arg(path, key, raw[key], here=here)

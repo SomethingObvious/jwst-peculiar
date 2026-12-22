@@ -107,6 +107,8 @@ describe('TileFrame', () => {
     } as TileInfo;
     const cf = new TileFrame(compact, mosaic, wcs, 224, 224);
     expect(cf.arcsecPerPx * 112).toBeCloseTo(2.4, 10);
+    const sheet = new TileFrame({ ...compact, panels: 3 }, mosaic, wcs, 384, 384);
+    expect(sheet.arcsecPerPx * 128).toBeCloseTo(2.4, 10);
   });
 });
 

@@ -1,0 +1,382 @@
+"""Turn a Tier B blind run into a run folder that `jwst-peculiar view` opens."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import io
+import json
+import math
+from pathlib import Path
+import tarfile
+from typing import TYPE_CHECKING, Any, cast
+
+from astropy.coordinates import SkyCoord
+import numpy as np
+import pandas as pd
+from PIL import Image, ImageDraw
+
+from jwst_peculiar.compact import write_compact_outputs
+from jwst_peculiar.config import written
+from jwst_peculiar.cut import asinh_to_uint8
+from jwst_peculiar.tierb.cloud import stream_shards_fifo
+from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
+from jwst_peculiar.tierb.harvest import unpack_sample_dict
+from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
+from jwst_peculiar.tierb.stage_e34 import (
+    NUM_CORE_STREAMS,
+    SED_BANDS,
+    SED_DLAM_UM,
+    SED_LAM_UM,
+)
+from jwst_peculiar.verdicts import read_verdicts
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    import numpy.typing as npt
+    import torch
+
+    Floats = npt.NDArray[np.floating[Any]]
+    U8s = npt.NDArray[np.uint8]
+    Sample = dict[str, torch.Tensor]
+
+PANEL = 128
+STAMP_PIX = 0.03
+HALF = 0.96
+MATCH_ARCSEC = 0.3
+MIN_PEAK_SNR = 10.0
+SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
+LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
+LANES = {
+    "explore": "a diverse pick on the combined score",
+    "exploit": "the next highest embedding score",
+    "disagree": "the next highest tension score",
+}
+SED_NAMES = {
+    "lrd": "a little red dot",
+    "brown_dwarf": "a brown dwarf",
+    "dropout_z10": "a dropout beyond redshift 10",
+    "oiii": "an [O III] emitter",
+    "pop3_heii": "a He II 1640 emitter",
+}
+
+
+def _band_rows(sample: Sample) -> dict[str, int]:
+    """Return each filter's row by wavelength, preferring the 0.03-arcsec cut."""
+    lam = 2.0 * np.exp(sample["m_opt"].numpy()[:, 0].astype(np.float64))
+    rows: dict[int, int] = {}
+    for i in np.argsort(-sample["stream_id"].numpy(), kind="stable").tolist():
+        rows[int(np.argmin(np.abs(LAMS - lam[i])))] = i
+    return {SPECS[k].name: i for k, i in sorted(rows.items())}
+
+
+def _colour(flux: Floats, rows: dict[str, int]) -> U8s:
+    """Return F444W, F277W, and F150W as red, green, and blue on one flux scale."""
+    blank = np.zeros(flux.shape[1:], dtype=np.float64)
+    names = ("f444w", "f277w", "f150w")
+    rgb = np.dstack([
+        flux[rows[b]].astype(np.float64) if b in rows else blank for b in names
+    ])
+    peak = float(np.max(rgb[24:40, 24:40]))
+    top = peak if peak > 0.0 else max(float(np.max(rgb)), 1e-6)
+    return asinh_to_uint8(rgb, 0.0, top)
+
+
+def _band_cells(sample: Sample) -> list[tuple[str, U8s]]:
+    flux = np.nan_to_num(sample["flux"].numpy())
+    wht, stream = sample["wht"].numpy().copy(), sample["stream_id"].numpy()
+    # The 0.09-arcsec cut is 5.76 arcsec wide, so crop its middle third to 1.92 arcsec.
+    for i in np.flatnonzero(stream >= NUM_CORE_STREAMS).tolist():
+        for arr in (flux, wht):
+            arr[i] = np.kron(arr[i], np.ones((3, 3), dtype=np.float32))[64:128, 64:128]
+    rows = _band_rows(sample)
+    rgb_label = " ".join(
+        b.upper() if b in rows else f"no {b.upper()}"
+        for b in ("f444w", "f277w", "f150w")
+    )
+    cells: list[tuple[str, U8s]] = [(rgb_label, _colour(flux, rows))]
+    for name, i in rows.items():
+        snr = flux[i] * np.sqrt(np.maximum(wht[i], 0.0))
+        # The floor keeps a band with no detection looking like noise.
+        top = max(MIN_PEAK_SNR, float(snr[24:40, 24:40].max()))
+        cells.append((name.upper(), asinh_to_uint8(snr, 0.0, top)))
+    return cells
+
+
+def _sheet(sample: Sample, side: int) -> U8s:
+    """Draw a colour panel and then every band, each 1.92 arcsec across."""
+    sheet = Image.new("RGB", (side * PANEL, side * PANEL))
+    draw = ImageDraw.Draw(sheet)
+    for k, (label, cell) in enumerate(_band_cells(sample)):
+        x, y = (k % side) * PANEL, (k // side) * PANEL
+        img = Image.fromarray(np.ascontiguousarray(cell[::-1]))
+        sheet.paste(img.resize((PANEL, PANEL), Image.Resampling.NEAREST), (x, y))
+        draw.text((x + 4, y + 3), label, fill="#ffb347")
+    # The viewer expects the lowest row first.
+    return np.asarray(sheet, dtype=np.uint8)[::-1]
+
+
+def _sed(phot: Floats | None) -> tuple[list[list[float]], str]:
+    """Return (wavelength, flux, error) points and a sentence on the best class."""
+    if phot is None:
+        return [], "No matched-beam photometry was saved for this object."
+    sed = phot[: len(SED_BANDS)].astype(np.float64)
+    ok = np.isfinite(sed).all(axis=1) & (sed[:, 1] > 0.0)
+    points: list[list[float]] = (
+        np.column_stack([SED_LAM_UM[ok], sed[ok]]).round(5).tolist()
+    )
+    if int(ok.sum()) < MIN_SED_BANDS:
+        return points, "Too few bands were measured to test its SED."
+    bf = analytical_sed_bayes_factors(
+        sed[ok][None, :, 0],
+        sed[ok][None, :, 1],
+        lam_um=SED_LAM_UM[ok],
+        dlam_um=SED_DLAM_UM[ok],
+    )
+    ln_b = {k: float(np.nan_to_num(bf[k][0], nan=-np.inf)) for k in SED_NAMES}
+    best = max(ln_b, key=lambda k: ln_b[k])
+    if ln_b[best] <= 0.0:
+        return points, (
+            "A smooth continuum fits its SED better than any class these bands "
+            "can test."
+        )
+    return points, (
+        f"Of the rare SED classes, {SED_NAMES[best]} fits best, with ln B "
+        f"{ln_b[best]:.1f} against a smooth continuum."
+    )
+
+
+def _row_entry(
+    n: int,
+    r: dict[str, Any],
+    *,
+    report: dict[str, Any],
+    phot: dict[str, Floats],
+) -> dict[str, Any]:
+    ax1, ax2, ax3, ax4 = (float(v) for v in r["axes"])
+    points, text = _sed(phot.get(str(r["sample_id"])))
+    why = "The artefact gate took this object out of the ranking."
+    if "lane" in r:
+        n_clean = max(int(report["n_blind"]) - int(report.get("quarantined", 0)), 1)
+        why = (
+            f"This is {LANES[str(r['lane'])]}, and number {int(r['combined_rank']):,} "
+            f"of {n_clean:,} by combined score."
+        )
+    if report.get("ax3_gallery", "none") != "none":
+        text += f" Its NIRSpec surprise is {ax3:.1f}, which the score leaves out."
+    return {
+        "id": str(r["sample_id"]),
+        "field": str(r["field"]),
+        "ra": float(r["ra_deg"]),
+        "dec": float(r["dec_deg"]),
+        "half": HALF,
+        "rank": n + 1,
+        "tile": n,
+        "score": float(r["combined"]),
+        "axis_E1_embedding": ax1,
+        "axis_E1_patch": float(r["ax_patch"]),
+        "axis_E3_residual": ax2,
+        "axis_E4_tension": ax4,
+        "artefact": float(r["rho_art"]),
+        "flagged": bool(r["quarantine"]),
+        "sed": json.dumps(points),
+        "description": f"{why} {text}",
+    }
+
+
+def _listing(work_dir: Path) -> pd.DataFrame:
+    report = json.loads(
+        (work_dir / "blind_discovery_report.json").read_text(encoding="utf-8")
+    )
+    with np.load(work_dir / "blind_scores.npz", allow_pickle=False) as z:
+        phot: dict[str, Floats] = (
+            dict(
+                zip(
+                    [str(v) for v in z["sample_id"].tolist()],
+                    z["band_phot"],
+                    strict=True,
+                )
+            )
+            if "band_phot" in z.files
+            else {}
+        )
+    listed = [*report.get("top200_shortlist", []), *report.get("flagged_objects", [])]
+    return pd.DataFrame([
+        _row_entry(n, r, report=report, phot=phot) for n, r in enumerate(listed)
+    ])
+
+
+def _moved_ids(
+    keys: list[str],
+    a: dict[str, tuple[float, float]],
+    b: dict[str, tuple[float, float]],
+) -> list[str]:
+    if not keys:
+        return []
+    c0 = SkyCoord([a[k][0] for k in keys], [a[k][1] for k in keys], unit="deg")
+    c1 = SkyCoord([b[k][0] for k in keys], [b[k][1] for k in keys], unit="deg")
+    seps = np.asarray(c0.separation(c1).arcsec, dtype=np.float64).tolist()
+    return [k for k, sep in zip(keys, seps, strict=True) if float(sep) > MATCH_ARCSEC]
+
+
+def _samples(
+    manifest: Path, expected: dict[str, tuple[float, float]], fifo: Path
+) -> dict[str, Sample]:
+    urls: list[str] = list(json.loads(manifest.read_text(encoding="utf-8"))["train"])
+    pairs = [(f"{i:04d}.tar", u) for i, u in enumerate(urls)]
+    out: dict[str, Sample] = {}
+    got_sky: dict[str, tuple[float, float]] = {}
+    stream = cast(
+        "Generator[Path, None, None]", stream_shards_fifo(pairs, fifo_dir=fifo)
+    )
+    with closing(stream):
+        for tar_path in stream:
+            with tarfile.open(tar_path) as tf:
+                for member in tf.getmembers():
+                    sid = member.name.removesuffix(".npz")
+                    fh = tf.extractfile(member) if sid in expected else None
+                    if fh is None:
+                        continue
+                    raw = fh.read()
+                    with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
+                        got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
+                    out[sid] = unpack_sample_dict(raw, d4_k=0)
+            if len(out) == len(expected):
+                break
+    missing = set(expected) - set(out)
+    if missing:
+        msg = f"{len(missing)} listed objects are missing from {manifest}."
+        raise SystemExit(msg)
+    moved = _moved_ids(sorted(expected), expected, got_sky)
+    if moved:
+        sample = ", ".join(moved[:5])
+        msg = (
+            f"{len(moved)} listed object(s) ({sample}) do not match the sky positions "
+            f"in {manifest}. Pass the blind manifest that produced this report."
+        )
+        raise SystemExit(msg)
+    return out
+
+
+def _redshifts(t: pd.DataFrame, path: Path) -> npt.NDArray[np.float64]:
+    cat = pd.read_csv(path)
+    sky = SkyCoord(cat["ra"].to_numpy(), cat["dec"].to_numpy(), unit="deg")
+    here = SkyCoord(t["ra"].to_numpy(), t["dec"].to_numpy(), unit="deg")
+    near, sep, _ = here.match_to_catalog_sky(sky)
+    z = cat["z_phot"].to_numpy(dtype=np.float64)[near]
+    sep_as = np.asarray(sep.arcsec, dtype=np.float64)
+    return np.asarray(
+        np.where((sep_as < MATCH_ARCSEC) & (z > 0.0), z, np.nan), dtype=np.float64
+    )
+
+
+def _write_field(folder: Path, t: pd.DataFrame) -> None:
+    # ponytail: shards keep no WCS or preview, so the locator is blank and the
+    # compass assumes north is up. Store both in harvest if a mosaic is rotated.
+    ra_deg = t["ra"].to_numpy(dtype=np.float64)
+    unwrapped = ra_deg[0] + ((ra_deg - ra_deg[0] + 180.0) % 360.0) - 180.0
+    ra0 = float(np.median(unwrapped)) % 360.0
+    dec0 = float(t["dec"].median())
+    dra = ((ra_deg - ra0 + 180.0) % 360.0) - 180.0
+    dx = dra * math.cos(math.radians(dec0))
+    dy = t["dec"].to_numpy(dtype=np.float64) - dec0
+    reach = float(np.hypot(dx, dy).max()) * 3600.0
+    n, deg = 2 * int(reach / STAMP_PIX) + 400, STAMP_PIX / 3600.0
+    wcs = {
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": n / 2.0,
+        "CRPIX2": n / 2.0,
+        "CRVAL1": ra0,
+        "CRVAL2": dec0,
+        "CD1_1": -deg,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": deg,
+    }
+    meta = {"shape": [n, n], "filters": [], "pixel_scale_arcsec": STAMP_PIX, "wcs": wcs}
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "field.json").write_text(json.dumps(meta), encoding="utf-8")
+    Image.new("RGB", (64, 64)).save(folder / "field.png")
+
+
+def _sky_map(df: pd.DataFrame) -> dict[str, tuple[float, float]]:
+    return {
+        sid: (ra, dec)
+        for sid, ra, dec in zip(
+            df["id"].astype(str).tolist(),
+            df["ra"].to_numpy(dtype=np.float64).tolist(),
+            df["dec"].to_numpy(dtype=np.float64).tolist(),
+            strict=True,
+        )
+    }
+
+
+def _check_verdicts(out: Path, t: pd.DataFrame) -> None:
+    """Refuse a rerun if any saved verdict would attach to a different sky object."""
+    if not (out / "verdicts.csv").is_file():
+        return
+    keys = set(read_verdicts(out))
+    if not keys:
+        return
+    old_csv = out / "rank.csv"
+    if not old_csv.is_file():
+        msg = (
+            f"{out} has {len(keys)} verdict(s) but no earlier rank.csv to check them "
+            "against. Move verdicts.csv aside or use a new folder."
+        )
+        raise SystemExit(msg)
+    old_sky = _sky_map(pd.read_csv(old_csv, usecols=["id", "ra", "dec"]))
+    new_sky = _sky_map(t)
+    hit = sorted(keys & set(new_sky))
+    if not hit:
+        return
+    bad = [k for k in hit if k not in old_sky]
+    bad.extend(_moved_ids([k for k in hit if k in old_sky], old_sky, new_sky))
+    if bad:
+        sample = ", ".join(bad[:5])
+        msg = (
+            f"Rerunning into {out} would shift {len(bad)} verdicted object(s) "
+            f"({sample}). Move verdicts.csv aside or use a new folder."
+        )
+        raise SystemExit(msg)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Write view.yaml, rank.csv, and multi-band sheets for one Tier B blind run."""
+    p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.view_run")
+    p.add_argument("--work-dir", type=Path, required=True)
+    p.add_argument("--blind-manifest", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--redshifts", type=Path, help="CSV with ra, dec, and z_phot")
+    a = p.parse_args(argv)
+    if a.out.exists() and any(a.out.iterdir()) and not (a.out / "view.yaml").exists():
+        msg = f"{a.out} is non-empty and is not an existing Tier B view folder."
+        raise SystemExit(msg)
+    t = _listing(a.work_dir)
+    if t.empty:
+        msg = f"No shortlist or flagged objects found in {a.work_dir}."
+        raise SystemExit(msg)
+    _check_verdicts(a.out, t)
+    if a.redshifts is not None:
+        t["z_phot"] = _redshifts(t, a.redshifts)
+    ids = [str(v) for v in t["id"].tolist()]
+    got = _samples(a.blind_manifest, _sky_map(t), a.work_dir / "fifo_view")
+    side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
+    a.out.mkdir(parents=True, exist_ok=True)
+    with written(a.out / "view.yaml") as tmp:
+        tmp.write_text(
+            f"name: {json.dumps(a.out.resolve().name)}\nout: .\n"
+            "pattern: '{field}_{band}.fits'\n",
+            encoding="utf-8",
+        )
+    for name, part in t.groupby("field"):
+        _write_field(a.out / "fields" / str(name), part)
+    tiles = np.stack([_sheet(got[i], side) for i in ids])
+    write_compact_outputs(a.out, t.assign(panels=side), tiles, list_name="rank.csv")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

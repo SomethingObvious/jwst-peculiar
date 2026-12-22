@@ -4,7 +4,7 @@ Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](re
 
 ## Config
 
-A YAML file specifies where a survey's mosaics live, with paths resolved relative to the file. Running `init mosaics survey.yaml` writes a config by reading the field and filter from names such as MAST's `jw02736-o001_t001_nircam_clear-f090w_i2d.fits`, DJA's `egs-grizli-v7.2-f115w-clear_drc_sci.fits`, or COSMOS-Web DR1's `mosaic_nircam_f277w_COSMOS-Web_60mas_A1_v1.0_i2d.fits`. It keeps the bands that every field has, detects sources in the band nearest F277W, and colours stamps using that band, the one nearest F150W, and the bluest band. Gzipped mosaics work, though they read slowly, and `unzip mosaics` expands them in place.
+A YAML file specifies where a survey's mosaics live, with paths resolved relative to the file. Running `init mosaics survey.yaml` writes a config by reading the field and filter from names such as MAST's `jw02736-o001_t001_nircam_clear-f090w_i2d.fits`, DJA's `egs-grizli-v7.2-f115w-clear_drc_sci.fits`, or COSMOS-Web DR1's `mosaic_nircam_f277w_COSMOS-Web_60mas_A1_v1.0_i2d.fits`. It keeps the bands that every field has, prefers same-channel NIRCam wide bands when choosing the detection band nearest F277W (long-wave) and the green band nearest F150W (short-wave), and uses the bluest band for blue. Gzipped mosaics work, though they read slowly, and `unzip mosaics` expands them in place.
 
 ```yaml
 name: cosmos-web
@@ -15,6 +15,7 @@ detect: f277w                 # band used for source detection
 colour: [f277w, f150w, f115w] # red, green, and blue channels for stamps
 stars: stars.csv              # optional CSV with ra and dec of known stars
 gaia: true                    # query Gaia DR3 for spikes, pass a CSV, or set false
+roll: [42.0]                  # optional fallback PA_V3 angle(s) in deg when headers omit PA_V3 (re-cut with --redo)
 artefacts: hub                # optional models that drop compact artefacts
 label_model: hub              # optional starting label model for rank
 device: auto
@@ -48,7 +49,7 @@ jwst-peculiar view survey.yaml --export site/        export a list (and its verd
 
 ## Cut
 
-`cut` writes each field's objects to `fields/FIELD/objects.csv` with aperture photometry in nJy and a `flag_*` column for each artefact test. Flagged objects are not ranked, though `flag_outshone` (a brighter neighbour inside the stamp) only keeps an object off the list. `flag_merged` marks a segment that falls inside the stamp of the brightest unflagged segment, and `flag_piece` marks one that is at least four times fainter than the brightest. Each field uses about 31 bytes per pixel across all of its bands in memory, and `cut` runs one field per four cores (as many as fit in half of system memory) unless `--workers N` says otherwise.
+`cut` writes each field's objects to `fields/FIELD/objects.csv` with aperture photometry in nJy and a `flag_*` column for each artefact test. Flagged objects are not ranked, though `flag_outshone` (a brighter neighbour inside the stamp) only keeps an object off the list. `flag_merged` marks a segment that falls inside the stamp of the brightest unflagged segment of the same parent, and `flag_piece` marks a segment inside the stamp of its parent's brightest segment (flagged or not) that is at least four times fainter than it. Each field uses about 31 bytes per pixel across all of its bands in memory, and `cut` runs one field per four cores (as many as fit in half of system memory) unless `--workers N` says otherwise.
 
 Setting `tile: 4000` splits a mosaic that is too large for memory into squares of that many detection-band pixels. Each square becomes a field named `FIELD~ROW-COL`, read with a 12" margin while keeping only objects centred inside it. `init` sets `tile` when a mosaic would need more than about 8 GB, and `check` suggests a size. Tiled runs match a whole-mosaic run for all but about 1% of objects, mostly faint ones, because the sky is fitted per tile.
 
@@ -60,13 +61,13 @@ In `view`, keys `1` to `4` mark an object as interesting, artefact, known, or or
 
 `--colour` ranks resolved objects by how far their 0.1" colours and long-wave concentrations sit from the rest of the field using the compact list's mixture, and it requires F115W, F150W, F277W, and F444W. Because the encoder barely sees colour, this list catches what rarity misses, mostly dropouts and very red galaxies. On PRIMER-COSMOS the two lists share about 20 of their first 500 entries. It excludes point sources (which belong to the compact list) and objects under 10 sigma in F277W or F444W. View it with `view survey.yaml --list colour.csv`.
 
-Until a run fits its own classifier, `rank` uses the config's `label_model`, which can be a file path or `hub` for the published model. That published model was fitted on 2,424 labels from 17 surveys and COSMOS-Web and expects stamps coloured F277W, F150W, and F115W. `init` names it automatically when the bands match. `view --export` writes a static site, and `--site-url` adds a social card and sitemap. A list containing a `description` column displays each row's text beside its object.
+Until a run fits its own classifier, `rank` uses the config's `label_model`, which can be a file path or `hub` for the published model. That published model was fitted on 2,424 labels from 17 surveys and COSMOS-Web and expects stamps coloured F277W, F150W, and F115W. `init` names it automatically when the bands match. `view --export` writes a static site, and `--site-url` adds a social card and sitemap. A list containing a `description` column displays each row's text beside its object. The viewer also reads optional `axis_*`, `artefact`, `flagged`, `z_phot`, `sed`, and `panels` columns when present.
 
 ## Compact
 
-`compact` ranks sources that are too small for a stamp, which is where little red dots and brown dwarfs end up. When F115W, F150W, F277W, and F444W are present, `cut` writes each field's candidates to `fields/FIELD/compact.csv`. These are segments at S/N 10 or more with a semimajor axis of at most 0.12" or an area under 60 pixels, found in F277W or, where F277W has nothing, in F444W. F444W also adds any point source as concentrated as a star regardless of how large its wings look, even inside a bright F277W galaxy as long as it is at least 0.5" from that galaxy's centre. `compact` ranks the candidates passing every test below by how rare their colours and concentrations are, averaged over three mixture fits, and draws a four-panel tile for each. Any candidate within 1.2" of a higher-ranked one is omitted because that tile already shows it.
+`compact` ranks unstamped candidates, which is where little red dots and brown dwarfs end up. When F115W, F150W, F277W, and F444W are present, `cut` writes each field's candidates to `fields/FIELD/compact.csv`: every detection-band segment at S/N 10 or more that misses the stamp thresholds, plus F444W-only segments at S/N 10 or more that have a semimajor axis of at most 0.12" or an area under 60 pixels. F444W also adds any point source as concentrated as a star regardless of how large its wings look, even inside a bright F277W galaxy as long as it is at least 0.5" from that galaxy's centre. `compact` ranks the candidates passing every test below by how rare their colours and concentrations are, averaged over three mixture fits, and draws a four-panel tile for each (`jwst-peculiar view survey.yaml --list compact.csv`). Any candidate within 1.2" of a higher-ranked one is omitted because that tile already shows it.
 
-- `uncovered` and `edge`: uncovered sky inside an aperture, or within 1" in any band.
+- `uncovered` and `edge`: uncovered sky inside a compact-band aperture, or within 1" in any compact band.
 - `line`: a thin straight line passing through the source, such as a trail, stripe, or spike.
 - `one_band`: seen in one band only, or a one-band peak. A faint red candidate that is brightest in F444W and at 2 sigma in F277W counts as seen in both.
 - `sharp`: more flux inside 0.1" than a star has by more than the 0.015 margin that fainter stars run sharper than the limit (a cosmic ray or hot pixel), or over 60% or under 15% of its 0.1" flux inside 0.05" in both long-wave bands (a long-wave hot pixel or a mover's dots).
@@ -88,11 +89,11 @@ Thresholds sit under `settings:`, and any omitted setting keeps its COSMOS-Web d
 
 ```yaml
 settings:
-  compact_bands: [f150w, f200w, f356w, f444w]  # four bands, shortest first
-  psf_sharpest: [0.88, 0.87, 0.70, 0.61]       # required with custom compact bands
+  compact_bands: [f115w, f150w, f277w, f444w]  # four bands, shortest first
+  psf_sharpest: [0.88, 0.865, 0.70, 0.61]      # required when overriding compact_bands
   compact_sn: 10        # minimum S/N for a compact candidate
-  compact_a: 0.12       # maximum semimajor axis in arcsec,
-  compact_area: 60      #   or an area in pixels under this limit
+  compact_a: 0.12       # max semimajor axis in arcsec (F444W-only detections)
+  compact_area: 60      #   or area in pixels under this limit (F444W-only detections)
   stamp_sn: 40          # minimum S/N for a stamp
   stamp_a: 0.12
   stamp_area: 60
@@ -100,10 +101,10 @@ settings:
   detect_pixels: 10     # minimum connected pixels in a source
   deblend_contrast: 0.005
   edge: 1.0             # arcsec from uncovered sky reached by the compact edge test
-  skip: [row, line]     # tests to omit from ranking
+  # skip: [row, line]   # uncomment to omit specific tests from ranking
 ```
 
-The first two compact bands are read only through their 0.1" flux, while the last two are read through their concentration as well. The last band is where little red dots and brown dwarfs are brightest. The one-pair test assumes NIRCam takes the first band with the third and the second with the fourth. `psf_sharpest` is the largest fraction of a star's 0.25" flux inside 0.1" in each band. To measure it for other bands, cut once with a guess, take the 99th percentile of `f_BAND_10 / f_BAND_25` across `segments.csv` rows at S/N 100 or more in that band (`f_BAND_25 / e_BAND_25`), and cut again with `--redo`. On UNCOVER that matched every default within 0.02, and F200W and F356W recovered as many known little red dots as the defaults. A skipped test keeps its column, so changing `skip` only requires re-running `rank` or `compact`. The other thresholds were only checked at their defaults, so test any changed value on known objects first.
+Do not combine `artefacts: hub` with custom `compact_bands`, because the published artefact models were trained on `[f115w, f150w, f277w, f444w]` tiles. The ranking reads the first two compact bands only through their 0.1" flux, while the last two are read through their concentration as well (the `sharp` test reads the 0.25" ratio in all four). The last band is where little red dots and brown dwarfs are brightest. The one-pair test assumes NIRCam takes the first band with the third and the second with the fourth. `psf_sharpest` is the largest fraction of a star's 0.25" flux inside 0.1" in each band. To measure it for other bands, cut once with a guess, take the 99th percentile of `f_BAND_10 / f_BAND_25` across `segments.csv` rows at S/N 100 or more in that band (`f_BAND_25 / e_BAND_25`), and cut again with `--redo`. On UNCOVER that matched every default within 0.02, and F200W and F356W recovered as many known little red dots as the defaults. A skipped test keeps its column, so changing `skip` only requires re-running `rank` or `compact`. The other thresholds were only checked at their defaults, so test any changed value on known objects first.
 
 ## When Something Goes Wrong
 
@@ -111,7 +112,7 @@ Run `check` first, because it catches most of these issues.
 
 - `embed would run on cpu` on a machine with an NVIDIA GPU means pip installed CPU-only PyTorch, which is the default on Windows. Install the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/) into the same environment.
 - `operator torchvision::nms does not exist` means torch and torchvision came from different builds. Install both using the same `--index-url`.
-- `Couldn't query Gaia` means neither ESA's archive nor Heidelberg's mirror answered within about two minutes of retries. Try later, point `gaia:` at a CSV containing `ra`, `dec`, `phot_g_mean_mag`, and `classprob_dsc_combmod_star`, or set `gaia: false`.
+- `Couldn't query Gaia` means neither ESA's archive nor Heidelberg's mirror answered across retries (up to ~10 minutes on a stalled server). Try later, point `gaia:` at a CSV containing `ra`, `dec`, `phot_g_mean_mag`, and `classprob_dsc_combmod_star`, or set `gaia: false`.
 - `Couldn't load` followed by the Zoobot encoder's name means its weights could not be downloaded. The first `embed` run fetches them and later runs read the local cache.
 - Without internet access, such as on most cluster nodes, pass a CSV or `false` to `gaia:`, and either copy `~/.cache/huggingface` from a machine that has run `embed` or point `HF_HOME` at a shared folder.
 - `no compact list` means the config is missing one of F115W, F150W, F277W, or F444W. The main list still runs.

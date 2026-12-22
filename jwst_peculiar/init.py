@@ -19,9 +19,13 @@ import yaml
 from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
     HUB,
+    MIRI_MIN_UM,
     RGB,
+    SW_LW_SPLIT_UM,
     Settings,
     band_wavelength,
+    is_medium_band,
+    is_miri,
     sort_bands,
     tile_side,
 )
@@ -46,8 +50,8 @@ def _microns(band: str) -> float:
 
 
 def split_name(name: str) -> tuple[str, str, str] | None:
-    """Split a mosaic's file name into its field, pattern and band."""
-    hits = list(BAND.finditer(name))
+    """Split a mosaic's file name into its field, pattern and known JWST band."""
+    hits = [m for m in BAND.finditer(name) if band_wavelength(m.group(0)) is not None]
     if not hits:
         return None
     m = hits[-1]
@@ -61,7 +65,15 @@ def split_name(name: str) -> tuple[str, str, str] | None:
 
 
 def _nearest(bands: list[str], microns: float) -> str:
-    return min(bands, key=lambda b: abs(_microns(b) - microns))
+    pool = [b for b in bands if not is_miri(b)] if microns < MIRI_MIN_UM else bands
+    pool = pool or bands
+    same_side = [
+        b
+        for b in pool
+        if not is_medium_band(b)
+        and (_microns(b) >= SW_LW_SPLIT_UM) == (microns >= SW_LW_SPLIT_UM)
+    ]
+    return min(same_side or pool, key=lambda b: abs(_microns(b) - microns))
 
 
 def colours(bands: list[str]) -> tuple[str, str, str]:

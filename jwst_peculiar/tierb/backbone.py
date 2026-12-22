@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, cast
+import sys
+from typing import TYPE_CHECKING, Any, cast
 
+from safetensors import safe_open
+from safetensors.torch import load_file
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 PyTorch uses F as a standard alias.
@@ -18,6 +21,9 @@ from typing_extensions import override
 from jwst_peculiar.native_fits import pseudo_huber_wht_loss
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 CANONICAL_F0 = 10.0
 ASINH_SNR_SCALE = 5.0
 OPT_META_DIM = 6
@@ -25,8 +31,6 @@ STEM_DIM = 256
 NUM_SPATIAL_STREAM = 64
 NUM_BAND_TOKENS = 24
 NUM_CONTROL_TOKENS = 8
-TOTAL_TOKENS = 3 * NUM_SPATIAL_STREAM + NUM_BAND_TOKENS + NUM_CONTROL_TOKENS
-COMPACT_PITCH_ARCSEC = 0.24
 WIDE_PITCH_SCALE = 3.0
 SIGREG_SLICES = 256
 SIGREG_KNOTS = 17
@@ -108,6 +112,7 @@ BACKBONE_PRESETS: dict[str, BackboneConfig] = {
         dec_dim=512,
         dec_heads=8,
         readout_layers=(18, 27, 36),
+        num_band_tokens=36,
     ),
 }
 
@@ -246,7 +251,7 @@ class SwiGLUBlock(nn.Module):
 
 
 class PackedFilmDofaStem(nn.Module):
-    """Run a dynamic ragged-packed FiLM+Linear dual-scale DOFA tokeniser (T=224)."""
+    """Run a dynamic ragged-packed FiLM+Linear dual-scale DOFA tokeniser."""
 
     def __init__(
         self,
@@ -446,10 +451,7 @@ class JEPAPredictor(nn.Module):
 
 
 class PixelReconstructionDecoder(nn.Module):
-    """Decode depth-invariant surface brightness with a lightweight decoder.
-
-    This module is retained for E3.
-    """
+    """Decode depth-invariant surface brightness during Engine 1 pretraining."""
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
@@ -546,6 +548,9 @@ class JWSTFoundationBackbone(nn.Module):
         self.norm = nn.RMSNorm(self.cfg.embed_dim, eps=1e-6)
         self.jepa_predictor = JEPAPredictor(self.cfg)
         self.decoder = PixelReconstructionDecoder(self.cfg)
+        # MJy/sr checkpoints lack this key, so every loader rejects them. It must be a
+        # parameter because the EMA copies no buffers.
+        self.flux_unit_njy = nn.Parameter(torch.ones(()), requires_grad=False)
 
     def compile_blocks(self) -> None:
         """Compile fixed-shape Transformer blocks in place and preserve state_dict."""
@@ -605,12 +610,72 @@ class JWSTFoundationBackbone(nn.Module):
         *,
         spatial_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (cls_embedding [B, D], all_tokens [B, 224, D])."""
+        """Return (cls_embedding [B, D], all_tokens [B, T, D])."""
         tokens, _, _ = self.forward_tokens(
             packed, spatial_mask=spatial_mask, return_readouts=False
         )
         cls_idx = 3 * NUM_SPATIAL_STREAM + self.cfg.num_band_tokens
         return tokens[:, cls_idx], tokens
+
+
+# Shared hint when a legacy MJy/sr checkpoint fails the flux_unit_njy check.
+LEGACY_MJY_HINT = " (legacy MJy/sr checkpoint; use tag legacy-mjysr-fcb7962)"
+UNUSED_BACKBONE_PREFIXES = ("decoder.", "jepa_predictor.")
+
+
+def read_safetensors_metadata(path: Path) -> dict[str, str]:
+    """Read `__metadata__` from a `.safetensors` header without loading tensors."""
+    with safe_open(str(path), framework="pt", device="cpu") as fh:
+        meta = fh.metadata()
+    return dict(meta) if meta else {}
+
+
+def _extract_backbone_state(path: Path, *, preset: str) -> dict[str, torch.Tensor]:
+    if path.suffix == ".safetensors":
+        ckpt_preset = read_safetensors_metadata(path).get("preset")
+        if ckpt_preset and ckpt_preset != preset:
+            msg = f"{path} was exported for preset {ckpt_preset!r}, not {preset!r}."
+            raise ValueError(msg)
+        if not ckpt_preset:
+            sys.stderr.write(
+                f"[backbone] {path} has no preset metadata; skipping preset check.\n"
+            )
+        return load_file(str(path), device="cpu")
+    st = cast("dict[str, Any]", torch.load(path, map_location="cpu", weights_only=True))
+    ckpt_preset = st.get("preset")
+    if isinstance(ckpt_preset, str) and ckpt_preset and ckpt_preset != preset:
+        msg = f"{path} was trained for preset {ckpt_preset!r}, not {preset!r}."
+        raise ValueError(msg)
+    ema = cast("dict[str, Any]", st.get("ema_shadow", st.get("ema", {})))
+    shadow = cast("dict[str, torch.Tensor]", ema.get("shadow", {}))
+    student = cast("dict[str, torch.Tensor]", st.get("student", {}))
+    if not shadow and not student:
+        return cast("dict[str, torch.Tensor]", st)
+    return {**student, **shadow}
+
+
+def load_backbone_checkpoint(
+    model: JWSTFoundationBackbone, path: Path, *, preset: str
+) -> None:
+    """Load EMA-preferred backbone weights and verify preset and nJy unit provenance.
+
+    Raises:
+        RuntimeError: If required weights are missing or unexpected keys are present.
+        ValueError: If checkpoint metadata records a different preset.
+    """
+    res = model.load_state_dict(
+        _extract_backbone_state(path, preset=preset), strict=False
+    )
+    missing = [
+        k for k in res.missing_keys if not k.startswith(UNUSED_BACKBONE_PREFIXES)
+    ]
+    if missing or res.unexpected_keys:
+        hint = LEGACY_MJY_HINT if "flux_unit_njy" in missing else ""
+        msg = (
+            f"{path} does not match {preset}: missing {missing[:5]}, "
+            f"unexpected {res.unexpected_keys[:5]}{hint}."
+        )
+        raise RuntimeError(msg)
 
 
 def migrate_backbone_band_slots(
@@ -634,7 +699,10 @@ def migrate_backbone_band_slots(
     missing = set(ref_sd) - set(state_dict)
     extra = set(state_dict) - set(ref_sd)
     if missing:
-        msg = f"Source state_dict lacks {len(missing)} keys: {sorted(missing)[:3]}"
+        hint = LEGACY_MJY_HINT if "flux_unit_njy" in missing else ""
+        msg = (
+            f"Source state_dict lacks {len(missing)} keys: {sorted(missing)[:3]}{hint}"
+        )
         raise ValueError(msg)
     if extra:
         msg = f"Source state_dict has {len(extra)} extra keys: {sorted(extra)[:3]}"

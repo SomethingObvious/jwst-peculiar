@@ -16,7 +16,6 @@ import logging
 from pathlib import Path
 import re
 import shutil
-import threading
 from typing import TYPE_CHECKING, Any
 
 from astropy.wcs import WCS
@@ -51,6 +50,56 @@ def _rank(row: pd.Series[Any], default: int) -> int:
     return int(val) if val is not None and np.isfinite(float(val)) else default
 
 
+def _finite_num(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str, np.number)):
+        return None
+    try:
+        num = float(val)
+    except ValueError:
+        return None
+    return num if np.isfinite(num) else None
+
+
+def _sed_points(raw: object) -> list[list[float]] | None:
+    if not isinstance(raw, str) or not raw.lstrip().startswith("["):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    clean: list[list[float]] = []
+    for pt in parsed:
+        if not isinstance(pt, list) or len(pt) != 3:  # noqa: PLR2004 Triples are (um, flux, err).
+            continue
+        vals = [_finite_num(v) for v in pt]
+        if all(v is not None for v in vals):
+            clean.append([v for v in vals if v is not None])
+    return clean or None
+
+
+def _evidence(row: pd.Series[Any]) -> dict[str, Any]:
+    """Return per-axis scores, SED points, and artefact context for one row."""
+    axes: dict[str, float] = {}
+    for c, v in row.items():
+        if str(c).startswith("axis_") and (num := _finite_num(v)) is not None:
+            axes[str(c)[5:]] = round(num, 2)
+    nums = {
+        k: num
+        for k in ("artefact", "z_phot", "panels")
+        if k in row and (num := _finite_num(row[k])) is not None
+    }
+    sed = _sed_points(row.get("sed"))
+    flagged = row.get("flagged")
+    return {
+        **nums,
+        **({"axes": axes} if axes else {}),
+        **({"sed": sed} if sed is not None else {}),
+        **({"flagged": True} if pd.notna(flagged) and bool(flagged) else {}),
+    }
+
+
 def _entry(
     rank: int, row: pd.Series[Any], meta: dict[str, Any], *, compact: bool = False
 ) -> dict[str, Any]:
@@ -60,6 +109,7 @@ def _entry(
     score = row.get("score", row.get("similarity"))
     about = row.get("description")
     return {
+        **_evidence(row),
         **({"description": about} if isinstance(about, str) and about else {}),
         **({"compact": True} if compact else {}),
         "key": row.id,
@@ -77,6 +127,64 @@ def _entry(
     }
 
 
+_PUBLIC_VERDICT_KEYS = ("verdict", "star", "note", "updated")
+
+
+def _load_bundle_fields(
+    root: Path,
+    shown: pd.DataFrame,
+    stamps: dict[str, Any],
+    *,
+    small: npt.NDArray[np.bool_],
+    listing: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    fields = sorted(set(shown.field))
+    for f in fields:
+        if Path(f).name != f or f in (".", ".."):
+            msg = f"Invalid field name {f!r} in {listing.name}."
+            raise SystemExit(msg)
+    mosaics: dict[str, dict[str, Any]] = {}
+    rows: dict[str, int] = {}
+    for f in fields:
+        meta = json.loads((root / f / "field.json").read_text("utf-8"))
+        mosaics[f] = {**meta, "preview": f"mosaics/{f}.png"}
+        if not small[shown.field.to_numpy() == f].all():
+            ids = pd.read_csv(root / f / "objects.csv", usecols=["label"])
+            rows.update({f"{f}:{lab}": i for i, lab in enumerate(ids.label)})
+            stamps[f] = np.load(root / f / "stamps.npy", mmap_mode="r")
+    return mosaics, rows
+
+
+def _validate_bundle_tiles(
+    shown: pd.DataFrame,
+    tile: pd.Series[Any],
+    *,
+    rows: dict[str, int],
+    n_compact: int,
+    listing: Path,
+) -> list[ObjectTile]:
+    small = tile.notna().to_numpy()
+    missing = [
+        k for k, s in zip(shown.id, small, strict=True) if not s and k not in rows
+    ]
+    if missing:
+        msg = f"{listing.name} lists {missing[0]}, which isn't in fields/."
+        raise SystemExit(msg)
+    if small.any():
+        idx = tile.loc[small].to_numpy(dtype=np.float64)
+        if (
+            not np.isfinite(idx).all()
+            or not np.all(idx == np.floor(idx))
+            or np.any((idx < 0) | (idx >= n_compact))
+        ):
+            msg = f"{listing.name} has an out-of-range compact tile index."
+            raise SystemExit(msg)
+    return [
+        ObjectTile(k, f, int(n) if s else rows[k], compact=bool(s))
+        for k, f, n, s in zip(shown.id, shown.field, tile, small, strict=True)
+    ]
+
+
 class ObjectBundle:
     """Expose the objects in one list in the layout the viewer reads for a run."""
 
@@ -84,7 +192,7 @@ class ObjectBundle:
         """Read the list and every field it draws on."""
         self.run_dir = cfg.out
         self.root = cfg.out / "fields"
-        shown = pd.read_csv(listing, dtype={"field": str})
+        shown = pd.read_csv(listing, dtype={"id": str, "field": str})
         for col in ("id", "field", "ra", "dec", "half"):
             if col not in shown or shown[col].isna().any():
                 msg = f"Every row of {listing.name} needs {col}."
@@ -94,24 +202,22 @@ class ObjectBundle:
         self._compact = (
             np.load(cfg.out / STAMPS, mmap_mode="r") if small.any() else None
         )
-        mosaics: dict[str, dict[str, Any]] = {}
-        rows: dict[str, int] = {}
-        for f in sorted(set(shown.field)):
-            meta = json.loads((self.root / f / "field.json").read_text("utf-8"))
-            mosaics[f] = {**meta, "preview": f"mosaics/{f}.png"}
-            if not small[shown.field.to_numpy() == f].all():
-                ids = pd.read_csv(self.root / f / "objects.csv", usecols=["label"])
-                rows.update({f"{f}:{lab}": i for i, lab in enumerate(ids.label)})
-        missing = [
-            k for k, s in zip(shown.id, small, strict=True) if not s and k not in rows
-        ]
-        if missing:
-            msg = f"{listing.name} lists {missing[0]}, which isn't in {self.root}."
-            raise SystemExit(msg)
-        self.tiles = [
-            ObjectTile(k, f, int(n) if s else rows[k], compact=bool(s))
-            for k, f, n, s in zip(shown.id, shown.field, tile, small, strict=True)
-        ]
+        self._stamps: dict[str, Any] = {}
+        try:
+            mosaics, rows = _load_bundle_fields(
+                self.root, shown, self._stamps, small=small, listing=listing
+            )
+            n_compact = len(self._compact) if self._compact is not None else 0
+            self.tiles = _validate_bundle_tiles(
+                shown,
+                tile,
+                rows=rows,
+                n_compact=n_compact,
+                listing=listing,
+            )
+        except BaseException:
+            self.close()
+            raise
         self.tile_keys = frozenset(t.key for t in self.tiles)
         entries = [
             _entry(
@@ -122,8 +228,6 @@ class ObjectBundle:
             )
             for i in range(len(shown))
         ]
-        self._stamps: dict[str, Any] = {}
-        self._lock = threading.Lock()
         run_id = f"{cfg.name} {listing.stem}"
         self.index: dict[str, Any] = {
             "version": 1,
@@ -141,10 +245,9 @@ class ObjectBundle:
 
     def close(self) -> None:
         """Close any memory-mapped stamp arrays opened for this list."""
-        with self._lock:
-            arrays = [*self._stamps.values(), self._compact]
-            self._stamps.clear()
-            self._compact = None
+        arrays = [*self._stamps.values(), self._compact]
+        self._stamps.clear()
+        self._compact = None
         for arr in arrays:
             mm = getattr(arr, "_mmap", None)
             if mm is not None:
@@ -155,13 +258,7 @@ class ObjectBundle:
         if tile.compact and self._compact is not None:
             stamp = self._compact[tile.row]
         else:
-            with self._lock:
-                stamps = self._stamps.get(tile.field)
-                if stamps is None:
-                    path = self.root / tile.field / "stamps.npy"
-                    stamps = np.load(path, mmap_mode="r")
-                    self._stamps[tile.field] = stamps
-            stamp = stamps[tile.row]
+            stamp = self._stamps[tile.field][tile.row]
         # The stamp's first row is its lowest, and the viewer wants the top row first.
         out = io.BytesIO()
         Image.fromarray(np.asarray(stamp[::-1])).save(out, "png")
@@ -172,7 +269,7 @@ class ObjectBundle:
         folder, _, name = path.partition("/")
         if path in ("index.json", "verdicts.json"):
             data = self.index if path == "index.json" else read_verdicts(self.run_dir)
-            return json.dumps(data).encode(), "application/json"
+            return json.dumps(data, allow_nan=False).encode(), "application/json"
         if folder == "mosaics" and name.endswith(".png"):
             field = name[:-4]
             if field in self.index["mosaics"]:
@@ -219,8 +316,12 @@ def export(bundle: ObjectBundle, out_dir: Path, app_dir: Path | None = None) -> 
     for path in bundle.paths():
         if path == "verdicts.json":
             all_v = read_verdicts(bundle.run_dir)
-            scoped = {k: v for k, v in all_v.items() if k in bundle.tile_keys}
-            data = json.dumps(scoped).encode()
+            scoped = {
+                k: {f: v[f] for f in _PUBLIC_VERDICT_KEYS if f in v}
+                for k, v in all_v.items()
+                if k in bundle.tile_keys
+            }
+            data = json.dumps(scoped, allow_nan=False).encode()
         else:
             data, _ = bundle.read(path)
         dest = run_out / path
@@ -300,8 +401,8 @@ def _set_meta(page: str, attr: str, value: str) -> str:
 
 def _head_tags(url: str, name: str, ld: dict[str, Any]) -> str:
     url = html.escape(url)
-    # A name holding </script> would otherwise end the block early.
-    data = json.dumps(ld).replace("</", "<\\/")
+    # Escape '<' so </script> or <!--<script> cannot break out of the block.
+    data = json.dumps(ld).replace("<", "\\u003c")
     return "\n".join([
         f'    <link rel="canonical" href="{url}" />',
         f'    <meta property="og:url" content="{url}" />',
@@ -379,8 +480,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     p.add_argument(
         "--list",
         default="rank.csv",
-        help="Select a list in the run folder (rank.csv by default, or compact.csv, "
-        "colour.csv, sample.csv, or like.csv).",
+        help="Select a list in the run folder (rank.csv by default, or discover.csv, "
+        "compact.csv, colour.csv, sample.csv, or like.csv).",
     )
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", dest="browser", action="store_false")
@@ -398,7 +499,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     listing = cfg.out / a.list
     if not listing.is_file():
         msg = (
-            f"There's no {listing} yet. Run jwst-peculiar rank, like or compact first."
+            f"There's no {listing} yet. "
+            "Run jwst-peculiar rank, discover, like or compact first."
         )
         raise SystemExit(msg)
     app = built_viewer()

@@ -6,7 +6,9 @@ It also provides the tension MLP.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import math
+import operator
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -46,55 +48,6 @@ MIN_EARLY_STOP_TRAIN = 20
 MIN_SED_COVERAGE = 0.5
 DEFAULT_DEAD_STEPS = 1000
 DEFAULT_COV_CHUNK = 4096
-
-
-class PairedArtifactEraser:
-    """Linear concept erasure uses 0-CU constrained Paired-SVD."""
-
-    def __init__(self, max_rank: int = 32) -> None:
-        self.max_rank = max_rank
-        self.basis: Floats | None = None
-        self.sigma_ref: float = 1.0
-
-    def fit(
-        self,
-        z_clean: npt.NDArray[np.floating[Any]],
-        z_artifact: npt.NDArray[np.floating[Any]],
-    ) -> PairedArtifactEraser:
-        """Fit an orthonormal artefact subspace from paired clean/artefact vectors."""
-        zc = np.asarray(z_clean, dtype=np.float64)
-        self.sigma_ref = (
-            max(float(np.median(np.linalg.norm(zc, axis=1))), SCALE_ZERO_TOL)
-            if len(zc) > 0
-            else 1.0
-        )
-        diff = np.asarray(z_artifact, dtype=np.float64) - zc
-        _, svals, vt = np.linalg.svd(diff, full_matrices=False)
-        total_energy = float(np.sum(svals**2))
-        if total_energy <= ENERGY_ZERO_TOL:
-            self.basis = np.zeros((zc.shape[1], 0), dtype=np.float64)
-            return self
-        energy = np.cumsum(svals**2) / total_energy
-        keep = int(np.searchsorted(energy, 0.99)) + 1
-        rank = min(self.max_rank, keep, len(svals))
-        self.basis = vt[:rank].T.copy()
-        return self
-
-    def steer(self, z: npt.NDArray[np.floating[Any]]) -> tuple[Floats, Floats]:
-        """Project out the artefact subspace and return (steered_unit_z, rho_art)."""
-        if self.basis is None:
-            msg = "PairedArtifactEraser must be fitted before calling steer()."
-            raise RuntimeError(msg)
-        x = np.asarray(z, dtype=np.float64)
-        proj = (x @ self.basis) @ self.basis.T
-        clean = x - proj
-        art_e = np.sum(proj**2, axis=1)
-        clean_e = np.sum(clean**2, axis=1)
-        rho = art_e / (art_e + clean_e + (0.1 * self.sigma_ref) ** 2)
-        clean_norm = np.linalg.norm(clean, axis=1, keepdims=True)
-        keep = clean_norm >= MIN_CLEAN_NORM_RATIO * self.sigma_ref
-        steered = np.where(keep, clean / np.maximum(clean_norm, ENERGY_ZERO_TOL), 0.0)
-        return steered, np.clip(rho, 0.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -179,7 +132,7 @@ class BatchTopKSAE(nn.Module):
             device=acts.device, dtype=acts.dtype
         )
         gated = torch.where(acts > thresh, acts, torch.zeros_like(acts))
-        k_eval = min(self.top_k, self.dict_size)
+        k_eval = min(4 * self.top_k, self.dict_size)
         top_vals, top_idx = torch.topk(gated, k=k_eval, dim=-1, sorted=True)
         return top_idx, top_vals
 
@@ -498,6 +451,7 @@ class DeconfoundedReferenceIndex:
         self.meta = meta
         self.field_ids = np.asarray(meta.field_ids, dtype=np.intp)
         self.program_masks = np.asarray(meta.program_masks, dtype=np.uint64)
+        self._unique_progs = np.unique(self.program_masks)
         self.xyz_ref = sky_xyz(meta.ra_deg, meta.dec_deg)
         self.cone_chord = chord_from_arcsec(cone_arcsec)
         u_clean, u_med = _sanitize_covariates(meta.u_obs)
@@ -526,16 +480,16 @@ class DeconfoundedReferenceIndex:
         )
         return np.asarray(same_field | same_prog | cone, dtype=bool)
 
-    def _cap_pool_per_field(self, pool: Ints, *, cohort: int) -> Ints:
-        """Limit any single field to half the cohort so LOO retains cross-field rows."""
+    def _cap_pool_per_program(self, pool: Ints, *, cohort: int) -> Ints:
+        """Limit each programme to half the cohort so LOO keeps cross-survey rows."""
         cap = max(cohort // 2, 1)
         counts: dict[int, int] = {}
         kept: list[int] = []
         for idx in pool.tolist():
-            fid = int(self.field_ids[idx])
-            n_f = counts.get(fid, 0)
-            if n_f < cap:
-                counts[fid] = n_f + 1
+            pid = int(self.program_masks[idx])
+            n_p = counts.get(pid, 0)
+            if n_p < cap:
+                counts[pid] = n_p + 1
                 kept.append(idx)
                 if len(kept) >= cohort:
                     break
@@ -557,7 +511,7 @@ class DeconfoundedReferenceIndex:
             excl = self._candidate_excluded(
                 cand, xyz_q=xyz_q, field_id=field_id, program_mask=prog_mask
             )
-            pool = self._cap_pool_per_field(cand[~excl], cohort=cohort)
+            pool = self._cap_pool_per_program(cand[~excl], cohort=cohort)
             if len(pool) >= cohort or ask >= n_ref:
                 return pool
             ask = min(n_ref, max(ask * 2, cohort))
@@ -623,6 +577,14 @@ class DeconfoundedReferenceIndex:
         mad = 1.4826 * float(np.median(np.abs(base - med)))
         return (d_query - med) / max(mad, SCALE_ZERO_TOL)
 
+    def _has_cross_program_pairs(self, prog_mask: np.uint64) -> bool:
+        elig = self._unique_progs[(self._unique_progs & prog_mask) == np.uint64(0)]
+        if len(elig) == 0:
+            return False
+        # When every eligible reference row shares a non-zero program bit, LOO
+        # excludes every pair and cannot calibrate a cohort baseline.
+        return bool(functools.reduce(operator.and_, elig.tolist()) == 0)
+
     def query_cohort_ood(
         self,
         z_query: npt.NDArray[np.floating[Any]],
@@ -645,6 +607,8 @@ class DeconfoundedReferenceIndex:
         )
         out = np.full(len(zq), np.nan, dtype=np.float64)
         for i in range(len(zq)):
+            if not self._has_cross_program_pairs(q_progs[i]):
+                continue
             pool = self._gather_pool(
                 nbrs[i],
                 uq_std[i],
@@ -836,7 +800,7 @@ def _column_matrix(x: npt.NDArray[np.floating[Any]]) -> Floats:
     return arr[:, None] if arr.ndim == 1 else arr
 
 
-def _complete_sed_subset(sed2: Floats) -> tuple[Ints, Bools]:
+def complete_sed_subset(sed2: Floats) -> tuple[Ints, Bools]:
     """Return well-covered photometry bins and the rows that are complete in them."""
     seen = np.isfinite(sed2)
     cols = np.flatnonzero(np.sum(seen, axis=0) >= MIN_SED_COVERAGE * len(sed2))
@@ -924,7 +888,7 @@ class NonCircularTensionMLP:
             ValueError: If fewer than `n_splits` rows have complete photometry.
         """
         sed2 = _column_matrix(sed_measured)
-        cols, rows = _complete_sed_subset(sed2)
+        cols, rows = complete_sed_subset(sed2)
         n_fit = int(np.sum(rows))
         if n_fit < self.n_splits:
             msg = f"Only {n_fit} complete rows for {self.n_splits} tension folds."
@@ -943,7 +907,7 @@ class NonCircularTensionMLP:
         m_achromatic: npt.NDArray[np.floating[Any]],
         sed_measured: npt.NDArray[np.floating[Any]],
     ) -> Floats:
-        """Score unseen rows in reference MAD units, with 0 for no usable photometry."""
+        """Score unseen rows in reference MAD units, or NaN without photometry."""
         cal = self._calib
         if cal is None:
             msg = "NonCircularTensionMLP must be fitted before calling score()."
@@ -954,7 +918,7 @@ class NonCircularTensionMLP:
             return np.zeros(0, dtype=np.float64)
         diff = sed2[:, cal.cols] - cal.model.predict(ma)
         norms = _rms_seen((diff - cal.res_med) / cal.res_scale)
-        return np.nan_to_num((norms - cal.norm_med) / cal.norm_mad, nan=0.0)
+        return np.asarray((norms - cal.norm_med) / cal.norm_mad, dtype=np.float64)
 
     def fit_score(
         self,

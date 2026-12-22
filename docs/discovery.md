@@ -8,7 +8,7 @@ jwst-peculiar discover survey.yaml -n 500
 
 ## Soft-Routed Compact Lanes
 
-The original pipeline passes every compact source through hard artefact flags before ranking. That works well for little red dots and brown dwarfs, though it can drop an unusual point source that happens to sit near a single cut boundary. Passing `--lanes` to `jwst-peculiar compact` writes separate sidecar lists for candidates failing only a single soft physics flag rather than disappearing before anyone sees them.
+The original pipeline passes every compact source through hard artefact flags before ranking. That works well for little red dots and brown dwarfs, though it can drop an unusual point source that happens to sit near a single cut boundary. Passing `--lanes` to `jwst-peculiar compact` writes up to `-n` candidates per non-empty soft lane (`blue`, `single_band`, `vshape`, `movers`, and `blends`) to separate `compact_<lane>.csv` sidecars with stamps appended to `compact_stamps.npy`, so candidates failing only a single soft physics flag stay inspectable with `jwst-peculiar view survey.yaml --list compact_blue.csv`.
 
 You still get a primary list, and the routed lanes make it easier to check whether a tight threshold dropped a genuine off-nuclear transient or a lensed knot.
 
@@ -22,20 +22,14 @@ Standard stamps collapse three chosen bands into an 8-bit RGB image, which leave
 
 Raw distance scores from different axes (global morphology, multi-band colours, compact concentrations, and patch residuals) do not share a scale, so adding them directly lets whichever axis has the heaviest tail take over. Extreme Value Theory (EVT) tail fitting converts each axis onto comparable tail probabilities first. Determinantal Point Process (DPP) selection then picks a diverse set rather than fifty near-duplicate mergers from the same cluster.
 
-When a label model is present, triage splits the output budget 40/40/20 across diverse DPP exploration on combined surprise, exploitation (`surprise * p_worth`), and disagreement (`surprise * p_ordinary`) so the labelling queue balances discovery with classifier correction. Without a label model, 100% of the budget goes to diverse DPP exploration.
+When a label model is present, triage splits the output budget 40/40/20 across diverse DPP exploration on combined surprise, exploitation (`surprise * p_worth`), and disagreement (`surprise * p_ordinary`) so the labelling queue balances discovery with classifier correction. Without a label model, 100% of the budget goes to diverse DPP exploration. Every object that already has a verdict in `verdicts.csv` is omitted from later `discover` queues, whereas `rank` (except `rank --sample`, which skips every object already in `verdicts.csv`) and `compact` omit only objects marked `known`.
 
 ## Localised Patch OOD (`patch_ood.py`)
 
-Whole-stamp embeddings average across the full cutout, so a tiny lensed arc, a dual core, or an off-nuclear knot covering two patches barely shifts the global vector. `jwst_peculiar.patch_ood` scores anomalies on the patch grid instead (produced per field by `colab/run_l4.py` under `<drive>/out/fields/<field>/patch_ood.npy`; copy those files into `<run>/fields/<field>/patch_ood.npy` for `discover` to include the `patch_ood` axis).
+Whole-stamp embeddings average across the full cutout, so a tiny lensed arc, a dual core, or an off-nuclear knot covering two patches barely shifts the global vector. `jwst_peculiar.patch_ood` scores anomalies on the patch grid instead (produced per field by `colab/run_l4.py` under `<drive>/out/fields/<field>/patch_ood.npy`; copy those files into `<run>/fields/<field>/patch_ood.npy` for every field in the run, since `discover` stops if only some fields have `patch_ood.npy`).
 
-`source_patch_mask` computes a fast MAD sky-versus-source mask for each cutout so blank sky patches do not pollute the neighbour bank. `musc_patch_scores` then runs sky-masked one-directional patch scoring over `(N, P, D)` ViT patch tokens, comparing each source patch only against patches from other objects in the batch and averaging the `top_q` highest-scoring patches per source so a single hot pixel does not dominate. For reconstruction-based models, `checkerboard_residual` runs four complementary 25% masked passes so each patch is predicted only from its neighbours, and weights the residual by `sqrt(WHT)` so uncovered or zero-weight pixels contribute nothing.
+`source_patch_mask` computes a fast MAD sky-versus-source mask for each cutout so blank sky patches do not pollute the neighbour bank. `musc_patch_scores` then runs sky-masked one-directional patch scoring over `(N, P, D)` ViT patch tokens, comparing each source patch only against patches from other objects in the batch and averaging the `top_q` highest-scoring patches per source so a single hot pixel does not dominate.
 
-## Vision-Language Reranking (`vlm_rerank.py`)
+## Depth-Invariant FITS Flux Loss (`native_fits.py`)
 
-Even with good flags, a few diffraction spikes, cosmic rays, mosaic seams, and 1/f stripes still reach the top candidates. `jwst_peculiar.vlm_rerank` provides library helpers (not yet wired to a CLI subcommand) to build a 2x2 diagnostic card (`diagnostic_card`) containing the RGB stamp, the bluest short-wavelength band, the reddest long-wavelength band, and the anomaly heatmap overlay in one PNG.
-
-`rerank_cards` posts each card and its metadata (`build_prompt`) to any OpenAI-compatible multimodal `/chat/completions` endpoint over stdlib `urllib.request`, so it works against a local `llama-server` on `http://127.0.0.1:8420/v1` or a remote endpoint with no extra dependencies. `parse_vlm_response` extracts the JSON verdict (`interest`, `category`, `artifact`, `reason`) and falls back safely when a model wraps the JSON in Markdown fences or returns malformed text.
-
-## Native Multi-Band FITS Encoder (`native_fits.py`)
-
-Converting linear FITS flux into 8-bit RGB discards both high-dynamic-range cores and the per-pixel inverse-variance `WHT` map. `jwst_peculiar.native_fits` provides the self-supervised architecture and depth-invariant loss helpers (`pseudo_huber_wht_loss` and `masked_wht_loss`, inverse-variance-weighted pseudo-Huber losses that produce zero loss and zero gradient on `WHT == 0` edge pixels).
+Converting linear FITS flux into 8-bit RGB discards both high-dynamic-range cores and the per-pixel inverse-variance `WHT` map. `jwst_peculiar.native_fits` provides `pseudo_huber_wht_loss` and `riemann_asinh_weight` for Tier B training, giving zero loss and zero gradient on `WHT == 0` edge pixels.

@@ -48,6 +48,7 @@ from jwst_peculiar.flags import (
     sky_xy,
 )
 from jwst_peculiar.rank import Sky
+from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -628,7 +629,8 @@ def compact_flags(  # noqa: PLR0913 every test needs its own input
 ) -> None:
     """Add every compact test to `t` as a `flag_*` column."""
     s = cfg.settings
-    t["flag_uncovered"] = ~t.cover.to_numpy(bool)
+    err_cols = [f"e_{b}_{ap}" for b in s.compact_bands for ap in ("10", "25")]
+    t["flag_uncovered"] = ~np.isfinite(t[err_cols].to_numpy(float)).all(axis=1)
     t["flag_edge"] = near_edge(t, bands, s=s)
     t["flag_line"] = on_line(t, bands)
     cold = cold_point(t, segments, s=s)
@@ -638,7 +640,8 @@ def compact_flags(  # noqa: PLR0913 every test needs its own input
     t["flag_one_pair"] = one_pair(t, s=s)
     t["flag_dark_middle"] = dark_middle(t, s=s)
     t["flag_listed_star"] = listed_star(t, known_stars(cfg), segments, s=s)
-    roll = bands[cfg.ref_band()].roll
+    det_roll = bands[cfg.ref_band()].roll
+    roll = det_roll if det_roll is not None else cfg.roll
     t["flag_gaia"] = on_spikes(t.assign(half=POINT), gaia, roll=roll, square=False)
     t["flag_piece"] = piece(t, objects)
     t["flag_pixel"] = bad_pixel(t, bands, lone, s=s) & ~cold
@@ -671,8 +674,23 @@ def fit(x: Floats, seed: int = 0) -> Any:  # noqa: ANN401 scikit-learn has no ty
     # Use fewer components for a run of fewer than 200 candidates, with at least
     # 10 candidates per component.
     n = min(COMPONENTS, max(1, len(x) // 10))
-    mix = GaussianMixture(n, covariance_type="full", random_state=seed, max_iter=500)
-    return mix.fit(x)
+    mix: Any = GaussianMixture(
+        n, covariance_type="full", random_state=seed, max_iter=500
+    )
+    mix.fit(x)
+    # Drop tiny components so lone outliers cannot vouch for themselves.
+    tiny = mix.weights_ * len(x) < min(10.0, len(x) / (2.0 * n))
+    if bool(np.any(tiny)) and not bool(np.all(tiny)):
+        keep = ~tiny
+        mix.weights_ = mix.weights_[keep]
+        mix.weights_ /= mix.weights_.sum()
+        mix.means_ = mix.means_[keep]
+        mix.covariances_ = mix.covariances_[keep]
+        mix.precisions_cholesky_ = mix.precisions_cholesky_[keep]
+        if hasattr(mix, "precisions_"):
+            mix.precisions_ = mix.precisions_[keep]
+        mix.n_components = int(keep.sum())
+    return mix
 
 
 def rarity(gmm: Any, x: Floats, xe: Floats) -> Floats:  # noqa: ANN401 scikit-learn has no types
@@ -896,31 +914,74 @@ def ranked(
     )
 
 
-def _write_lanes(
+def _known_ids(out: Path) -> set[str]:
+    return {k for k, v in read_verdicts(out).items() if v.get("verdict") == "known"}
+
+
+def _lane_frame(
+    cfg: Config,
+    sub: pd.DataFrame,
+    *,
+    ref_xy: tuple[Floats, Floats] | None,
+    args: argparse.Namespace,
+    offset: int,
+) -> tuple[pd.DataFrame, npt.NDArray[np.uint8]]:
+    x, xe = features(sub, s=cfg.settings)
+    sub = sub.assign(score=_score_features(x, xe, ref_xy=ref_xy, use_xd=bool(args.xd)))
+    cols = ["id", "field", "label", "ra", "dec", "sn", "a_arcsec", "score"]
+    ordered = (
+        sub
+        .sort_values(["score", "sn"], ascending=[False, False])[cols]
+        .reset_index(drop=True)
+        .assign(half=CUTOUT / 2)
+    )
+    keep = one_a_tile(ordered, int(args.n))
+    out = (
+        ordered
+        .iloc[keep]
+        .reset_index(drop=True)
+        .assign(rank=range(1, len(keep) + 1), tile=range(offset, offset + len(keep)))
+    )
+    return out, stamps(cfg, out)
+
+
+def _prepare_lanes(
     cfg: Config,
     t: pd.DataFrame,
     *,
+    offset: int,
+    args: argparse.Namespace,
     ref: pd.DataFrame | None = None,
-    use_xd: bool = False,
-) -> None:
+) -> tuple[dict[str, tuple[pd.DataFrame, int]], list[npt.NDArray[np.uint8]]]:
     s = cfg.settings
     ref_pool = ref if ref is not None and len(ref) > 1 else t.loc[~s.flagged(t)]
     ref_xy = features(ref_pool, s=s) if len(ref_pool) > 1 else None
-    cols = ["id", "field", "label", "ra", "dec", "sn", "a_arcsec", "score"]
+    known = _known_ids(cfg.out)
+    frames: dict[str, tuple[pd.DataFrame, int]] = {}
+    tile_blocks: list[npt.NDArray[np.uint8]] = []
     for lane in SOFT_LANES:
-        lane_path = cfg.out / f"compact_{lane}.csv"
-        sub = t.loc[soft_lane_mask(t, lane, skip=s.skip)].reset_index(drop=True)
+        mask = soft_lane_mask(t, lane, skip=s.skip) & ~t["id"].isin(known)
+        sub = t.loc[mask].reset_index(drop=True)
         if sub.empty:
-            lane_path.unlink(missing_ok=True)
             continue
-        x, xe = features(sub, s=s)
-        sub["score"] = _score_features(x, xe, ref_xy=ref_xy, use_xd=use_xd)
-        ordered = sub.sort_values(["score", "sn"], ascending=[False, False])[cols]
-        out = ordered.reset_index(drop=True).assign(
-            half=CUTOUT / 2, rank=range(1, len(ordered) + 1)
-        )
+        out, block = _lane_frame(cfg, sub, ref_xy=ref_xy, args=args, offset=offset)
+        frames[lane] = (out, len(sub))
+        tile_blocks.append(block)
+        offset += len(out)
+    return frames, tile_blocks
+
+
+def _clear_lanes(out: Path) -> None:
+    for lane in SOFT_LANES:
+        (out / f"compact_{lane}.csv").unlink(missing_ok=True)
+
+
+def _write_lane_csvs(out: Path, frames: dict[str, tuple[pd.DataFrame, int]]) -> None:
+    for lane, (frame, total) in frames.items():
+        lane_path = out / f"compact_{lane}.csv"
         with written(lane_path) as tmp:
-            out.to_csv(tmp, index=False)
+            frame.to_csv(tmp, index=False)
+        print(f"lane {lane}: {len(frame)} of {total} in {lane_path}")
 
 
 def one_a_tile(top: pd.DataFrame, n: int) -> list[int]:
@@ -993,7 +1054,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--lanes",
         action="store_true",
-        help="write compact_<lane>.csv sidecars for each non-empty soft lane",
+        help="write up to -n candidates per non-empty soft lane to compact_<lane>.csv",
     )
     p.add_argument(
         "--reference",
@@ -1008,13 +1069,18 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _write_compact_outputs(
-    out: Path, top: pd.DataFrame, tiles: npt.NDArray[np.uint8]
+def write_compact_outputs(
+    out: Path,
+    top: pd.DataFrame,
+    tiles: npt.NDArray[np.uint8],
+    *,
+    list_name: str = LIST,
 ) -> None:
+    """Publish a list CSV and its stamp stack together so a lock leaves them paired."""
     # Move the old list aside before publishing stamps so a locked list fails
     # before stamps change, while a locked stamps file restores the old list.
-    list_path = out / LIST
-    backup = out / f".{LIST}.bak"
+    list_path = out / list_name
+    backup = out / f".{list_name}.bak"
     moved = False
     with written(list_path) as list_to:
         top.to_csv(list_to, index=False)
@@ -1032,9 +1098,7 @@ def _write_compact_outputs(
         backup.unlink(missing_ok=True)
 
 
-def main(cfg: Config, argv: list[str]) -> int:
-    """Rank the unflagged compact candidates and cut tiles for the top of the list."""
-    a = _parse_args(argv)
+def _resolve_models(cfg: Config) -> Path | None:
     if not has_bands(cfg):
         need = ", ".join(cfg.settings.compact_bands)
         msg = f"The compact branch needs {need} in the config's bands."
@@ -1045,11 +1109,17 @@ def main(cfg: Config, argv: list[str]) -> int:
     if models and not models.is_file():
         msg = f"The config names artefact models at {models}, but there's none."
         raise SystemExit(msg)
+    return models
+
+
+def main(cfg: Config, argv: list[str]) -> int:
+    """Rank the unflagged compact candidates and cut tiles for the top of the list."""
+    a = _parse_args(argv)
+    models = _resolve_models(cfg)
     t = load(cfg)
     ref = _load_reference(a.reference)
     pool = ranked(t, len(t), s=cfg.settings, ref=ref, use_xd=a.xd)
-    if a.lanes:
-        _write_lanes(cfg, t, ref=ref, use_xd=a.xd)
+    pool = pool.loc[~pool["id"].isin(_known_ids(cfg.out))].reset_index(drop=True)
     if models:
         top, tiles = _screen_artefacts(cfg, pool, models=models, n=a.n)
     else:
@@ -1058,6 +1128,17 @@ def main(cfg: Config, argv: list[str]) -> int:
     top = top.iloc[keep].reset_index(drop=True)
     top = top.assign(rank=range(1, len(top) + 1), tile=range(len(top)))
     tiles = stamps(cfg, top) if tiles is None else tiles[keep]
-    _write_compact_outputs(cfg.out, top, tiles)
+    lane_frames: dict[str, tuple[pd.DataFrame, int]] = {}
+    if a.lanes:
+        lane_frames, lane_tiles = _prepare_lanes(
+            cfg, t, offset=len(top), args=a, ref=ref
+        )
+        if lane_tiles:
+            tiles = np.concatenate([tiles, *lane_tiles], axis=0)
+    # Remove existing lane CSVs before publishing new stamps so a locked lane
+    # file fails while stamps and every list still match.
+    _clear_lanes(cfg.out)
+    write_compact_outputs(cfg.out, top, tiles)
+    _write_lane_csvs(cfg.out, lane_frames)
     print(f"{len(t)} compact candidates, list in {cfg.out / LIST}")
     return 0

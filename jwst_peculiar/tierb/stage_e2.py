@@ -4,30 +4,37 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import tarfile
 from typing import Any, cast
 
 from huggingface_hub import HfApi
 import numpy as np
-from safetensors.torch import load_file
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 import torch
 from torch import nn
 
+from jwst_peculiar.config import written
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     JWSTFoundationBackbone,
+    load_backbone_checkpoint,
 )
-from jwst_peculiar.tierb.cloud import move_packed, scheduled_lr, stream_shards_fifo
+from jwst_peculiar.tierb.cloud import (
+    MAX_NONFINITE_STEPS,
+    file_sha256,
+    git_sha,
+    hf_token_for_repo,
+    move_packed,
+    scheduled_lr,
+    step_grad_finite,
+    stream_shards_fifo,
+)
 from jwst_peculiar.tierb.harmonize import SplitManifest, chord_from_arcsec, sky_xyz
 from jwst_peculiar.tierb.harvest import (
     DEFAULT_BLIND_HOLDOUTS,
@@ -56,8 +63,7 @@ VAL_SOURCE_FRACTION = 0.10
 RECALL_KS = (1, 5, 10)
 # Engine 4 averages its query embeddings over the same 4 rotations.
 NUM_ROTATIONS = 4
-# Engine 1 pretraining heads that no readout layer depends on.
-UNUSED_BACKBONE_PREFIXES = ("decoder.", "jepa_predictor.")
+SHARD_SHUFFLE_SEED = 42
 
 Float32s = np.ndarray[Any, np.dtype[np.float32]]
 Ints = np.ndarray[Any, np.dtype[np.intp]]
@@ -145,6 +151,17 @@ def _iter_tar_spec_records(tar_path: Path) -> list[SpecRecord]:
     return out
 
 
+def _shuffled_shard_urls(manifest_path: Path, split: str) -> list[str]:
+    urls: list[str] = list(
+        json.loads(manifest_path.read_text(encoding="utf-8")).get(split, [])
+    )
+    if len(urls) <= 1:
+        return urls
+    # Shards sort by field name, so a capped read in order would drop whole fields.
+    order = np.random.default_rng(SHARD_SHUFFLE_SEED).permutation(len(urls))
+    return [urls[int(i)] for i in order]
+
+
 def load_nirspec_records(
     manifest_path: Path,
     *,
@@ -153,23 +170,29 @@ def load_nirspec_records(
     max_records: int = 40000,
 ) -> list[SpecRecord]:
     """Load non-blind NIRSpec 1D spectrum records from a tar shard manifest."""
-    urls: list[str] = list(
-        json.loads(manifest_path.read_text(encoding="utf-8")).get(split, [])
-    )
+    urls = _shuffled_shard_urls(manifest_path, split)
     pairs = [(f"{split}_{i:04d}.tar", u) for i, u in enumerate(urls)]
     guard = SplitManifest(list(DEFAULT_BLIND_HOLDOUTS))
     records: list[SpecRecord] = []
     n_locked = 0
+    capped = False
     for tar_path in stream_shards_fifo(pairs, fifo_dir=fifo_dir, max_slots=4):
         for rec in _iter_tar_spec_records(tar_path):
             if _is_blind_record(guard, rec):
                 n_locked += 1
                 continue
-            records.append(rec)
             if len(records) >= max_records:
+                capped = True
                 break
-        if len(records) >= max_records:
+            records.append(rec)
+        if capped:
             break
+    if capped:
+        sys.stderr.write(
+            f"[tierb.stage_e2] reached max_records={max_records} across "
+            f"{len(urls)} shuffled {split} shard(s); remaining spectra skipped\n"
+        )
+        sys.stderr.flush()
     if n_locked > 0:
         sys.stderr.write(f"[tierb.stage_e2] dropped {n_locked} blind-locked spectra\n")
         sys.stderr.flush()
@@ -218,7 +241,7 @@ def _pretrain_step(
     *,
     batch: list[SpecRecord],
     dev: torch.device,
-) -> float:
+) -> float | None:
     log_temp, bias, opt = head
     flux, ivar, lam, res_r = collate_spec_batch(batch, dev)
     opt.zero_grad(set_to_none=True)
@@ -226,10 +249,7 @@ def _pretrain_step(
         z_a = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         z_b = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         loss = ipsw_siglip_loss(z_a, z_b, log_temp=log_temp, bias=bias)
-    loss.backward()  # type: ignore[no-untyped-call]
-    torch.nn.utils.clip_grad_norm_(enc.parameters(), 1.0, error_if_nonfinite=True)
-    opt.step()
-    return float(loss.detach())
+    return step_grad_finite(enc.parameters(), opt, loss, label="e2a")
 
 
 def pretrain_omnispectra(  # noqa: PLR0913 Seed is an optional keyword argument.
@@ -256,7 +276,7 @@ def pretrain_omnispectra(  # noqa: PLR0913 Seed is an optional keyword argument.
         [*enc.parameters(), log_temp, bias], lr=3e-4, weight_decay=0.02
     )
     rng = np.random.default_rng(seed)
-    last_loss = 0.0
+    last_loss, bad_steps = float("nan"), 0
     for step in range(steps):
         lr_val = scheduled_lr(step, steps, 3e-4)
         for grp in opt.param_groups:
@@ -264,12 +284,19 @@ def pretrain_omnispectra(  # noqa: PLR0913 Seed is an optional keyword argument.
         pick = rng.choice(
             len(records), size=min(batch_size, len(records)), replace=False
         )
-        last_loss = _pretrain_step(
+        step_loss = _pretrain_step(
             enc,
             (log_temp, bias, opt),
             batch=[records[int(i)] for i in pick],
             dev=dev,
         )
+        if step_loss is None:
+            bad_steps += 1
+            if bad_steps > MAX_NONFINITE_STEPS:
+                msg = f"OmniSpectra pretraining hit {bad_steps} non-finite steps."
+                raise RuntimeError(msg)
+            continue
+        last_loss, bad_steps = step_loss, 0
         if (step + 1) in {1, steps} or (step + 1) % 100 == 0:
             sys.stdout.write(
                 f"[e2a] step={step + 1}/{steps} loss={last_loss:.4f} lr={lr_val:.2e}\n"
@@ -325,16 +352,27 @@ def match_image_spec_pairs(
         )
     )
     chord = chord_from_arcsec(MATCH_RADIUS_ARCSEC)
-    urls: list[str] = list(
-        json.loads(img_manifest.read_text(encoding="utf-8")).get(split, [])
-    )
+    urls = _shuffled_shard_urls(img_manifest, split)
     pairs = [(f"{split}_{i:04d}.tar", u) for i, u in enumerate(urls)]
     matched: list[tuple[bytes, int]] = []
+    capped = False
     for tar_path in stream_shards_fifo(pairs, fifo_dir=fifo_dir, max_slots=4):
         rem = max_pairs - len(matched)
         if rem <= 0:
+            capped = True
             break
-        matched.extend(_match_tar_members(tar_path, tree, chord=chord, limit=rem))
+        hits = _match_tar_members(tar_path, tree, chord=chord, limit=rem + 1)
+        if len(hits) > rem:
+            matched.extend(hits[:rem])
+            capped = True
+            break
+        matched.extend(hits)
+    if capped:
+        sys.stderr.write(
+            f"[tierb.stage_e2] reached max_pairs={max_pairs} across "
+            f"{len(urls)} shuffled {split} shard(s); remaining matches skipped\n"
+        )
+        sys.stderr.flush()
     return matched
 
 
@@ -411,7 +449,7 @@ def _align_step(
     *,
     frozen: tuple[list[torch.Tensor], torch.Tensor],
     targets: tuple[torch.Tensor, torch.Tensor],
-) -> float:
+) -> float | None:
     log_temp, bias, opt = head
     z_spec, weights = targets
     opt.zero_grad(set_to_none=True)
@@ -423,10 +461,7 @@ def _align_step(
             log_temp=log_temp,
             bias=bias,
         )
-    loss.backward()  # type: ignore[no-untyped-call]
-    torch.nn.utils.clip_grad_norm_(readout.parameters(), 1.0, error_if_nonfinite=True)
-    opt.step()
-    return float(loss.detach())
+    return step_grad_finite(readout.parameters(), opt, loss, label="e2b")
 
 
 def _fit_readout(
@@ -443,7 +478,7 @@ def _fit_readout(
     opt = torch.optim.AdamW(
         [*readout.parameters(), log_temp, bias], lr=ALIGN_LR, weight_decay=0.02
     )
-    last_loss = 0.0
+    last_loss, bad_steps = float("nan"), 0
     for step in range(steps):
         lr_val = scheduled_lr(step, steps, ALIGN_LR)
         for grp in opt.param_groups:
@@ -454,12 +489,19 @@ def _fit_readout(
             for i in pick
         ]
         rows = torch.from_numpy(pick).to(dev)
-        last_loss = _align_step(
+        step_loss = _align_step(
             readout,
             (log_temp, bias, opt),
             frozen=_frozen_layer_tokens(backbone, samples),
             targets=(data.z_spec[rows], data.weights[rows]),
         )
+        if step_loss is None:
+            bad_steps += 1
+            if bad_steps > MAX_NONFINITE_STEPS:
+                msg = f"Readout alignment hit {bad_steps} non-finite steps."
+                raise RuntimeError(msg)
+            continue
+        last_loss, bad_steps = step_loss, 0
         if (step + 1) in {1, steps} or (step + 1) % 100 == 0:
             sys.stdout.write(
                 f"[e2b] step={step + 1}/{steps} batch={len(pick)} "
@@ -581,52 +623,15 @@ def encode_nirspec_gallery(
     )
 
 
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
-
-
-def _git_sha() -> str:
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],  # noqa: S607 The git executable is on PATH.
-            cwd=Path(__file__).parent,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
-    return proc.stdout.strip()
-
-
-def _select_backbone_state(ckpt: dict[str, Any]) -> dict[str, torch.Tensor]:
-    # Engine 1 evaluates and exports its EMA teacher, so the raw student comes last.
-    for key in ("ema_shadow", "ema", "teacher", "student"):
-        state = ckpt.get(key)
-        if isinstance(state, dict):
-            return cast("dict[str, torch.Tensor]", state.get("shadow", state))
-    return ckpt
+_file_sha256 = file_sha256
+_git_sha = git_sha
 
 
 def _load_frozen_backbone(
     preset: str, ckpt_path: Path, dev: torch.device
 ) -> JWSTFoundationBackbone:
     model = JWSTFoundationBackbone(BACKBONE_PRESETS[preset]).to(dev)
-    if ckpt_path.suffix == ".safetensors":
-        state = load_file(str(ckpt_path), device="cpu")
-    else:
-        state = _select_backbone_state(
-            torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        )
-    missing = [
-        key
-        for key in model.load_state_dict(state, strict=False).missing_keys
-        if not key.startswith(UNUSED_BACKBONE_PREFIXES)
-    ]
-    if missing:
-        msg = f"{ckpt_path} lacks {len(missing)} {preset} weights, such as {missing[0]}"
-        raise RuntimeError(msg)
+    load_backbone_checkpoint(model, ckpt_path, preset=preset)
     return model.eval().requires_grad_(requires_grad=False)
 
 
@@ -663,7 +668,7 @@ def _save_and_upload_e2(
     torch.save(payload, ckpt_dst)
     np.savez_compressed(gal_dst, **gallery)
     if hf_repo:
-        api = HfApi(token=os.environ.get("HF_TOKEN"))
+        api = HfApi(token=hf_token_for_repo(hf_repo))
         api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
         for fpath in (ckpt_dst, gal_dst):
             api.upload_file(
@@ -677,7 +682,7 @@ def _save_and_upload_e2(
 def _parse_e2_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.stage_e2")
     p.add_argument(
-        "--backbone-preset", choices=tuple(BACKBONE_PRESETS), default="vit_l_plus"
+        "--backbone-preset", choices=tuple(BACKBONE_PRESETS), default="vit_l_plus_36"
     )
     p.add_argument(
         "--spectral-preset", choices=tuple(SPECTRAL_PRESETS), default="omni_12m"
@@ -710,6 +715,18 @@ def _load_or_pretrain_omni(
         raise FileNotFoundError(msg)
     omni = OmniSpectraEncoder(SPECTRAL_PRESETS[args.spectral_preset]).to(dev)
     raw = torch.load(args.omni_init, map_location="cpu", weights_only=True)
+    if isinstance(raw, dict):
+        saved_preset = raw.get("spectral_preset")
+        if (
+            isinstance(saved_preset, str)
+            and saved_preset
+            and saved_preset != args.spectral_preset
+        ):
+            msg = (
+                f"{args.omni_init} was trained for {saved_preset!r}, "
+                f"not {args.spectral_preset!r}."
+            )
+            raise ValueError(msg)
     omni.load_state_dict(raw.get("omni", raw) if isinstance(raw, dict) else raw)
     return omni, 0.0
 
@@ -735,12 +752,40 @@ def _align_and_build_gallery(
         steps=args.align_steps,
         seed=args.seed,
     )
+    if align_stats["train_sources"] < MIN_CONTRASTIVE_ROWS:
+        msg = (
+            f"Only {int(align_stats['train_sources'])} matched training sources; "
+            f"need at least {MIN_CONTRASTIVE_ROWS} to fit the spectral readout."
+        )
+        raise RuntimeError(msg)
     gallery = _build_gallery(
         omni,
         records,
         encode_image_readouts(backbone, readout, [p[0] for p in pairs]),
     )
     return readout, gallery, align_stats, backbone_sha
+
+
+def _checkpoint_omni(
+    work_dir: Path, omni: OmniSpectraEncoder, *, preset: str, hf_repo: str | None
+) -> None:
+    dst = work_dir / "omni_pretrained.pt"
+    with written(dst) as tmp:
+        torch.save({"spectral_preset": preset, "omni": omni.state_dict()}, tmp)
+    if hf_repo:
+        try:
+            api = HfApi(token=hf_token_for_repo(hf_repo))
+            api.create_repo(
+                repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+            )
+            api.upload_file(
+                path_or_fileobj=str(dst),
+                path_in_repo=dst.name,
+                repo_id=hf_repo,
+                repo_type="model",
+            )
+        except Exception as exc:  # noqa: BLE001 Backup upload is best-effort.
+            sys.stderr.write(f"[e2] omni backup upload failed: {exc!r}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -756,6 +801,10 @@ def main(argv: list[str] | None = None) -> int:
         msg = "No NIRSpec records remain after blind-field lockout."
         raise RuntimeError(msg)
     omni, pre_loss = _load_or_pretrain_omni(args, records, dev)
+    if args.omni_init is None and args.pretrain_steps > 0:
+        _checkpoint_omni(
+            args.work_dir, omni, preset=args.spectral_preset, hf_repo=args.hf_repo
+        )
     readout, gallery, align_stats, backbone_sha = _align_and_build_gallery(
         args, records, omni=omni, dev=dev
     )

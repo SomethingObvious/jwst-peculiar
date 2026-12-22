@@ -27,10 +27,10 @@ MJY_SR_TO_NJY_ARCSEC2 = 23504.4305391
 AB_ZERO_NJY = 3631.0e9
 REF_PIX_ARCSEC = 0.03
 REF_PIX_AREA = REF_PIX_ARCSEC**2
+# This factor turns MJy/sr into nJy per 0.03-arcsec pixel.
+MJY_SR_TO_NJY_PIX = MJY_SR_TO_NJY_ARCSEC2 * REF_PIX_AREA
 CANONICAL_F0 = 10.0
-MJD_EPOCH_ZERO = 60000.0
 MAD_TO_SIGMA = 1.4826
-PSF_GUARD_RATIO = 1.35
 MIN_VALID_WHT = 1e-30
 MIN_VAR_FLOOR = 1e-24
 MAX_FINITE_FLUX = 3.38e38
@@ -44,7 +44,6 @@ BLIND_LOCKOUT_ARCSEC = 60.0
 TRAIN_VAL_BUFFER_ARCSEC = 10.0
 AUTOCORR_HALF = 4
 MIN_SKY_PIX = 32
-MIN_GAIN_PIX = 16
 QUARTILE_DEPTH_RATIO = 4.0
 FP24_MASK = np.uint32(0xFFFFFF00)
 BF16_MASK = np.uint32(0xFFFF0000)
@@ -60,7 +59,6 @@ class BandSpec:
     fwhm_nom_arcsec: float
     native_pix_arcsec: float
     is_miri: bool = False
-    is_medium: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,46 +83,51 @@ class DedupConfig:
 
 
 def _build_band_registry() -> dict[str, BandSpec]:
-    rows: list[tuple[str, float, float, float, float, bool, bool]] = [
-        ("f070w", 0.704, 0.128, 0.029, 0.031, False, False),
-        ("f090w", 0.901, 0.194, 0.033, 0.031, False, False),
-        ("f115w", 1.154, 0.225, 0.040, 0.031, False, False),
-        ("f140m", 1.404, 0.142, 0.048, 0.031, False, True),
-        ("f150w", 1.501, 0.318, 0.050, 0.031, False, False),
-        ("f162m", 1.626, 0.168, 0.055, 0.031, False, True),
-        ("f164n", 1.644, 0.020, 0.056, 0.031, False, True),
-        ("f182m", 1.845, 0.238, 0.062, 0.031, False, True),
-        ("f187n", 1.874, 0.024, 0.064, 0.031, False, True),
-        ("f200w", 1.990, 0.461, 0.066, 0.031, False, False),
-        ("f210m", 2.093, 0.205, 0.071, 0.031, False, True),
-        ("f212n", 2.120, 0.027, 0.072, 0.031, False, True),
-        ("f250m", 2.503, 0.181, 0.085, 0.063, False, True),
-        ("f277w", 2.786, 0.672, 0.092, 0.063, False, False),
-        ("f300m", 2.996, 0.318, 0.100, 0.063, False, True),
-        ("f322w2", 3.247, 1.339, 0.108, 0.063, False, False),
-        ("f335m", 3.365, 0.347, 0.111, 0.063, False, True),
-        ("f356w", 3.563, 0.787, 0.116, 0.063, False, False),
-        ("f360m", 3.621, 0.372, 0.120, 0.063, False, True),
-        ("f410m", 4.092, 0.436, 0.137, 0.063, False, True),
-        ("f430m", 4.280, 0.228, 0.142, 0.063, False, True),
-        ("f444w", 4.421, 1.024, 0.145, 0.063, False, False),
-        ("f460m", 4.624, 0.228, 0.151, 0.063, False, True),
-        ("f480m", 4.834, 0.303, 0.160, 0.063, False, True),
-        ("f560w", 5.635, 1.200, 0.207, 0.110, True, False),
-        ("f770w", 7.639, 1.950, 0.269, 0.110, True, False),
-        ("f1000w", 9.954, 1.800, 0.328, 0.110, True, False),
-        ("f1130w", 11.309, 0.730, 0.375, 0.110, True, True),
-        ("f1280w", 12.810, 2.470, 0.420, 0.110, True, False),
-        ("f1500w", 15.064, 2.920, 0.488, 0.110, True, False),
-        ("f1800w", 17.984, 2.950, 0.591, 0.110, True, False),
-        ("f2100w", 20.795, 4.580, 0.674, 0.110, True, False),
-        ("f2550w", 25.365, 3.670, 0.803, 0.110, True, False),
-        ("f2550wr", 25.365, 3.670, 0.803, 0.110, True, False),
+    rows: list[tuple[str, float, float, float, float, bool]] = [
+        ("f070w", 0.704, 0.128, 0.029, 0.031, False),
+        ("f090w", 0.901, 0.194, 0.033, 0.031, False),
+        ("f115w", 1.154, 0.225, 0.040, 0.031, False),
+        ("f140m", 1.404, 0.142, 0.048, 0.031, False),
+        ("f150w", 1.501, 0.318, 0.050, 0.031, False),
+        ("f162m", 1.626, 0.168, 0.055, 0.031, False),
+        ("f164n", 1.644, 0.020, 0.056, 0.031, False),
+        ("f182m", 1.845, 0.238, 0.062, 0.031, False),
+        ("f187n", 1.874, 0.024, 0.064, 0.031, False),
+        ("f200w", 1.990, 0.461, 0.066, 0.031, False),
+        ("f210m", 2.093, 0.205, 0.071, 0.031, False),
+        ("f212n", 2.120, 0.027, 0.072, 0.031, False),
+        ("f250m", 2.503, 0.181, 0.085, 0.063, False),
+        ("f277w", 2.786, 0.672, 0.092, 0.063, False),
+        ("f300m", 2.996, 0.318, 0.100, 0.063, False),
+        ("f322w2", 3.247, 1.339, 0.108, 0.063, False),
+        ("f335m", 3.365, 0.347, 0.111, 0.063, False),
+        ("f356w", 3.563, 0.787, 0.116, 0.063, False),
+        ("f360m", 3.621, 0.372, 0.120, 0.063, False),
+        ("f410m", 4.092, 0.436, 0.137, 0.063, False),
+        ("f430m", 4.280, 0.228, 0.142, 0.063, False),
+        ("f444w", 4.421, 1.024, 0.145, 0.063, False),
+        ("f460m", 4.624, 0.228, 0.151, 0.063, False),
+        ("f480m", 4.834, 0.303, 0.160, 0.063, False),
+        ("f560w", 5.635, 1.200, 0.207, 0.110, True),
+        ("f770w", 7.639, 1.950, 0.269, 0.110, True),
+        ("f1000w", 9.954, 1.800, 0.328, 0.110, True),
+        ("f1130w", 11.309, 0.730, 0.375, 0.110, True),
+        ("f1280w", 12.810, 2.470, 0.420, 0.110, True),
+        ("f1500w", 15.064, 2.920, 0.488, 0.110, True),
+        ("f1800w", 17.984, 2.950, 0.591, 0.110, True),
+        ("f2100w", 20.795, 4.580, 0.674, 0.110, True),
+        ("f2550w", 25.365, 3.670, 0.803, 0.110, True),
+        ("f2550wr", 25.365, 3.670, 0.803, 0.110, True),
     ]
     return {r[0]: BandSpec(*r) for r in rows}
 
 
 BAND_REGISTRY: dict[str, BandSpec] = _build_band_registry()
+
+
+def log_depth(sigma_njy: float) -> float:
+    """Return the `m_opt[4]` log depth for a sky sigma in nJy per pixel."""
+    return float(np.clip(math.log(max(sigma_njy, 1e-12) / CANONICAL_F0), -6.0, 6.0))
 
 
 def band_optical_meta(
@@ -138,33 +141,16 @@ def band_optical_meta(
     """Return the 6D optical metadata vector `m_opt` for Engine 1 DOFA."""
     spec = BAND_REGISTRY[band_name.lower()]
     fwhm = spec.fwhm_nom_arcsec if fwhm_emp_arcsec is None else fwhm_emp_arcsec
-    sig_ratio = math.log(max(sigma_med, 1e-12) / CANONICAL_F0)
     return np.array(
         [
             math.log(spec.lam_um / 2.0),
             math.log(spec.dlam_um / spec.lam_um),
             math.log(max(fwhm / max(pix_arcsec, 1e-6), 1e-3)),
             math.log(max(pix_arcsec, 1e-6) / REF_PIX_ARCSEC),
-            float(np.clip(sig_ratio, -6.0, 6.0)),
+            log_depth(sigma_med),
             1.0 if is_wide else 0.0,
         ],
         dtype=np.float32,
-    )
-
-
-def native_density_weight(band_name: str, scale_pix_arcsec: float) -> float:
-    """Return native-pixel density weight rho_{c,s} to avoid upsampled overweighting."""
-    spec = BAND_REGISTRY[band_name.lower()]
-    return min(1.0, (scale_pix_arcsec / spec.native_pix_arcsec) ** 2)
-
-
-def check_psf_guard(fwhm_emp_arcsec: float, band_name: str) -> bool:
-    """Return True if and only if the empirical PSF FWHM is within 1.35x nominal."""
-    spec = BAND_REGISTRY[band_name.lower()]
-    return bool(
-        np.isfinite(fwhm_emp_arcsec)
-        and fwhm_emp_arcsec > 0.0
-        and fwhm_emp_arcsec <= PSF_GUARD_RATIO * spec.fwhm_nom_arcsec
     )
 
 
@@ -607,62 +593,20 @@ def calibrate_sky_noise(
     )
 
 
-def _robust_half_slope(x: Floats, y: Floats) -> float:
-    order = np.argsort(x)
-    xs, ys = x[order], y[order]
-    half = len(xs) // 2
-    dx = xs[-half:] - xs[:half]
-    dy = ys[-half:] - ys[:half]
-    pos = dx > 1e-12  # noqa: PLR2004 This threshold sets the minimum leverage delta.
-    return float(np.median(dy[pos] / dx[pos])) if pos.any() else 0.0
-
-
-def estimate_effective_gain(
-    flux: npt.NDArray[np.floating[Any]],
-    err: npt.NDArray[np.floating[Any]],
-    wht_cal: npt.NDArray[np.floating[Any]],
-) -> float:
-    """Estimate effective gain from the robust slope of ERR^2*W_cal on flux*W_cal."""
-    f_arr = np.asarray(flux, dtype=np.float64)
-    e_arr = np.asarray(err, dtype=np.float64)
-    w_arr = np.asarray(wht_cal, dtype=np.float64)
-    ok = (
-        np.isfinite(f_arr)
-        & np.isfinite(e_arr)
-        & np.isfinite(w_arr)
-        & (w_arr > 0.0)
-        & (e_arr > 0.0)
-    )
-    if int(ok.sum()) < MIN_GAIN_PIX:
-        return math.inf
-    f_ok, e_ok, w_ok = f_arr[ok], e_arr[ok], w_arr[ok]
-    bright = f_ok > 5.0 / np.sqrt(np.maximum(w_ok, MIN_VALID_WHT))
-    if int(bright.sum()) < MIN_GAIN_PIX:
-        return math.inf
-    slope = _robust_half_slope(
-        f_ok[bright] * w_ok[bright], (e_ok[bright] ** 2) * w_ok[bright]
-    )
-    return 1.0 / slope if np.isfinite(slope) and slope > 0.0 else math.inf
-
-
 def total_pixel_variance(
     flux_hat: npt.NDArray[np.floating[Any]],
     wht_cal: npt.NDArray[np.floating[Any]],
     *,
-    g_eff: float = math.inf,
     alpha_sys: float = DEFAULT_ALPHA_SYS,
 ) -> Float32s:
-    """Return total physical variance W_cal^-1 + max(f, 0)/g_eff + alpha_sys^2 f^2."""
+    """Return total physical variance W_cal^-1 + alpha_sys^2 f^2."""
     f_arr = np.asarray(flux_hat, dtype=np.float64)
     w_arr = np.asarray(wht_cal, dtype=np.float64)
     valid = np.isfinite(f_arr) & np.isfinite(w_arr) & (w_arr > 0.0)
     safe_f = np.where(valid, f_arr, 0.0)
     sky_var = np.where(valid, 1.0 / np.maximum(w_arr, MIN_VALID_WHT), 0.0)
-    pois = (
-        np.maximum(safe_f, 0.0) / g_eff if np.isfinite(g_eff) and g_eff > 0.0 else 0.0
-    )
     sys_var = (alpha_sys * safe_f) ** 2
-    return np.asarray(np.where(valid, sky_var + pois + sys_var, 0.0), dtype=np.float32)
+    return np.asarray(np.where(valid, sky_var + sys_var, 0.0), dtype=np.float32)
 
 
 def pack_sanitized_pair(

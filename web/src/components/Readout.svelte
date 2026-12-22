@@ -65,8 +65,8 @@
     const px = Math.floor(probe.ix);
     const py = Math.floor(probe.iy);
     if (tile.compact) {
-      // A compact image packs four panels 2x2, so a single-frame WCS would sit on
-      // the seam.
+      // A compact tile or band sheet packs multiple panels, so a single-frame WCS
+      // would sit on the seam.
       return {
         px,
         py,
@@ -91,9 +91,38 @@
 
   const probeAside = $derived.by(() => {
     if (tile.compact) {
-      return '4-panel tile';
+      return tile.panels ? 'band sheet' : '4-panel tile';
     }
     return probe?.live ? undefined : 'pointer off plate';
+  });
+
+  const sedX = (um: number) => 8 + (Math.log(um / 0.7) / Math.log(4.84 / 0.7)) * 294;
+  const sed = $derived.by(() => {
+    if (!tile.sed?.length) {
+      return null;
+    }
+    const errs = tile.sed
+      .map(([, , e]) => e)
+      .filter((e) => e > 0)
+      .sort((a, b) => a - b);
+    const typErr = errs[Math.floor(errs.length / 2)] ?? 0;
+    const cap = typErr > 0 ? 2 * typErr : Infinity;
+    const hi = Math.max(0, ...tile.sed.map(([, f, e]) => f + Math.min(e, cap)));
+    const lo = Math.min(0, ...tile.sed.map(([, f, e]) => f - Math.min(e, cap)));
+    const y = (v: number) => 104 - ((v - lo) / (hi - lo || 1)) * 98;
+    const clampY = (v: number) => Math.max(2, Math.min(106, y(v)));
+    const pts = tile.sed.map(([um, f, e]) => ({
+      x: sedX(um),
+      y: clampY(f),
+      top: clampY(f + e),
+      end: clampY(f - e),
+      label: `${um.toFixed(2)} µm: ${f.toPrecision(3)} ± ${e.toPrecision(3)}`,
+    }));
+    return {
+      zero: clampY(0),
+      pts,
+      summary: `Flux by wavelength: ${pts.map((p) => p.label).join('; ')}`,
+    };
   });
 
   const arcsec = $derived((mosaic?.pixel_scale_arcsec ?? 0) * tile.size);
@@ -233,7 +262,8 @@
   </h2>
 {/snippet}
 
-<aside class="readout" aria-label="Readout">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<aside class="readout" aria-label="Readout" tabindex="0">
   {#if tile.description}
     <section class="block">
       {@render head('Description')}
@@ -295,6 +325,23 @@
             {tile.score.toFixed(4)}
           </b>{/if}
       </dd>
+      {#if tile.artefact !== undefined}
+        <dt>Artefact</dt>
+        <dd class="num">
+          <b>{tile.artefact.toFixed(2)}</b>
+          <span class="dim">
+            {#if tile.flagged}quarantined{:else if tile.artefact >= 0.7}high, but still
+              ranked{:else}of 1{/if}
+          </span>
+        </dd>
+      {/if}
+      {#if tile.z_phot !== undefined}
+        <dt>Photo-z</dt>
+        <dd class="num">
+          <b>{tile.z_phot.toFixed(2)}</b>
+          <span class="dim">nearest catalogue match</span>
+        </dd>
+      {/if}
       <dt>Field</dt>
       <dd class="name mosaic" title={tile.mosaic}>{tile.mosaic}</dd>
       <dt>Centre</dt>
@@ -318,6 +365,50 @@
       </dd>
     </dl>
   </section>
+
+  {#if tile.axes}
+    <section class="block">
+      {@render head('Why It Ranks', '−log10 p')}
+      <dl class="facts">
+        {#each Object.entries(tile.axes).sort((a, b) => b[1] - a[1]) as [name, v] (name)}
+          <dt>{name.replace(/_/gu, ' ')}</dt>
+          <dd class="num axis">
+            {v.toFixed(1)}<i style:width="{Math.min(100, v * 10)}%"></i>
+          </dd>
+        {/each}
+      </dl>
+      <p class="quiet">
+        {#if tile.panels}
+          Each value is the largest of several tests within this run, so a 3 is more
+          common than one in a thousand.
+        {:else}
+          A 3 is about one object in a thousand on that test within this run.
+        {/if}
+        The values are not corrected for the number of tests, and the score is not a probability.
+      </p>
+    </section>
+  {/if}
+
+  {#if sed}
+    <section class="block">
+      {@render head('SED Shape', `${String(sed.pts.length)} bands`)}
+      <svg class="sed" viewBox="0 0 310 120" role="img" aria-label={sed.summary}>
+        <line class="zero" x1="0" x2="310" y1={sed.zero} y2={sed.zero} />
+        {#each sed.pts as p, i (i)}
+          <g>
+            <title>{p.label}</title>
+            <line x1={p.x} x2={p.x} y1={p.top} y2={p.end} />
+            <circle cx={p.x} cy={p.y} r="2.5" />
+          </g>
+        {/each}
+        {#each [1, 2, 4] as um (um)}<text x={sedX(um)} y="118">{um} µm</text>{/each}
+      </svg>
+      <p class="quiet">
+        This is flux density at the centre in a matched 0.165&Prime; beam, so it shows
+        the shape of the SED and not the total flux.
+      </p>
+    </section>
+  {/if}
 
   <section class="block">
     {@render head(
@@ -521,6 +612,29 @@
   .mosaic {
     font-size: 13.5px;
     overflow-wrap: anywhere;
+  }
+  .axis {
+    display: grid;
+    grid-template-columns: 34px 1fr;
+    align-items: center;
+  }
+  .axis i {
+    height: 3px;
+    background: var(--bar);
+  }
+  .sed line {
+    stroke: var(--anno);
+  }
+  .sed .zero {
+    stroke: var(--rule-strong);
+  }
+  .sed circle {
+    fill: var(--anno);
+  }
+  .sed text {
+    fill: var(--chalk-3);
+    font-size: 9px;
+    text-anchor: middle;
   }
   .quiet {
     margin: 0;

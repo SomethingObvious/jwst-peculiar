@@ -16,6 +16,7 @@ from jwst_peculiar.config import (
     BYTES_PER_PIXEL,
     HUB,
     memory_size,
+    split_tile,
     tile_side,
     to_mjy_sr,
 )
@@ -120,6 +121,21 @@ def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
     print(f"{said}, cut needs about {px * BYTES_PER_PIXEL / 1e9:.1f} GB")
     problems = _fits_memory(cfg, biggest, px * BYTES_PER_PIXEL)
     _units(cfg, biggest)
+    if cfg.gaia is not False and not cfg.roll:
+        mosaics = sorted({split_tile(n)[0] for n in have})
+        no_roll = [
+            n
+            for n in mosaics
+            if "PA_V3" not in fits.getheader(cfg.band_path(n, cfg.ref_band()), cfg.hdu)
+        ]
+        if no_roll:
+            shown = ", ".join(no_roll[:5])
+            extra = f" (+{len(no_roll) - 5} more)" if len(no_roll) > 5 else ""  # noqa: PLR2004 preview cap
+            print(
+                f"note: {shown}{extra} lack PA_V3 and no roll: is set, so Gaia "
+                "spike masking is off (halos stay masked; set roll: [angle, ...] "
+                "and re-cut with --redo to mask spikes)"
+            )
     need = sum(sizes.values()) * DISK_PER_PIXEL / 1e9
     try:
         cfg.out.mkdir(parents=True, exist_ok=True)

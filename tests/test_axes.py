@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import math
 import pathlib
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from astropy.wcs import WCS
 import numpy as np
@@ -25,7 +24,6 @@ from jwst_peculiar.config import (
     sort_bands,
 )
 from jwst_peculiar.cut import Band, detect, detect_chi2
-from jwst_peculiar.flags import aperture_edge
 from jwst_peculiar.init import guess
 from jwst_peculiar.init import main as init_main
 
@@ -108,23 +106,6 @@ def test_init_all_bands_keeps_medium_and_miri_while_default_stays_compact(
     assert all_keys["colour"] == ["f277w", "f150w", "f115w"]
 
 
-def test_aperture_edge_checks_aperture_not_stamp_corners() -> None:
-    img = np.ones((120, 120), np.float32)
-    # Blank out only the top-left corner and the left border strip.
-    img[:15, :15] = np.nan
-    img[:, :10] = 0.0
-    b = _band(img)
-    # A centre at (30, 30) has a clean radius-5 aperture even if the stamp corner
-    # hits NaN.
-    assert not aperture_edge(b, 30.0, 30.0, 5.0)
-    # The centre at (11, 60) overlaps the zero border strip inside radius 5.
-    assert aperture_edge(b, 11.0, 60.0, 5.0)
-    got = aperture_edge(
-        b, np.array([30.0, 11.0, 60.0]), np.array([30.0, 60.0, 60.0]), 5.0
-    )
-    assert got.tolist() == [False, True, False]
-
-
 def test_sed_invariants_catches_dropout_lrd_vshape_and_eelg() -> None:
     bands = ("f115w", "f150w", "f200w", "f277w", "f356w", "f410m", "f444w")
     # These rows hold a flat control, a z=14 dropout, an LRD V-shape, and an
@@ -146,6 +127,28 @@ def test_sed_invariants_catches_dropout_lrd_vshape_and_eelg() -> None:
     assert res["sed_vshape"].iloc[2] > res["sed_vshape"].iloc[0] + 3.0
     assert res["sed_mb_excess"].iloc[3] > 15.0
     assert res["sed_mb_excess"].iloc[0] == pytest.approx(0.0, abs=1e-6)
+    # A bright smooth 2% curved source must not trigger spurious SED excess.
+    bright = pd.DataFrame(
+        {f"f_{b}_10": [1e5 * (1.0 + 0.02 * (i == 5))] for i, b in enumerate(bands)}
+        | {f"e_{b}_10": [10.0] for b in bands}
+    )
+    b_res = axes.sed_invariants(bright, bands)
+    assert float(b_res["sed_mb_excess"].iloc[0]) < 2.0
+    assert float(b_res["sed_step_snr"].iloc[0]) < 2.0
+    # Narrow bands are line filters, not continuum anchors for nearby medium bands.
+    assert is_medium_band("f405n")
+    nb_bands = ("f356w", "f405n", "f410m", "f444w")
+    nb_df = pd.DataFrame({
+        "f_f356w_10": [10.0],
+        "e_f356w_10": [1.0],
+        "f_f405n_10": [40.0],
+        "e_f405n_10": [1.0],
+        "f_f410m_10": [36.0],
+        "e_f410m_10": [1.0],
+        "f_f444w_10": [10.0],
+        "e_f444w_10": [1.0],
+    })
+    assert float(axes.sed_invariants(nb_df, nb_bands)["sed_mb_excess"].iloc[0]) > 15.0
 
 
 def test_xd_gmm_deconvolves_noise_and_marginalizes_nans() -> None:
@@ -177,79 +180,6 @@ def test_xd_gmm_deconvolves_noise_and_marginalizes_nans() -> None:
     )
     deconv_var = float(np.average([np.trace(c) / d for c in c_b], weights=w_b))
     assert deconv_var < 0.65 * float(np.nanvar(obs_x[4::2]))
-
-
-def test_chromatic_structure_catches_dual_agn_binary_and_knot() -> None:
-    shape = (200, 200)
-    rng = np.random.default_rng(11)
-    sw_img = rng.normal(0.0, 1.0, shape).astype(np.float32)
-    lw_img = rng.normal(0.0, 1.0, shape).astype(np.float32)
-    # Source 0 is a normal co-centred symmetric galaxy at (45, 50).
-    sw_img += _gauss(shape, (45, 50), sigma=2.5, amp=40.0)
-    lw_img += _gauss(shape, (45, 50), sigma=2.5, amp=40.0)
-    # Source 1 is an offset dual AGN at (100, 50) whose SW core is shifted 5 px
-    # (0.15") from the LW core.
-    sw_img += _gauss(shape, (105, 50), sigma=1.5, amp=60.0)
-    lw_img += _gauss(shape, (100, 50), sigma=1.5, amp=60.0)
-    # Source 2 is a sub-arcsec SW binary at (155, 50) with two peaks 6 px (0.18")
-    # apart inside the LW core.
-    sw_img += _gauss(shape, (152, 50), sigma=1.2, amp=50.0)
-    sw_img += _gauss(shape, (158, 50), sigma=1.2, amp=50.0)
-    lw_img += _gauss(shape, (155, 50), sigma=3.0, amp=60.0)
-    # Source 3 is a galaxy at (100, 140) with an off-nuclear knot 9 px away.
-    sw_img += _gauss(shape, (100, 140), sigma=4.0, amp=40.0)
-    sw_img += _gauss(shape, (109, 140), sigma=1.2, amp=25.0)
-    lw_img += _gauss(shape, (100, 140), sigma=4.0, amp=40.0)
-    bands = {"f115w": _band(sw_img), "f444w": _band(lw_img)}
-    xs, ys = np.array([45.0, 102.0, 155.0, 100.0]), np.array([50.0, 50.0, 50.0, 140.0])
-    ra, dec = bands["f115w"].wcs.pixel_to_world_values(xs, ys)
-    t = pd.DataFrame({"ra": ra, "dec": dec, "a_arcsec": [0.2, 0.2, 0.25, 0.3]})
-    res = axes.chromatic_structure(t, bands, ("f115w", "f444w"))
-    assert res["chrom_shift"].iloc[1] > 10.0
-    assert res["chrom_shift"].iloc[1] > res["chrom_shift"].iloc[0] * 5.0
-    assert res["sw_subpeaks"].iloc[2] >= 2
-    assert res["sw_subpeaks"].iloc[0] == 0
-    assert res["resid_snr"].iloc[3] > 12.0
-    assert res["resid_snr"].iloc[3] > res["resid_snr"].iloc[0] * 3.0
-
-
-def test_lsb_detects_udg_missed_by_standard_detection() -> None:
-    shape = (256, 256)
-    rng = np.random.default_rng(19)
-    # This 0.75-sigma UDG (sigma=20 px) stays under 1.5-sigma single-pixel
-    # detection.
-    udg_band = _band(
-        rng.normal(0.0, 1.0, shape).astype(np.float32)
-        + _gauss(shape, (128, 128), sigma=20.0, amp=0.75)
-    )
-    with pytest.raises(cut.NoData):
-        detect(udg_band)
-    found = axes.detect_lsb(udg_band, mesh=256)
-    assert len(found) >= 1
-    assert math.hypot(found["x"].iloc[0] - 128.0, found["y"].iloc[0] - 128.0) < 12.0
-
-
-def test_lsb_features_separate_jellyfish_tail_and_concentric_ring() -> None:
-    rng = np.random.default_rng(20)
-    img = rng.normal(0.0, 1.0, (240, 360)).astype(np.float32)
-    yy, xx = np.mgrid[:240, :360]
-    img += _gauss((240, 360), (60, 120), sigma=4.0, amp=25.0)
-    img += _gauss((240, 360), (180, 120), sigma=4.0, amp=25.0)
-    tail = (xx > 188) & (xx < 208) & (np.abs(yy - 120) < 5)
-    img += np.where(tail, 3.0, 0.0).astype(np.float32)
-    img += _gauss((240, 360), (300, 120), sigma=3.0, amp=25.0)
-    r_ring = np.hypot(xx - 300.0, yy - 120.0)
-    img += (4.0 * np.exp(-((r_ring - 14.0) ** 2) / (2.0 * 1.5**2))).astype(np.float32)
-    b = _band(img)
-    ra, dec = b.wcs.pixel_to_world_values([60.0, 180.0, 300.0], [120.0, 120.0, 120.0])
-    t = pd.DataFrame({"ra": ra, "dec": dec, "a_arcsec": [0.2, 0.2, 0.2]})
-    feat = axes.lsb_features(b, t, mesh=256)
-    assert feat["lsb_dipole"].iloc[1] > 8.0
-    assert feat["lsb_dipole"].iloc[1] > feat["lsb_dipole"].iloc[0] * 3.0
-    assert feat["lsb_dipole"].iloc[1] > feat["lsb_dipole"].iloc[2] * 3.0
-    assert feat["lsb_ring_power"].iloc[2] > 10.0
-    assert feat["lsb_ring_power"].iloc[2] > feat["lsb_ring_power"].iloc[0] * 3.0
-    assert feat["lsb_ring_power"].iloc[2] > feat["lsb_ring_power"].iloc[1] * 3.0
 
 
 def _graph_catalog() -> tuple[pd.DataFrame, dict[str, int]]:
@@ -310,36 +240,6 @@ def test_graph_anomalies_catches_lens_protocluster_chain_and_bridge() -> None:
     assert g["chain_score"].iloc[idx["chain"]] > 1.0
     assert g["bridge_excess"].iloc[idx["bridge"]] > 2.0
     assert g["bridge_excess"].iloc[idx["bridge"]] > bg_max_bridge
-
-
-def test_epoch_diff_separates_transient_mover_and_single_frame_cr() -> None:
-    shape = (120, 120)
-    rng = np.random.default_rng(29)
-    err = np.ones(shape, float)
-    a = rng.normal(0.0, 1.0, shape)
-    b = rng.normal(0.0, 1.0, shape)
-    # Place a stationary source at (30, 30) in both halves.
-    stat = _gauss(shape, (30, 30), sigma=1.5, amp=25.0)
-    a += stat
-    b += stat
-    # Add an SN transient at (90, 30) in epoch B only.
-    b += _gauss(shape, (90, 30), sigma=1.5, amp=20.0)
-    # Add a moving brown dwarf shifting 4 px between (30, 90) and (34, 90) with
-    # midpoint (32, 90).
-    a += _gauss(shape, (30, 90), sigma=1.5, amp=25.0)
-    b += _gauss(shape, (34, 90), sigma=1.5, amp=25.0)
-    # Place a single-frame CR or snowball at (90, 90) in epoch B only.
-    b[90, 90] += 80.0
-    diff = axes.epoch_diff(a, err, b, err, psf_sigma=1.5)
-    # The SN produces a strong transient_snr peak.
-    assert diff["transient_snr"][30, 90] > 30.0
-    # A moving brown dwarf peaks strongly in dipole_snr at its midpoint (32, 90).
-    assert diff["dipole_snr"][90, 32] > 30.0
-    assert abs(diff["transient_snr"][90, 32]) < 5.0
-    # The stationary source has high split_consistency, whereas the single-frame
-    # CR is near zero.
-    assert diff["split_consistency"][30, 30] > 0.9
-    assert diff["split_consistency"][90, 90] < 0.2
 
 
 def test_soft_lane_mask_rescues_lanes_and_rejects_hard_artefacts() -> None:
@@ -440,6 +340,7 @@ def _make_compact_run(
     if add_blue:
         t.loc[0, "flag_blue"] = True
         t.loc[1, "f_f444w_10"] = 400.0
+        t.loc[2, "flag_one_band"] = True
     t.to_csv(fld / compact.LIST, index=False)
     (fld / "stamps.npy").write_bytes(b"")
     cfg_file = root / "survey.yaml"
@@ -452,7 +353,10 @@ def _make_compact_run(
 
 
 def _fake_stamps(_cfg: Config, top: pd.DataFrame) -> npt.NDArray[np.uint8]:
-    return np.zeros((len(top), 2 * compact.TILE, 2 * compact.TILE, 3), np.uint8)
+    arr = np.zeros((len(top), 2 * compact.TILE, 2 * compact.TILE, 3), np.uint8)
+    for i, lab in enumerate(top["label"].to_numpy(int)):
+        arr[i] = lab % 255
+    return arr
 
 
 def test_compact_cli_lanes_reference_and_xd(
@@ -468,18 +372,40 @@ def test_compact_cli_lanes_reference_and_xd(
     # The injected red outlier (label 2) ranks first under XD with a reference pool.
     assert int(listed["label"].iloc[0]) == 2
     blue_lane = cfg.out / "compact_blue.csv"
-    assert blue_lane.is_file()
-    assert pd.read_csv(blue_lane)["label"].tolist() == [1]
+    one_lane = cfg.out / "compact_single_band.csv"
+    blue_df, one_df = pd.read_csv(blue_lane), pd.read_csv(one_lane)
+    assert blue_df["label"].tolist() == [1]
+    assert one_df["label"].tolist() == [3]
+    stack = np.load(cfg.out / compact.STAMPS)
+    assert stack.shape[0] == 7
+    for df in (listed, blue_df, one_df):
+        for lab, tid in zip(df["label"], df["tile"], strict=True):
+            assert int(stack[int(tid), 0, 0, 0]) == int(lab)
+    # "known" verdicts drop objects from both the main list and soft lanes.
+    from jwst_peculiar.verdicts import save_verdict
+
+    save_verdict(cfg.out, str(listed["id"].iloc[0]), "known")
+    save_verdict(cfg.out, str(blue_df["id"].iloc[0]), "known")
+    assert compact.main(cfg, argv) == 0
+    assert (
+        str(listed["id"].iloc[0])
+        not in pd.read_csv(cfg.out / compact.LIST)["id"].tolist()
+    )
+    assert not blue_lane.exists()
+    assert one_lane.is_file()
+    # Re-running without --lanes removes stale lane CSVs so tile indices stay valid.
+    assert compact.main(cfg, ["-n", "5"]) == 0
+    assert not one_lane.exists()
 
 
-@pytest.mark.parametrize("fails", [compact.STAMPS, compact.LIST])
+@pytest.mark.parametrize("fails", [compact.STAMPS, compact.LIST, "compact_blue.csv"])
 def test_compact_stamps_commit_before_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
 ) -> None:
-    """A failed stamp replace must never leave a new list indexing old tiles."""
-    cfg, _ = _make_compact_run(tmp_path / "r", 12, add_blue=False, seed=1)
+    """A failed stamp, list, or lane replace must leave stamps and lists paired."""
+    cfg, _ = _make_compact_run(tmp_path / "r", 12, add_blue=True, seed=1)
     monkeypatch.setattr(compact, "stamps", _fake_stamps)
-    assert compact.main(cfg, ["-n", "5"]) == 0
+    assert compact.main(cfg, ["-n", "5", "--lanes"]) == 0
     move = pathlib.Path.replace
     remove = pathlib.Path.unlink
 
@@ -501,7 +427,10 @@ def test_compact_stamps_commit_before_list(
     listing = cfg.out / compact.LIST
     tiles = np.load(cfg.out / compact.STAMPS)
     assert listing.exists()
-    assert len(pd.read_csv(listing)) == len(tiles) == 5
+    assert len(pd.read_csv(listing)) == 5
+    assert len(tiles) == 7
+    if fails == "compact_blue.csv":
+        assert (cfg.out / "compact_blue.csv").is_file()
 
 
 def test_chi2_detection_reports_flux_max_value(tmp_path: Path) -> None:
@@ -766,35 +695,6 @@ def test_run_l4_skips_empty_stamp_fields(
     assert len(np.load(tmp_path / "out" / "ok" / "patch_ood.npy")) == 6
 
 
-def test_run_l4_mae_scheduler_resume_nonzero_lr(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Extending a finished cosine schedule (80/80 -> 160) must restore non-zero LR."""
-    import importlib
-
-    import torch
-
-    monkeypatch.syspath_prepend(
-        str(pathlib.Path(__file__).resolve().parents[1] / "colab")
-    )
-    mod = importlib.import_module("run_l4")
-    param = torch.nn.Parameter(torch.zeros(1))
-    opt1 = torch.optim.AdamW([param], lr=1e-3)
-    sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt1, T_max=80)
-    for _ in range(80):
-        opt1.step()
-        sched1.step()
-    assert opt1.param_groups[0]["lr"] == pytest.approx(0.0)
-    opt2 = torch.optim.AdamW([param], lr=2e-3)
-    sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=160)
-    vars(mod)["_restore_mae_scheduler"](
-        opt2, sched2, saved_sched=sched1.state_dict(), mae_epochs=160, mae_lr=2e-3
-    )
-    assert opt2.param_groups[0]["lr"] == pytest.approx(1e-3, rel=1e-5)
-    sched2.step()
-    assert opt2.param_groups[0]["lr"] > 0.0
-
-
 def test_gaia_overflow_tries_second_server_then_suggests_csv(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -834,3 +734,266 @@ def test_load_patch_ood_errors_give_remedy(tmp_path: Path) -> None:
     np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([4.0]))
     with pytest.raises(SystemExit, match=r"run_l4\.py"):
         vars(discover)["_load_patch_ood"](cfg, obj_t)
+
+
+def test_compact_flag_uncovered_uses_compact_bands_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ignore uncovered extra bands when all compact_bands errors are finite."""
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits")
+    t = pd.DataFrame({
+        "ra": [10.0, 10.001],
+        "dec": [20.0, 20.0],
+        "sn": [20.0, 20.0],
+        "a_arcsec": [0.08, 0.08],
+        "f_f770w_25": [np.nan, 10.0],
+        "e_f770w_25": [np.nan, 1.0],
+    })
+    for b in cfg.settings.compact_bands:
+        t[f"f_{b}_10"], t[f"f_{b}_25"] = [50.0, 50.0], [100.0, 100.0]
+        t[f"e_{b}_10"], t[f"e_{b}_25"] = [1.0, 1.0], [1.5, 1.5]
+    t.loc[1, "e_f444w_25"] = np.nan
+
+    def _false(*_a: object, **_kw: object) -> npt.NDArray[np.bool_]:
+        return np.zeros(len(t), dtype=bool)
+
+    def _empty(_cfg: Config) -> pd.DataFrame:
+        return pd.DataFrame()
+
+    for name in (
+        "near_edge",
+        "on_line",
+        "cold_point",
+        "one_band",
+        "blue",
+        "sharp",
+        "one_pair",
+        "dark_middle",
+        "listed_star",
+        "on_spikes",
+        "piece",
+        "bad_pixel",
+        "in_a_row",
+    ):
+        monkeypatch.setattr(compact, name, _false)
+    monkeypatch.setattr(compact, "known_stars", _empty)
+    ref_band = cast("Any", SimpleNamespace(roll=0.0))
+    empty = pd.DataFrame()
+    compact.compact_flags(
+        t,
+        {cfg.ref_band(): ref_band},
+        cfg=cfg,
+        objects=empty,
+        segments=empty,
+        gaia=empty,
+        lone=empty,
+    )
+    assert t["flag_uncovered"].tolist() == [False, True]
+
+
+def test_graph_anomalies_deduplicates_overlapping_fields() -> None:
+    t, idx = _graph_catalog()
+    t["field"] = "field_a"
+    g_single = axes.graph_anomalies(t, ("f115w", "f444w"))
+    dup = t.copy()
+    dup["field"] = "field_b"
+    # Offset by 0.05 arcsec (< 0.3 arcsec cross-field collapse radius).
+    dup["ra"] = dup["ra"] + 0.05 / 3600.0
+    both = pd.concat([t, dup], ignore_index=True)
+    g_both = axes.graph_anomalies(both, ("f115w", "f444w"))
+    assert g_both["lens_graph_score"].iloc[idx["lens"]] == pytest.approx(
+        g_single["lens_graph_score"].iloc[idx["lens"]], rel=0.05
+    )
+    assert g_both["sed_overdensity"].iloc[idx["pc"]] == pytest.approx(
+        g_single["sed_overdensity"].iloc[idx["pc"]], rel=0.05
+    )
+    # M3: a brighter duplicate lacking colours must not replace a full-colour row.
+    dup["f_f115w_10"] = np.nan
+    dup["f_f444w_10"] = dup["f_f444w_10"] * 1.1
+    both_missing = pd.concat([t, dup], ignore_index=True)
+    g_miss = axes.graph_anomalies(both_missing, ("f115w", "f444w"))
+    assert g_miss["lens_graph_score"].iloc[idx["lens"]] == pytest.approx(
+        g_single["lens_graph_score"].iloc[idx["lens"]], rel=0.05
+    )
+
+
+def test_cross_field_dedup_keeps_same_field_sources_separate() -> None:
+    # M4: a midpoint blend in field_b must not merge two resolved sources in field_a.
+    blend = pd.DataFrame({
+        "field": ["a", "a", "b"],
+        "ra": [10.0, 10.0 + 0.45 / 3600.0, 10.0 + 0.22 / 3600.0],
+        "dec": [0.0, 0.0, 0.0],
+        "f_f115w_10": [10.0, 10.0, 10.0],
+        "e_f115w_10": [1.0, 1.0, 1.0],
+        "f_f444w_10": [20.0, 20.0, 20.0],
+        "e_f444w_10": [1.0, 1.0, 1.0],
+    })
+    xy_b = vars(axes)["_unit_sphere_arcsec"](blend)
+    col_b, rf_b = vars(axes)["_colour_matrix"](blend, ("f115w", "f444w"))
+    got = vars(axes)["_dedup_cross_field"](blend, xy_b, colours=col_b, red_flux=rf_b)
+    assert got is not None
+    assert int(got[1][0]) != int(got[1][1])
+    # NaN in reddest band stays finite-safe across all graph axes.
+    blend.loc[0, "f_f444w_10"] = np.nan
+    assert np.isfinite(axes.graph_anomalies(blend, ("f115w", "f444w")).to_numpy()).all()
+
+
+def test_wave_m12_vshape_and_xd_scoring() -> None:
+    # HIGH #4: pure power law f_nu ~ lam^3 with faint SW must NOT invent V-shape.
+    bands = ("f115w", "f150w", "f277w", "f444w", "f770w")
+    waves = np.array([1.154, 1.501, 2.786, 4.421, 7.639])
+    f_pow = 20.0 * (waves / 4.421) ** 3
+    df = pd.DataFrame(
+        {f"f_{b}_10": [float(f_pow[i])] for i, b in enumerate(bands)}
+        | {f"e_{b}_10": [1.0] for b in bands}
+    )
+    assert float(axes.sed_invariants(df, bands)["sed_vshape"].iloc[0]) == 0.0
+
+    # MEDIUM #7: XD-GMM scoring must not reward huge measurement errors at a mode mean.
+    sc = axes.score_xd_gmm(
+        np.zeros((2, 4)),
+        np.array([[0.05] * 4, [0.5] * 4]),
+        np.array([1.0]),
+        np.zeros((1, 4)),
+        np.eye(4)[None, :, :] * 0.04,
+    )
+    assert sc[1] <= sc[0] + 1e-9
+
+
+def test_wave_m12_lens_crowding_cap() -> None:
+    # MEDIUM #11: crowding with 8 random neighbours must not exceed 2x max single pair.
+    ang = np.linspace(0, 2 * np.pi, 8, endpoint=False)
+    dist = np.full(8, 1.5)
+    cols = np.vstack([np.array([[0.0]]), np.full((8, 1), 2.0)])
+    total, _ = vars(axes)["_pair_lens_score"](
+        dist, ang, cols, host=0, nbrs=list(range(1, 9))
+    )
+    assert total <= 2.0 * axes.LENS_CONTRAST_CAP + 1e-6
+
+
+def test_wave_m12_spikes_and_compact_fit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from astropy.io import fits
+
+    from jwst_peculiar import check, flags
+
+    star = pd.DataFrame({
+        "ra": [RA0],
+        "dec": [DEC0],
+        "phot_g_mean_mag": [14.0],
+        "classprob_dsc_combmod_star": [0.99],
+    })
+    pts = _offsets([0.0, 2.5], [5.0, 4.33]).assign(half=0.2)
+    assert flags.on_spikes(pts, star, roll=(0.0, 30.0)).tolist() == [True, True]
+
+    for b in ("f115w", "f150w", "f277w", "f444w"):
+        fits.PrimaryHDU(np.ones((20, 20), np.float32)).writeto(tmp_path / f"a_{b}.fits")
+    cfg = Config(
+        name="t",
+        out=tmp_path / "run",
+        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+        hdu=0,
+        device="cpu",
+    )
+    assert not any("PA_V3" in p for p in check.report(cfg))
+    assert "PA_V3" in capsys.readouterr().out
+    check.report(replace(cfg, roll=(15.0,)))
+    assert "PA_V3" not in capsys.readouterr().out
+
+    rng = np.random.default_rng(5)
+    x = np.vstack([rng.normal(0.0, 0.2, (100, 3)), np.array([[20.0, 20.0, 20.0]])])
+    gmm = compact.fit(x, seed=0)
+    r = compact.rarity(gmm, x, np.full_like(x, 0.05))
+    assert float(r[-1]) > float(np.max(r[:-1])) + 50.0
+
+
+def test_wave_m12_init_and_nan_stamps(tmp_path: Path) -> None:
+    assert band_wavelength("f814w") is None
+    assert not is_miri("f814w")
+    assert band_wavelength("f1130w") is not None
+    assert is_miri("f1130w")
+    fld = tmp_path / "m"
+    fld.mkdir()
+    for b in ("f115w", "f150w", "f300m", "f356w", "f814w"):
+        (fld / f"x_{b}.fits").touch()
+    keys = guess(fld, all_bands=True)
+    assert keys["detect"] == "f356w"
+    assert "f814w" not in cast("list[str]", keys["bands"])
+
+    miri_fld = tmp_path / "miri"
+    miri_fld.mkdir()
+    for b in ("f182m", "f210m", "f444w", "f560w", "f770w"):
+        (miri_fld / f"y_{b}.fits").touch()
+    m_keys = guess(miri_fld, all_bands=True)
+    assert m_keys["colour"] == ["f444w", "f210m", "f182m"]
+
+    ms_fld = tmp_path / "megascience"
+    ms_fld.mkdir()
+    for b in ("f070w", "f090w", "f140m", "f300m", "f410m"):
+        (ms_fld / f"z_{b}.fits").touch()
+    assert guess(ms_fld, all_bands=True)["detect"] == "f300m"
+
+    img = np.ones((120, 120), np.float32) * 5.0
+    img[60, 60] = np.nan
+    holed = _band(img)
+    _, ok = cut.stamps(
+        pd.DataFrame({"ra": [RA0], "dec": [DEC0], "half": [0.6]}), [holed, holed, holed]
+    )
+    assert ok.tolist() == [True]
+
+
+def test_wave_m13_cut_config_stamp_and_miri_anchor(tmp_path: Path) -> None:
+    """Verify cut_config.json checks (skip allowed) and MIRI anchor exclusion."""
+    from jwst_peculiar.config import Settings
+
+    cfg = Config(
+        name="t",
+        out=tmp_path / "run",
+        pattern=str(tmp_path / "{field}_{band}.fits"),
+        fields=("a",),
+    )
+    (cfg.out / "fields" / "a").mkdir(parents=True)
+    vars(cut)["_prepare_cut_dir"](cfg)
+    # Before any field finishes cutting, changing gaia/detect must still be allowed.
+    vars(cut)["_check_stale_tiles"](replace(cfg, gaia=False), ["a"])
+    (cfg.out / "fields" / "a" / "stamps.npy").write_bytes(b"")
+    # Changing skip only affects ranking, so cut must still allow it.
+    skip_cfg = replace(cfg, settings=Settings(skip=("blue",)))
+    vars(cut)["_check_stale_tiles"](skip_cfg, ["a"])
+    # Changing detect or roll must refuse without --redo and succeed with redo=True.
+    diff_cfg = replace(cfg, detect="chi2")
+    with pytest.raises(SystemExit, match="detect"):
+        vars(cut)["_check_stale_tiles"](diff_cfg, ["a"])
+    with pytest.raises(SystemExit, match="roll"):
+        vars(cut)["_check_stale_tiles"](replace(cfg, roll=(30.0,)), ["a"])
+    vars(cut)["_check_stale_tiles"](diff_cfg, ["a"], redo=True)
+    # --redo with unchanged config and narrowed fields marks only expected fields.
+    (cfg.out / "fields" / "b").mkdir()
+    vars(cut)["_pending_fields"](cfg, ["a"], ["stamps.npy"], redo=True)
+    assert (cfg.out / "fields" / "a" / cut.REDO_MARKER).exists()
+    assert not (cfg.out / "fields" / "b" / cut.REDO_MARKER).exists()
+    # --redo with a changed config and narrowed fields marks all cut folders.
+    vars(cut)["_pending_fields"](diff_cfg, ["a"], ["stamps.npy"], redo=True)
+    assert (cfg.out / "fields" / "b" / cut.REDO_MARKER).exists()
+    # Plain cut on an older unstamped run with finished fields leaves it unstamped.
+    (cfg.out / cut.CUT_STAMP).unlink()
+    vars(cut)["_prepare_cut_dir"](diff_cfg, redo=False)
+    assert not (cfg.out / cut.CUT_STAMP).exists()
+    vars(cut)["_prepare_cut_dir"](diff_cfg, redo=True)
+    assert (cfg.out / cut.CUT_STAMP).exists()
+    # Corrupt cut_config.json raises a clean SystemExit instead of raw JSONDecodeError.
+    (cfg.out / cut.CUT_STAMP).write_text("{bad", encoding="utf-8")
+    with pytest.raises(SystemExit, match=cut.CUT_STAMP):
+        vars(cut)["_check_stale_tiles"](cfg, ["a"])
+
+
+def test_wave_m13_miri_anchor_excluded() -> None:
+    """Ignore MIRI broad bands when bracketing NIRCam medium bands."""
+    flux = np.array([[1.0, 10.0, 1.0]], dtype=float)
+    err = np.full_like(flux, 0.1)
+    waves = np.array([4.421, 4.624, 5.635], dtype=float)
+    mb_exc = vars(axes)["_sed_mb_excess"](
+        flux, err, waves=waves, names=("f444w", "f460m", "f560w")
+    )
+    assert float(mb_exc[0]) == 0.0

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
@@ -14,16 +15,17 @@ import hashlib
 import io
 import json
 import math
-import os
 from pathlib import Path
 import sys
 import tarfile
 from typing import TYPE_CHECKING, Any, cast
+import urllib.parse
 import warnings
 
 import huggingface_hub
+from huggingface_hub.errors import RemoteEntryNotFoundError
 import numpy as np
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from scipy.ndimage import gaussian_filter, label
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
@@ -31,18 +33,37 @@ from scipy.stats import chi2, rankdata
 import torch
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 
+from jwst_peculiar.config import written
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
-    NUM_BAND_TOKENS,
     NUM_SPATIAL_STREAM,
     JWSTFoundationBackbone,
     PackedBandInputs,
     apply_d4_transform,
     derive_four_channel_inputs,
+    load_backbone_checkpoint,
 )
-from jwst_peculiar.tierb.cloud import move_packed, scheduled_lr, stream_shards_fifo
-from jwst_peculiar.tierb.harmonize import calibrate_sky_noise, sky_xyz
+from jwst_peculiar.tierb.cloud import (
+    MAX_NONFINITE_STEPS,
+    file_sha256,
+    git_sha,
+    hf_token_for_repo,
+    move_packed,
+    scheduled_lr,
+    step_grad_finite,
+    stream_shards_fifo,
+)
+from jwst_peculiar.tierb.harmonize import (
+    BAND_REGISTRY,
+    MIN_SKY_PIX,
+    MJY_SR_TO_NJY_PIX,
+    calibrate_sky_noise,
+    sky_xyz,
+)
 from jwst_peculiar.tierb.harvest import (
+    STREAM_LW_PIX,
+    STREAM_WIDE_PIX,
+    SW_MAX_UM,
     collate_packed,
     iter_packed_shard_batches,
     unpack_sample_dict,
@@ -56,26 +77,30 @@ from jwst_peculiar.tierb.manifold import (
     NonCircularTensionMLP,
     ReferenceMetadata,
     SAESteerResult,
+    complete_sed_subset,
 )
 from jwst_peculiar.tierb.residuals import (
     RESIDUAL_PRESETS,
     HeteroscedasticResidualUNet,
     LocalizationContext,
     azimuthal_host_subtract,
+    chromatic_excess,
     direct_heteroscedastic_nll,
     floor_autocorr_psd,
     make_guarded_checkerboard_masks,
     whitened_localization_maps,
 )
 from jwst_peculiar.tierb.spectral import (
+    MIN_SED_BANDS,
     SPECTRAL_PRESETS,
     FrozenInlineSpectralReadout,
+    analytical_sed_bayes_factors,
     nonparametric_nirspec_retrieval,
 )
 from jwst_peculiar.triage import evt_surprise, split_budget_queue
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Iterator, Sequence
 
     import numpy.typing as npt
 
@@ -89,24 +114,25 @@ if TYPE_CHECKING:
     Target = tuple[str, float, float]
 
 MAX_BANDS_PER_STEP = 64
-VIB_KL_WEIGHT = 1e-4
 NUM_C4_VIEWS = 4
 MEDIUM_BAND_LOG_BW = -2.0
 INFER_BATCH_SIZE = 32
-TARGET_MATCH_ARCSEC = 2.0
+TARGET_MATCH_ARCSEC = 0.50
 ART_VALID_FRAC_MAX = 0.85
 ART_ENRICH_RATIO_MIN = 4.0
+ART_MIN_FLAGGED_ACTIVE = 10
 ART_MAX_LATENTS = 64
 ART_RHO_PENALTY = 0.75
+DEFAULT_E3_STEPS = 3000
+DEFAULT_E3_CKPT_EVERY = 2000
+DEFAULT_SAE_STEPS = 1500
 STEER_BATCH_SIZE = 1024
 MIN_UNIT_NORM = 1e-6
 BLIND_MIN_SEP_ARCSEC = 60.0
-# Reference programs use bits 0 to 62, and every blind field shares bit 63.
-REF_PROGRAM_BITS = 63
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 5
+CACHE_VERSION = 8
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -125,7 +151,6 @@ HEX_SPOKE_SNR_MIN = 3.0
 HEX_SPOKE_TOT_MIN = 25.0
 U_WHT_STD = 1
 U_VALID_FRAC = 2
-CLS_IDX = 3 * NUM_SPATIAL_STREAM + NUM_BAND_TOKENS
 NUM_CORE_STREAMS = 2
 PATCH_ACTIVE_SNR = 5.0
 PATCH_TOP_K = 3
@@ -136,8 +161,10 @@ STAMP_PX = 64
 SKY_RADIUS_PX = 22.0
 # Beyond 0.45 arcsec, a compact peak usually belongs to a catalogued neighbour.
 E3C_TARGET_RADIUS_PX = 15.0
-# Archive flux is in MJy/sr, where 0.01 is near the sky noise.
-PHOT_ASINH_SCALE = 0.01
+# Inside 6 px, azimuthal subtraction over-subtracts centred wide-PSF stars.
+E3C_CHROM_INNER_PX = 6.0
+# This equals 0.01 MJy/sr in nJy per 0.03-arcsec pixel, which is near the sky noise.
+PHOT_ASINH_SCALE = 0.2115
 SKY_MAX_STAMPS = 64
 # The 9-pixel gap exceeds the largest lag of 4, so stamps never correlate.
 SKY_STAMP_PITCH = STAMP_PX + 9
@@ -156,6 +183,29 @@ MORPH_SEG_SIGMA = 2.0
 MORPH_FALLBACK_RADIUS_PX = 6.0
 FWHM_TO_SIGMA = 1.0 / 2.354820045
 MAD_TO_SIGMA = 1.4826
+MIN_BEAM_COVER = 0.9
+# This beam is 0.36 arcsec, which exceeds the F770W FWHM of 0.269 arcsec.
+WIDE_BEAM_PX = 4.0
+MIRI_MIN_SNR = 3.0
+SED_BANDS = tuple(s for s in BAND_REGISTRY.values() if not s.is_miri)
+SED_LAM_UM = np.array([s.lam_um for s in SED_BANDS])
+SED_DLAM_UM = np.array([s.dlam_um for s in SED_BANDS])
+# The last two rows are wide-stream stamps, which give a matched MIRI colour.
+PHOT_BANDS = (*SED_BANDS, BAND_REGISTRY["f444w"], BAND_REGISTRY["f770w"])
+PHOT_LAM_UM = np.array([s.lam_um for s in PHOT_BANDS])
+PHOT_WIDE = np.arange(len(PHOT_BANDS)) >= len(SED_BANDS)
+# DJA mosaics drizzle SW at 0.02 arcsec and LW/MIRI at 0.04 arcsec, so correlated
+# drizzle noise scales with native pixel over the finer of mosaic and output pixels.
+DJA_SW_PIX = 0.02
+DJA_LW_PIX = 0.04
+PHOT_MOSAIC_PIX = np.where(PHOT_LAM_UM < SW_MAX_UM, DJA_SW_PIX, DJA_LW_PIX)
+PHOT_NOISE = np.maximum(
+    np.array([s.native_pix_arcsec for s in PHOT_BANDS])
+    / np.minimum(PHOT_MOSAIC_PIX, np.where(PHOT_WIDE, STREAM_WIDE_PIX, STREAM_LW_PIX)),
+    1.0,
+)
+# Balmer breaks are common, so that class would bury the rare ones.
+SED_RARE_KEYS = ("lrd", "brown_dwarf", "dropout_z10", "oiii", "pop3_heii")
 TENSION_SPLITS = 3
 TOP_SHORTLIST = 200
 FLAGGED_PREVIEW = 50
@@ -168,7 +218,6 @@ COMPONENT_NAMES = (
     "ax4_tension",
     "ax4_sae",
 )
-UNUSED_BACKBONE_PREFIXES = ("decoder.", "jepa_predictor.")
 KNOWN_BLIND_TARGETS: tuple[tuple[str, float, float], ...] = (
     ("Shabgard_BD", 150.0634341, 2.3552216),
     ("CAPERS_LRD_z9", 150.1362532, 2.3080298),
@@ -199,6 +248,7 @@ class ExtractedArchive:
     patch_peak: AnyFloats | None = None
     achrom_morph: AnyFloats | None = None
     spike: AnyFloats | None = None
+    band_phot: AnyFloats | None = None
 
 
 ARCHIVE_ARRAYS = (
@@ -215,6 +265,7 @@ ARCHIVE_ARRAYS = (
     "patch_peak",
     "achrom_morph",
     "spike",
+    "band_phot",
 )
 
 
@@ -232,20 +283,23 @@ def _build_het_step_inputs(
     packed: PackedBandInputs,
     masks: tuple[torch.Tensor, torch.Tensor],
     *,
-    use_vib: bool,
     phase: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     score_m, ctx_m = masks
-    n_take = min(packed.flux_ref.shape[0], MAX_BANDS_PER_STEP)
-    flux, wht, meta = (
-        packed.flux_ref[:n_take],
-        packed.wht_cal[:n_take],
-        packed.m_opt[:n_take],
-    )
+    n_avail = packed.flux_ref.shape[0]
+    if n_avail > MAX_BANDS_PER_STEP:
+        pick = torch.randperm(n_avail, device=packed.flux_ref.device)[
+            :MAX_BANDS_PER_STEP
+        ]
+        flux, wht, meta = (
+            packed.flux_ref[pick],
+            packed.wht_cal[pick],
+            packed.m_opt[pick],
+        )
+    else:
+        flux, wht, meta = packed.flux_ref, packed.wht_cal, packed.m_opt
     x4 = derive_four_channel_inputs(flux, wht)
     var_a = 1.0 / (wht.clamp(min=1e-6) * (100.0 + flux.square()))
-    if use_vib:
-        return x4, meta, x4[:, 0], var_a, (wht > 0.0).float()
     c_mask = ctx_m[phase][None, None, :, :].to(dtype=x4.dtype)
     s_mask = score_m[phase][None, :, :].to(dtype=torch.float32) * (wht > 0.0).float()
     return x4 * (1.0 - c_mask), meta, x4[:, 0], var_a, s_mask
@@ -258,11 +312,10 @@ def _engine3_one_step(
     packed: PackedBandInputs,
     masks: tuple[torch.Tensor, torch.Tensor],
     step: int,
-) -> float:
+) -> float | None:
     dev = next(model.parameters()).device
-    use_vib = (step % 2) == 0
     x_in, meta, y_obs, var_a, mask = _build_het_step_inputs(
-        move_packed(packed, dev), masks, use_vib=use_vib, phase=(step // 2) % 4
+        move_packed(packed, dev), masks, phase=step % 4
     )
     opt.zero_grad(set_to_none=True)
     with torch.amp.autocast(
@@ -270,37 +323,214 @@ def _engine3_one_step(
         dtype=torch.bfloat16,
         enabled=(dev.type == "cuda" and bool(torch.cuda.is_bf16_supported())),
     ):
-        mu, log_var, kl = model(x_in, meta, use_vib=use_vib)
+        mu, log_var = model(x_in, meta)
         loss = direct_heteroscedastic_nll(y_obs, mu, log_var, var_alea=var_a, mask=mask)
-        if use_vib:
-            loss = (
-                loss
-                + VIB_KL_WEIGHT * (kl - model.cfg.target_kl_nats).clamp(min=0.0).mean()
+    return step_grad_finite(model.parameters(), opt, loss, label="e3")
+
+
+def _e3_ckpt_path(work_dir: Path, preset: str, seed: int) -> Path:
+    return work_dir / "ckpts" / f"ckpt_e3_{preset}_s{seed}.pt"
+
+
+def _restore_e3_ckpt(
+    ckpt_path: Path,
+    model: HeteroscedasticResidualUNet,
+    opt: torch.optim.Optimizer,
+    *,
+    meta: tuple[str, int, str, int],
+    hf_repo: str | None,
+) -> tuple[int, float]:
+    preset, seed, manifest_sha, total_steps = meta
+    src = ckpt_path if ckpt_path.is_file() else None
+    if src is None and hf_repo:
+        tok = hf_token_for_repo(hf_repo)
+        huggingface_hub.HfApi(token=tok).create_repo(
+            repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+        )
+        with contextlib.suppress(RemoteEntryNotFoundError):
+            src = Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=hf_repo,
+                    filename=ckpt_path.name,
+                    repo_type="model",
+                    token=tok,
+                )
             )
-    loss.backward()  # type: ignore[no-untyped-call]
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-    opt.step()
-    return float(loss.detach())
+    if src is None:
+        return 0, float("nan")
+    raw = torch.load(src, map_location="cpu", weights_only=True)
+    if (
+        raw.get("preset") != preset
+        or int(raw.get("seed", -1)) != seed
+        or raw.get("manifest_sha") != manifest_sha
+        or int(raw.get("total_steps", -1)) != total_steps
+    ):
+        msg = (
+            f"Engine 3 checkpoint {src} does not match preset={preset!r}, "
+            f"seed={seed}, steps={total_steps}, and manifest {manifest_sha[:12]}. "
+            f"Delete local/remote {ckpt_path.name} or use a fresh --seed / --hf-repo."
+        )
+        raise ValueError(msg)
+    model.load_state_dict(raw["model"])
+    opt.load_state_dict(raw["opt"])
+    step = int(raw["step"])
+    sys.stdout.write(f"[e3] restored {ckpt_path.name} at step={step}/{total_steps}\n")
+    sys.stdout.flush()
+    return step, float(raw.get("last_loss", float("nan")))
+
+
+def _save_e3_ckpt(
+    ckpt_path: Path,
+    payload: dict[str, Any],
+    *,
+    hf_repo: str | None,
+) -> None:
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    with written(ckpt_path) as tmp:
+        torch.save(payload, tmp)
+    if hf_repo:
+        try:
+            _upload_hf_files(hf_repo, [ckpt_path])
+        except Exception as exc:  # noqa: BLE001 Periodic remote sync is best-effort.
+            sys.stderr.write(f"[e3] checkpoint upload failed: {exc!r}\n")
+            sys.stderr.flush()
+
+
+def _save_e3_state(
+    ckpt_path: Path,
+    model: HeteroscedasticResidualUNet,
+    opt: torch.optim.Optimizer,
+    *,
+    meta: tuple[int, int, str, int, str, float],
+    hf_repo: str | None,
+) -> None:
+    step, total_steps, preset, seed, manifest_sha, last_loss = meta
+    _save_e3_ckpt(
+        ckpt_path,
+        {
+            "step": step,
+            "total_steps": total_steps,
+            "preset": preset,
+            "seed": seed,
+            "manifest_sha": manifest_sha,
+            "last_loss": last_loss,
+            "model": model.state_dict(),
+            "opt": opt.state_dict(),
+        },
+        hf_repo=hf_repo,
+    )
+
+
+@dataclass(frozen=True)
+class _E3CkptConfig:
+    path: Path
+    every: int
+    preset: str
+    seed: int
+    manifest_sha: str
+    hf_repo: str | None
+
+
+def _run_e3_loop(  # noqa: PLR0913 Training state and checkpoint config are keyword-only.
+    model: HeteroscedasticResidualUNet,
+    opt: torch.optim.Optimizer,
+    *,
+    b_iter: Iterator[PackedBandInputs],
+    masks: tuple[torch.Tensor, torch.Tensor],
+    start_step: int,
+    steps: int,
+    last_loss: float,
+    ckpt: _E3CkptConfig,
+) -> float:
+    bad_steps, last_ckpt, last_good = 0, start_step, start_step
+    for step in range(start_step, steps):
+        lr_val = scheduled_lr(step, steps, 3e-4)
+        for grp in opt.param_groups:
+            grp["lr"] = lr_val
+        step_loss = _engine3_one_step(
+            model, opt, packed=next(b_iter), masks=masks, step=step
+        )
+        if step_loss is None:
+            bad_steps += 1
+            if bad_steps > MAX_NONFINITE_STEPS:
+                msg = f"Engine 3 training hit {bad_steps} non-finite steps."
+                raise RuntimeError(msg)
+            continue
+        last_loss, bad_steps, last_good = step_loss, 0, step + 1
+        if last_good in {1, steps} or last_good % 100 == 0:
+            sys.stdout.write(
+                f"[e3] step={last_good}/{steps} loss={last_loss:.4f} lr={lr_val:.2e}\n"
+            )
+            sys.stdout.flush()
+        if ckpt.every > 0 and (
+            last_good == steps or last_good - last_ckpt >= ckpt.every
+        ):
+            _save_e3_state(
+                ckpt.path,
+                model,
+                opt,
+                meta=(
+                    last_good,
+                    steps,
+                    ckpt.preset,
+                    ckpt.seed,
+                    ckpt.manifest_sha,
+                    last_loss,
+                ),
+                hf_repo=ckpt.hf_repo,
+            )
+            last_ckpt = last_good
+    if ckpt.every > 0 and last_good > last_ckpt:
+        _save_e3_state(
+            ckpt.path,
+            model,
+            opt,
+            meta=(
+                last_good,
+                steps,
+                ckpt.preset,
+                ckpt.seed,
+                ckpt.manifest_sha,
+                last_loss,
+            ),
+            hf_repo=ckpt.hf_repo,
+        )
+    return last_loss
 
 
 def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
     manifest_path: Path,
     *,
     preset: str = "het_35m",
-    steps: int = 3000,
+    steps: int = DEFAULT_E3_STEPS,
     work_dir: Path,
     device: torch.device | None = None,
     seed: int = 42,
+    ckpt_every: int = DEFAULT_E3_CKPT_EVERY,
+    hf_repo: str | None = None,
 ) -> tuple[HeteroscedasticResidualUNet, dict[str, float]]:
-    """Train the Engine 3 dual-mode VIB and 2-px checkerboard heteroscedastic U-Net."""
+    """Train the Engine 3 2-px guarded checkerboard heteroscedastic U-Net."""
     torch.manual_seed(seed)
-    dev = (
-        device
-        if device is not None
-        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset]).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.02)
+    ckpt_path = _e3_ckpt_path(work_dir, preset, seed)
+    manifest_sha = _file_sha256(manifest_path)
+    start_step, last_loss = _restore_e3_ckpt(
+        ckpt_path,
+        model,
+        opt,
+        meta=(preset, seed, manifest_sha, steps),
+        hf_repo=hf_repo,
+    )
+    if start_step >= steps:
+        sys.stdout.write(
+            f"[e3] checkpoint already at step={start_step}/{steps}; skipping training\n"
+        )
+        sys.stdout.flush()
+        return model, {"steps": float(start_step), "last_loss": last_loss}
+    # Offset torch RNG on resume so band subsets do not replay from step 0.
+    torch.manual_seed(seed + start_step)
     sc_np, cx_np = make_guarded_checkerboard_masks(64, 64)
     masks = (torch.from_numpy(sc_np).to(dev), torch.from_numpy(cx_np).to(dev))
     b_iter = iter_packed_shard_batches(
@@ -308,21 +538,18 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
         fifo_dir=work_dir / "fifo_e3",
         batch_size=2 if preset == "tiny" else 8,
         split="train",
-        seed=seed,
+        seed=seed + start_step,
     )
-    last_loss = 0.0
-    for step in range(steps):
-        lr_val = scheduled_lr(step, steps, 3e-4)
-        for grp in opt.param_groups:
-            grp["lr"] = lr_val
-        last_loss = _engine3_one_step(
-            model, opt, packed=next(b_iter), masks=masks, step=step
-        )
-        if (step + 1) in {1, steps} or (step + 1) % 100 == 0:
-            sys.stdout.write(
-                f"[e3] step={step + 1}/{steps} loss={last_loss:.4f} lr={lr_val:.2e}\n"
-            )
-            sys.stdout.flush()
+    last_loss = _run_e3_loop(
+        model,
+        opt,
+        b_iter=b_iter,
+        masks=masks,
+        start_step=start_step,
+        steps=steps,
+        last_loss=last_loss,
+        ckpt=_E3CkptConfig(ckpt_path, ckpt_every, preset, seed, manifest_sha, hf_repo),
+    )
     return model, {"steps": float(steps), "last_loss": last_loss}
 
 
@@ -439,6 +666,9 @@ def _spike_anisotropy(flux: AnyFloats, wht: AnyFloats, fwhm_px: float) -> float:
     # and a compact source with an empty annulus scores near 0.
     valid = (wht > 0.0) & np.isfinite(flux)
     cover = np.any(valid, axis=0)
+    # A saturated core has zero weight in every band, so its S/N cannot be tested.
+    if not np.all(cover[_radius_grid(len(cover)) <= 2.0]):  # noqa: PLR2004 2-px core radius.
+        return 1.0
     band_snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
     snr = np.where(cover, np.max(band_snr, axis=0), 0.0)
     base_art = max(_mosaic_edge_score(cover), _empty_core_score(snr, cover))
@@ -565,11 +795,15 @@ def _sample_u_obs_and_phot(
         sample["m_opt"].numpy(),
     )
     lam_log, fwhm_log = m_opt[:, 0], m_opt[:, 2]
-    # The depth in m_opt[:, 4] sits at its -6 clip for MJy/sr mosaics, so the
+    # The depth in m_opt[:, 4] still clips below 0.025 nJy per pixel, so the
     # weights supply the log sky sigma instead.
     seen = [w[w > 0.0] for w in wht]
     depths = [-0.5 * math.log(float(np.median(v))) for v in seen if v.size]
-    band_wht_std = float(np.mean([np.std(np.log1p(np.maximum(w, 0.0))) for w in wht]))
+    # Scale weights back into MJy/sr so log1p stays logarithmic on shallow bands.
+    w_scale = MJY_SR_TO_NJY_PIX**2
+    band_wht_std = float(
+        np.mean([np.std(np.log1p(np.maximum(w, 0.0) * w_scale)) for w in wht])
+    )
     u = np.array(
         [
             float(np.median(depths)) if depths else 0.0,
@@ -601,27 +835,75 @@ def _sample_structure(sample: Sample) -> tuple[Float32s, float]:
     return morph, _spike_anisotropy(flux[use], wht[use], float(np.max(fwhm[use])))
 
 
-def _stream_sky_autocorr(stamps: list[tuple[Float32s, Float32s]]) -> Floats:
-    """Measure the 9x9 sky autocorrelation from stamp borders beyond 22 pixels."""
+def _beam_flux(
+    flux: AnyFloats, wht: AnyFloats, *, fwhm_px: float, beam_px: float
+) -> tuple[float, float]:
+    """Return the central (flux, error) after smoothing one band to a common beam."""
+    # ponytail: Gaussian PSFs, use STPSF kernels if the 5% SED error floor is too small.
+    rad = _radius_grid(len(flux))
+    ok = (wht > 0.0) & np.isfinite(flux)
+    sky = ok & (rad > SKY_RADIUS_PX)
+    var = (beam_px**2 - fwhm_px**2) * FWHM_TO_SIGMA**2
+    if var <= 0.0 or int(np.sum(sky)) < MIN_SKY_PIX:
+        return math.nan, math.nan
+    kern = np.exp(-0.5 * rad**2 / var)
+    tot = float(np.sum(kern[ok]))
+    if tot < MIN_BEAM_COVER * float(np.sum(kern)):
+        return math.nan, math.nan
+    k = kern[ok] / tot
+    return (
+        float(np.sum(k * (flux[ok] - np.median(flux[sky])))),
+        math.sqrt(float(np.sum(k**2 / wht[ok]))),
+    )
+
+
+def _band_photometry(sample: Sample) -> Float32s:
+    """Return (band, 2) matched-beam flux and error in nJy/pix, with NaN if unseen."""
+    flux, wht = sample["flux"].numpy(), sample["wht"].numpy()
+    meta = np.exp(sample["m_opt"].numpy()[:, :3].astype(np.float64))
+    out = np.full((len(PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    for b_i, stream in enumerate(sample["stream_id"].tolist()):
+        wide = stream >= NUM_CORE_STREAMS
+        beam = WIDE_BEAM_PX if wide else MORPH_FWHM_PX
+        near = np.isclose(PHOT_LAM_UM, 2.0 * meta[b_i, 0], atol=1e-3)
+        for col in np.flatnonzero(near & (wide == PHOT_WIDE)).tolist():
+            val, err = _beam_flux(
+                flux[b_i], wht[b_i], fwhm_px=float(meta[b_i, 2]), beam_px=beam
+            )
+            out[col] = val, err * PHOT_NOISE[col]
+    return out
+
+
+def _stream_sky_autocorr(
+    stamps: list[tuple[Float32s, Float32s]],
+) -> tuple[Floats, float]:
+    """Measure 9x9 sky autocorrelation and noise amplitude alpha from stamp borders."""
     picked = stamps[:: max(1, math.ceil(len(stamps) / SKY_MAX_STAMPS))]
     side = max(1, math.ceil(math.sqrt(len(picked))))
     mos_f = np.zeros((side * SKY_STAMP_PITCH, side * SKY_STAMP_PITCH), dtype=np.float32)
     mos_w = np.zeros_like(mos_f)
     sky = _radius_grid(STAMP_PX) > SKY_RADIUS_PX
     for i, (f_i, w_i) in enumerate(picked):
-        y0, x0 = (SKY_STAMP_PITCH * v for v in divmod(i, side))
         ok = sky & (w_i > 0.0) & np.isfinite(f_i)
-        mos_f[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, f_i, 0.0)
+        if not ok.any():
+            continue
+        y0, x0 = (SKY_STAMP_PITCH * v for v in divmod(i, side))
+        # Remove per-stamp border pedestals so alpha reflects pixel noise, not offsets.
+        mos_f[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(
+            ok, f_i - float(np.median(f_i[ok])), 0.0
+        )
         mos_w[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, w_i, 0.0)
     # A smooth sky pedestal keeps the correlation high out to the crop edge. Without
     # a Bartlett taper, the PSD floor would then shrink the kernel to white noise.
     tri = 1.0 - np.abs(np.arange(-4, 5)) / 5.0
-    rk = calibrate_sky_noise(mos_f, mos_w)[2].astype(np.float64)
-    return floor_autocorr_psd(rk * np.outer(tri, tri))
+    _, alpha, rk_raw = calibrate_sky_noise(mos_f, mos_w)
+    return floor_autocorr_psd(rk_raw.astype(np.float64) * np.outer(tri, tri)), float(
+        alpha
+    )
 
 
-def _measure_sky_autocorr(samples: list[Sample]) -> Floats:
-    """Return (2, 9, 9) sky autocorrelations for the SW and LW core streams."""
+def _measure_sky_autocorr(samples: list[Sample]) -> tuple[Floats, Floats]:
+    """Return ((2, 9, 9) autocorr, (2,) alpha) for the SW and LW core streams."""
     # The streams stay separate because LW detectors are resampled from 0.063 arcsec
     # and have far stronger pixel correlations.
     by_stream: tuple[list[tuple[Float32s, Float32s]], ...] = ([], [])
@@ -631,7 +913,11 @@ def _measure_sky_autocorr(samples: list[Sample]) -> Floats:
                 samp["flux"][b_i].numpy(),
                 samp["wht"][b_i].numpy(),
             ))
-    return np.stack([_stream_sky_autocorr(stamps) for stamps in by_stream])
+    got = [_stream_sky_autocorr(stamps) for stamps in by_stream]
+    return (
+        np.stack([rk for rk, _ in got]),
+        np.array([alpha for _, alpha in got], dtype=np.float64),
+    )
 
 
 def _identity_autocorr() -> Floats:
@@ -650,68 +936,88 @@ def _rank_core_bands(sample: Sample) -> Ints:
     return np.asarray(core[np.argsort(-snr, kind="stable")[:E3C_MAX_BANDS]], np.intp)
 
 
+def _beam_chromatic_excess(band_phot: AnyFloats) -> float:
+    """Return centred chromatic excess from beam-matched core NIRCam photometry."""
+    sed = np.asarray(band_phot[: len(SED_BANDS)], dtype=np.float64)
+    ok = np.isfinite(sed[:, 0]) & np.isfinite(sed[:, 1]) & (sed[:, 1] > 0.0)
+    if int(np.sum(ok)) < MIN_SED_BANDS:
+        return 0.0
+    err = sed[ok, 1]
+    s_pt = (sed[ok, 0] / err)[:, None, None]
+    gain = (1.0 / err)[:, None, None]
+    return float(abs(chromatic_excess(s_pt, gain, np.log(SED_LAM_UM[ok]))[0, 0]))
+
+
+def _scale_wht_by_alpha(
+    wht: Float32s, streams: Ints, sky_alpha: Floats | None
+) -> Float32s:
+    if sky_alpha is None:
+        return wht
+    scale = np.asarray(sky_alpha, dtype=np.float64)[streams][:, None, None]
+    return np.asarray(wht / np.maximum(scale, 1e-3) ** 2, dtype=wht.dtype)
+
+
 def _quick_e3c_max_scores(
-    sample: dict[str, torch.Tensor], autocorr_9x9: Floats | None = None
+    sample: dict[str, torch.Tensor],
+    autocorr_9x9: Floats | None = None,
+    *,
+    band_phot: AnyFloats | None = None,
+    host: tuple[AnyFloats, AnyFloats] | None = None,
+    sky_alpha: Floats | None = None,
 ) -> np.ndarray[Any, np.dtype[np.float32]]:
     """Return peak (s_pt, s_arc, z_chi2, s_chrom) over the six best core bands.
 
     Only `s_arc` searches the whole stamp, because lensed arcs can have wide radii.
+
+    Raises:
+        ValueError: If `host` arrays do not match the selected core flux shape.
     """
     sel = _rank_core_bands(sample)
     if len(sel) == 0:
         return np.zeros(4, dtype=np.float32)
     flux, wht = sample["flux"].numpy()[sel], sample["wht"].numpy()[sel]
+    if host is not None and (
+        host[0].shape != flux.shape or host[1].shape != flux.shape
+    ):
+        msg = (
+            f"Expected host arrays of shape {flux.shape}, "
+            f"got {host[0].shape} and {host[1].shape}."
+        )
+        raise ValueError(msg)
+    streams = sample["stream_id"].numpy()[sel]
+    wht = _scale_wht_by_alpha(wht, streams, sky_alpha)
     rk = _identity_autocorr() if autocorr_9x9 is None else autocorr_9x9
     if rk.ndim == 3:  # noqa: PLR2004 A 3D stack holds one kernel per stream.
-        rk = rk[sample["stream_id"].numpy()[sel]]
+        rk = rk[streams]
     fwhm = np.exp(sample["m_opt"].numpy()[sel, 2].astype(np.float64))
-    ctx = LocalizationContext(
-        autocorr_9x9=rk, fwhm_px=np.clip(fwhm, E3C_FWHM_MIN_PX, E3C_FWHM_MAX_PX)
-    )
     maps = whitened_localization_maps(
-        flux, azimuthal_host_subtract(flux, wht), wht, ctx=ctx
+        flux,
+        azimuthal_host_subtract(flux, wht) if host is None else host[0],
+        wht,
+        ctx=LocalizationContext(
+            autocorr_9x9=rk,
+            fwhm_px=np.clip(fwhm, E3C_FWHM_MIN_PX, E3C_FWHM_MAX_PX),
+            var_epi=None if host is None else host[1],
+        ),
     )
-    near = _radius_grid(STAMP_PX) <= E3C_TARGET_RADIUS_PX
+    rad = _radius_grid(STAMP_PX)
+    near = rad <= E3C_TARGET_RADIUS_PX
+    off_chrom = float(
+        np.max(np.abs(maps["s_chrom"][near & (rad >= E3C_CHROM_INNER_PX)]))
+    )
+    phot = _band_photometry(sample) if band_phot is None else band_phot
     return np.array(
         [
             float(np.max(np.abs(maps["s_pt"][:, near]))),
             float(np.max(maps["s_arc"])),
             float(np.max(maps["z_chi2"][:, near])),
-            float(np.max(np.abs(maps["s_chrom"][near]))),
+            max(off_chrom, _beam_chromatic_excess(phot)),
         ],
         dtype=np.float32,
     )
 
 
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
-
-
-def _read_backbone_state(path: Path) -> dict[str, torch.Tensor]:
-    """Read backbone weights and prefer the EMA shadow over the raw student."""
-    if path.suffix == ".safetensors":
-        return load_file(str(path), device="cpu")
-    st = cast("dict[str, Any]", torch.load(path, map_location="cpu", weights_only=True))
-    ema = cast("dict[str, Any]", st.get("ema_shadow", st.get("ema", {})))
-    shadow = cast("dict[str, torch.Tensor]", ema.get("shadow", {}))
-    student = cast("dict[str, torch.Tensor]", st.get("student", {}))
-    if not shadow and not student:
-        return st
-    return {**student, **shadow}
-
-
-def _load_backbone_strict(model: JWSTFoundationBackbone, path: Path) -> None:
-    res = model.load_state_dict(_read_backbone_state(path), strict=False)
-    missing = [
-        k for k in res.missing_keys if not k.startswith(UNUSED_BACKBONE_PREFIXES)
-    ]
-    if missing or res.unexpected_keys:
-        msg = (
-            f"{path} does not match the backbone: missing {missing[:5]}, "
-            f"unexpected {res.unexpected_keys[:5]}."
-        )
-        raise RuntimeError(msg)
+_file_sha256 = file_sha256
 
 
 def _check_backbone_provenance(
@@ -735,7 +1041,7 @@ def _load_backbone_and_readout(
     dev: torch.device,
 ) -> tuple[JWSTFoundationBackbone, FrozenInlineSpectralReadout | None]:
     model = JWSTFoundationBackbone(BACKBONE_PRESETS[preset]).to(dev)
-    _load_backbone_strict(model, backbone_ckpt)
+    load_backbone_checkpoint(model, backbone_ckpt, preset=preset)
     model.eval().requires_grad_(requires_grad=False)
     if e2_ckpt is None:
         return model, None
@@ -893,9 +1199,10 @@ def _field_e3c_scores(
     fields: list[str],
     samples: list[Sample],
     *,
-    field_autocorr: dict[str, Floats],
+    field_autocorr: dict[str, tuple[Floats, Floats]],
+    band_phot: Float32s,
 ) -> Float32s:
-    """Score E3C using parent-field sky autocorrelation kernels."""
+    """Score E3C using parent-field sky autocorrelation kernels and noise alpha."""
     for name in sorted(set(fields)):
         if name not in field_autocorr:
             msg = (
@@ -904,8 +1211,10 @@ def _field_e3c_scores(
             )
             raise ValueError(msg)
     return np.stack([
-        _quick_e3c_max_scores(s, field_autocorr[f])
-        for f, s in zip(fields, samples, strict=True)
+        _quick_e3c_max_scores(
+            s, field_autocorr[f][0], band_phot=bp, sky_alpha=field_autocorr[f][1]
+        )
+        for f, s, bp in zip(fields, samples, band_phot, strict=True)
     ])
 
 
@@ -913,7 +1222,7 @@ def _extract_shard(
     tar_path: Path,
     models: Models,
     *,
-    field_autocorr: dict[str, Floats] | None = None,
+    field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
 ) -> ExtractedArchive:
     rows = _read_tar_records(tar_path)
     if not rows:
@@ -923,9 +1232,12 @@ def _extract_shard(
     samples = [r[3] for r in rows]
     # Gold recuts must be ranked against their parent field, not only each other.
     fields = [sid.rsplit("_", 1)[0].removesuffix("_gold") for sid in sample_ids]
+    band_phot = np.stack([_band_photometry(s) for s in samples])
     # Validate and compute E3C before GPU embedding so gold-only errors fail fast.
     e3c_scores = (
-        _field_e3c_scores(fields, samples, field_autocorr=field_autocorr)
+        _field_e3c_scores(
+            fields, samples, field_autocorr=field_autocorr, band_phot=band_phot
+        )
         if field_autocorr is not None
         else np.zeros((len(rows), 4), dtype=np.float32)
     )
@@ -953,6 +1265,7 @@ def _extract_shard(
         patch_peak=emb["patch_peak"],
         achrom_morph=np.stack([m for m, _ in structure]),
         spike=np.array([v for _, v in structure], dtype=np.float32),
+        band_phot=band_phot,
     )
 
 
@@ -1083,24 +1396,88 @@ def _collect_autocorr_stamps(
                     bucket.extend(s for s in samples if _streams_present([s]) & missing)
 
 
+def _load_autocorr_cache(
+    cache_path: Path | None, url_tag: str
+) -> dict[str, tuple[Floats, Floats]] | None:
+    if cache_path is None or not cache_path.is_file():
+        return None
+    with np.load(cache_path, allow_pickle=False) as cached:
+        if "__url_tag__" not in cached.files or str(cached["__url_tag__"]) != url_tag:
+            return None
+        return {
+            k: (
+                np.asarray(cached[k], dtype=np.float64),
+                np.asarray(cached[f"{k}__alpha"], dtype=np.float64),
+            )
+            for k in cached.files
+            if k != "__url_tag__" and not k.endswith("__alpha")
+        }
+
+
+def _save_autocorr_cache(
+    cache_path: Path | None,
+    url_tag: str,
+    kernels: dict[str, tuple[Floats, Floats]],
+) -> None:
+    if cache_path is None:
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(f"{cache_path.name}.tmp")
+    payload: dict[str, Any] = {"__url_tag__": np.array(url_tag)}
+    for name, (rk, alpha) in kernels.items():
+        payload[name] = rk
+        payload[f"{name}__alpha"] = alpha
+    with tmp.open("wb") as fh:
+        np.savez(fh, **payload)
+    tmp.replace(cache_path)
+
+
+def _read_shard_digests(manifest_path: Path) -> dict[str, str]:
+    raw = json.loads(manifest_path.read_text(encoding="utf-8")).get("shard_sha256", {})
+    if not isinstance(raw, dict):
+        return {}
+    return {Path(str(k)).name: str(v) for k, v in raw.items()}
+
+
+def _shard_digest_lookup(urls: list[str], dig: dict[str, str]) -> dict[str, str]:
+    if not dig:
+        return {}
+    out: dict[str, str] = {}
+    missing = 0
+    for u in urls:
+        name = Path(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).name
+        val = dig.get(name, "")
+        if not val:
+            missing += 1
+        out[u] = val
+    if missing:
+        sys.stderr.write(
+            f"[tierb.stage_e34] {missing} shard(s) missing from shard_sha256 digests.\n"
+        )
+    return out
+
+
 def _measure_manifest_autocorr(
-    urls: list[str], fifo_dir: Path, *, cache_path: Path | None = None
-) -> dict[str, Floats]:
-    """Measure one non-gold sky autocorrelation kernel per field across the manifest."""
+    urls: list[str],
+    fifo_dir: Path,
+    *,
+    cache_path: Path | None = None,
+    shard_digests: dict[str, str] | None = None,
+) -> dict[str, tuple[Floats, Floats]]:
+    """Measure per-field sky autocorrelation kernels and noise amplitudes alpha."""
     if not urls:
         return {}
     selected = _select_autocorr_urls(urls)
+    dig = _shard_digest_lookup(urls, shard_digests or {})
     url_tag = hashlib.sha256(
-        (f"{CACHE_VERSION}\n" + "\n".join(sorted(urls))).encode()
+        (
+            f"{CACHE_VERSION}\n"
+            + "\n".join(f"{u}|{dig.get(u, '')}" for u in sorted(urls))
+        ).encode()
     ).hexdigest()[:16]
-    if cache_path is not None and cache_path.is_file():
-        with np.load(cache_path, allow_pickle=False) as cached:
-            if "__url_tag__" in cached.files and str(cached["__url_tag__"]) == url_tag:
-                return {
-                    k: np.asarray(cached[k], dtype=np.float64)
-                    for k in cached.files
-                    if k != "__url_tag__"
-                }
+    cached = _load_autocorr_cache(cache_path, url_tag)
+    if cached is not None:
+        return cached
     by_field: dict[str, list[Sample]] = {}
     pairs = [(f"ac_{i:04d}.tar", u) for i, u in enumerate(selected)]
     _collect_autocorr_stamps(pairs, fifo_dir, by_field)
@@ -1129,23 +1506,19 @@ def _measure_manifest_autocorr(
                 stacklevel=2,
             )
     kernels = {name: _measure_sky_autocorr(stamps) for name, stamps in by_field.items()}
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_name(f"{cache_path.name}.tmp")
-        payload: dict[str, Any] = {"__url_tag__": np.array(url_tag), **kernels}
-        with tmp.open("wb") as fh:
-            np.savez(fh, **payload)
-        tmp.replace(cache_path)
+    _save_autocorr_cache(cache_path, url_tag, kernels)
     return kernels
 
 
-def _autocorr_digest(field_autocorr: dict[str, Floats] | None) -> str:
+def _autocorr_digest(field_autocorr: dict[str, tuple[Floats, Floats]] | None) -> str:
     if not field_autocorr:
         return "none"
     h = hashlib.sha256()
     for name in sorted(field_autocorr):
+        rk, alpha = field_autocorr[name]
         h.update(name.encode("utf-8"))
-        h.update(np.ascontiguousarray(field_autocorr[name], dtype=np.float32).tobytes())
+        h.update(np.ascontiguousarray(rk, dtype=np.float32).tobytes())
+        h.update(np.ascontiguousarray(alpha, dtype=np.float32).tobytes())
     return h.hexdigest()[:16]
 
 
@@ -1155,12 +1528,21 @@ def _shard_cache_paths(
     opts: ExtractOptions,
     *,
     ac_digest: str = "none",
+    shard_digests: dict[str, str] | None = None,
 ) -> list[Path]:
     cache_dir = opts.work_dir / f"cache_{opts.split}"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{CACHE_VERSION}|{_model_fingerprint(models)}|{opts.compute_e3c}|{ac_digest}"
+    dig = _shard_digest_lookup(urls, shard_digests or {})
+    tag = (
+        f"{CACHE_VERSION}|{models[0].cfg.num_band_tokens}|"
+        f"{_model_fingerprint(models)}|{opts.compute_e3c}|{ac_digest}"
+    )
     return [
-        cache_dir / f"{hashlib.sha256(f'{tag}|{u}'.encode()).hexdigest()[:32]}.npz"
+        cache_dir
+        / (
+            hashlib.sha256(f"{tag}|{u}|{dig.get(u, '')}".encode()).hexdigest()[:32]
+            + ".npz"
+        )
         for u in urls
     ]
 
@@ -1175,11 +1557,13 @@ def extract_archive_features(
     """Extract archive features shard by shard and resume from `cache_{split}`."""
     models = (backbone, readout)
     urls = _ordered_shard_urls(manifest_path, opts)
+    digests = _read_shard_digests(manifest_path)
     field_autocorr = (
         _measure_manifest_autocorr(
             urls,
             opts.work_dir / f"fifo_ac_{opts.split}",
             cache_path=opts.work_dir / f"autocorr_{opts.split}.npz",
+            shard_digests=digests,
         )
         if opts.compute_e3c
         else None
@@ -1187,7 +1571,9 @@ def extract_archive_features(
     ac_digest = _autocorr_digest(field_autocorr)
     jobs = [
         (p, p.exists())
-        for p in _shard_cache_paths(urls, models, opts, ac_digest=ac_digest)
+        for p in _shard_cache_paths(
+            urls, models, opts, ac_digest=ac_digest, shard_digests=digests
+        )
     ]
     pending = [
         (f"{opts.split}_{i:04d}.tar", url)
@@ -1226,7 +1612,7 @@ def train_batchtopk_sae(
     z_ref: np.ndarray[Any, np.dtype[np.float32]],
     *,
     dict_size: int = 16384,
-    steps: int = 1500,
+    steps: int = DEFAULT_SAE_STEPS,
     device: torch.device,
     seed: int = 42,
 ) -> tuple[BatchTopKSAE, float]:
@@ -1253,18 +1639,17 @@ def train_batchtopk_sae(
     return sae.eval(), last_loss
 
 
-def _field_ids_and_masks(
-    names: list[str], *, offset: int = 0
-) -> tuple[np.ndarray[Any, np.dtype[np.intp]], np.ndarray[Any, np.dtype[np.uint64]]]:
-    """Number the fields, and reserve program bit 63 for blind offsets."""
+def _field_ids(names: list[str], *, offset: int = 0) -> Ints:
     lut = {f: i + offset for i, f in enumerate(sorted(set(names)))}
-    fids = np.array([lut[f] for f in names], dtype=np.intp)
-    bits = (
-        np.full(len(fids), REF_PROGRAM_BITS, dtype=np.uint64)
-        if offset >= BLIND_FIELD_OFFSET
-        else (fids % REF_PROGRAM_BITS).astype(np.uint64)
-    )
-    return fids, np.left_shift(np.uint64(1), bits)
+    return np.array([lut[f] for f in names], dtype=np.intp)
+
+
+def _program_masks(
+    names: list[str], prog_lut: dict[str, int]
+) -> npt.NDArray[np.uint64]:
+    # ponytail: DJA prefix as programme; merged mosaics such as gds need a PID table.
+    bits = np.array([prog_lut[f.split("-", 1)[0]] for f in names], dtype=np.uint64)
+    return np.left_shift(np.uint64(1), bits)
 
 
 def _nearest_sep_arcsec(
@@ -1430,7 +1815,7 @@ def _select_artifact_latents(
         return none
     flag = _flag_artifact_rows(ref_arch)
     n_art = int(np.sum(flag))
-    if n_art < 8 or n_art > n // 2:  # noqa: PLR2004 Skip a degenerate artefact split.
+    if n_art < ART_MIN_FLAGGED_ACTIVE or n_art > n // 2:
         return none
     res = _steer_and_score_batched(sae, ref_arch.z_cls, none, dev=dev)
     idx, vals = res.top_idx.numpy(), res.top_vals.float().numpy()
@@ -1441,7 +1826,11 @@ def _select_artifact_latents(
         / float(np.sum(rows))
         for rows in (flag, ~flag)
     )
-    ratio = art_mean / (clean_mean + 1e-4)
+    # Require minimum active support so rare clean objects cannot trigger enrichment.
+    art_hits = np.bincount(idx[flag][vals[flag] > 0.0], minlength=sae.dict_size)
+    ratio = np.where(
+        art_hits >= ART_MIN_FLAGGED_ACTIVE, art_mean / (clean_mean + 1e-4), 0.0
+    )
     order = np.argsort(-ratio)[:ART_MAX_LATENTS]
     return torch.from_numpy(order[ratio[order] >= ART_ENRICH_RATIO_MIN]).to(dev)
 
@@ -1501,9 +1890,22 @@ def _steer_archives(
 def _cohort_ood(
     ref_arch: ExtractedArchive, blind_arch: ExtractedArchive, steer: _SteeredArchives
 ) -> tuple[Floats, int]:
-    ref_fids, ref_pm = _field_ids_and_masks(ref_arch.field_names)
-    bl_fids, bl_pm = _field_ids_and_masks(
-        blind_arch.field_names, offset=BLIND_FIELD_OFFSET
+    # Number survey prefixes jointly (blind first) so up to 64 surveys never collide.
+    ordered = dict.fromkeys(
+        f.split("-", 1)[0]
+        for f in (
+            *sorted(set(blind_arch.field_names)),
+            *sorted(set(ref_arch.field_names)),
+        )
+    )
+    prog_lut = {p: min(i, 63) for i, p in enumerate(ordered)}
+    ref_fids, ref_pm = (
+        _field_ids(ref_arch.field_names),
+        _program_masks(ref_arch.field_names, prog_lut),
+    )
+    bl_fids, bl_pm = (
+        _field_ids(blind_arch.field_names, offset=BLIND_FIELD_OFFSET),
+        _program_masks(blind_arch.field_names, prog_lut),
     )
     index = DeconfoundedReferenceIndex(
         steer.z_ref,
@@ -1519,7 +1921,7 @@ def _cohort_ood(
     n_nan = int(np.sum(~finite))
     if n_nan == len(raw) and len(raw) > 0:
         warnings.warn(
-            "All cohort OOD scores were NaN (need >=2 reference fields); "
+            "All cohort OOD scores were NaN (need at least 2 reference surveys); "
             "dropping cohort axis from fusion.",
             stacklevel=2,
         )
@@ -1567,22 +1969,90 @@ def _spectral_ood(
     return np.nan_to_num(ood, nan=0.0), key
 
 
+def _lw_colours(phot_vec: AnyFloats) -> Floats:
+    """Return arcsinh colours against F444W; faint colours compress near 0."""
+    phot = np.where(phot_vec == 0.0, np.nan, phot_vec).astype(np.float64)
+    return np.asarray(phot[:, :3] - phot[:, 3:4], dtype=np.float64)
+
+
 def _tension_scores(
     ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
 ) -> tuple[Floats, float]:
     """Fit morphology to photometry on the reference and score blind rows."""
     m_ref, m_bl = ref_arch.achrom_morph, blind_arch.achrom_morph
+    missing = np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
     if m_ref is None or m_bl is None:
-        return np.zeros(len(blind_arch.sample_ids), dtype=np.float64), 0.0
-    # Exactly 0 marks an unseen bin, which must not count as a measured zero flux.
-    ref_phot, bl_phot = (
-        np.where(a.phot_vec == 0.0, np.nan, a.phot_vec) for a in (ref_arch, blind_arch)
-    )
-    ref_fids, _ = _field_ids_and_masks(ref_arch.field_names)
+        return missing, 0.0
+    ref_phot, bl_phot = (_lw_colours(a.phot_vec) for a in (ref_arch, blind_arch))
+    _, rows = complete_sed_subset(ref_phot)
+    if int(np.sum(rows)) < TENSION_SPLITS:
+        warnings.warn(
+            "Skipping optical tension: insufficient F444W-bin reference coverage.",
+            stacklevel=2,
+        )
+        return missing, 0.0
+    ref_fids = _field_ids(ref_arch.field_names)
     model = NonCircularTensionMLP(n_splits=TENSION_SPLITS, seed=42).fit(
         m_ref, ref_phot, groups=ref_fids
     )
     return model.score(m_bl, bl_phot), model.oof_predict_r2
+
+
+def _sed_surprise(band_phot: AnyFloats | None, n: int) -> Floats:
+    """Return the largest surprise over the rare-class SED log Bayes factors."""
+    # ponytail: no compactness cut, add one if red extended galaxies fill the list.
+    if band_phot is None:
+        return np.zeros(n, dtype=np.float64)
+    sed = np.asarray(band_phot[:, : len(SED_BANDS)], dtype=np.float64)
+    valid = np.isfinite(sed[..., 0]) & np.isfinite(sed[..., 1]) & (sed[..., 1] > 0.0)
+    # Group by observed filter set so unobserved medium bands cannot pass line guards.
+    patterns, inv = np.unique(valid, axis=0, return_inverse=True)
+    # Leave unmeasured rows NaN so evt_surprise excludes them instead of ranking 0 high.
+    bf_all = {k: np.full(n, np.nan, dtype=np.float64) for k in SED_RARE_KEYS}
+    for p_i, pat in enumerate(patterns):
+        if int(np.sum(pat)) < MIN_SED_BANDS:
+            continue
+        rows = np.flatnonzero(inv == p_i)
+        sub = analytical_sed_bayes_factors(
+            sed[rows][:, pat, 0],
+            sed[rows][:, pat, 1],
+            lam_um=SED_LAM_UM[pat],
+            dlam_um=SED_DLAM_UM[pat],
+        )
+        for k in SED_RARE_KEYS:
+            bf_all[k][rows] = sub[k]
+    return np.asarray(
+        np.maximum(
+            np.max([evt_surprise(bf_all[k]) for k in SED_RARE_KEYS], axis=0), 0.0
+        ),
+        dtype=np.float64,
+    )
+
+
+def _miri_colour(arch: ExtractedArchive) -> Floats:
+    """Return ln(F770W / F444W) in one beam, with NaN below 3 sigma in either."""
+    if arch.band_phot is None:
+        return np.full(len(arch.sample_ids), np.nan, dtype=np.float64)
+    pair = arch.band_phot[:, -2:].astype(np.float64)
+    seen = np.all(
+        (pair[..., 1] > 0.0) & (pair[..., 0] > MIRI_MIN_SNR * pair[..., 1]), axis=1
+    )
+    safe = np.where(seen[:, None], pair[..., 0], 1.0)
+    return np.where(seen, np.log(safe[:, 1] / safe[:, 0]), np.nan)
+
+
+def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> Floats:
+    """Score the MIRI colour given morphology, with NaN where it is unmeasured."""
+    m_ref, m_bl = ref_arch.achrom_morph, blind_arch.achrom_morph
+    c_ref = _miri_colour(ref_arch)
+    ok = np.isfinite(c_ref)
+    if m_ref is None or m_bl is None or int(np.sum(ok)) < MIN_STRATUM_ROWS:
+        return np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
+    fids = _field_ids(ref_arch.field_names)
+    model = NonCircularTensionMLP(n_splits=TENSION_SPLITS, seed=42).fit(
+        m_ref[ok], c_ref[ok], groups=fids[ok]
+    )
+    return model.score(m_bl, _miri_colour(blind_arch))
 
 
 def _pair_surprisal(steer: _SteeredArchives) -> Floats:
@@ -1696,7 +2166,7 @@ def _assemble_scores(
     blind_arch: ExtractedArchive, steer: _SteeredArchives, components: Floats
 ) -> _BlindScores:
     cohort, midpc, patch, e3c, spec, tension, sae = components
-    fids, _ = _field_ids_and_masks(blind_arch.field_names, offset=BLIND_FIELD_OFFSET)
+    fids = _field_ids(blind_arch.field_names, offset=BLIND_FIELD_OFFSET)
     rho_art = steer.blind.rho_art.numpy().astype(np.float64)
     if blind_arch.spike is not None:
         rho_art = np.maximum(
@@ -1715,7 +2185,7 @@ def _assemble_scores(
         ax1=np.maximum(evt_surprise(cohort), midpc),
         ax2=e3c,
         ax3=evt_surprise(spec),
-        ax4=np.maximum(evt_surprise(tension), sae),
+        ax4=np.maximum(tension, sae),
         ax_patch=patch,
         components=components,
         combined=combined,
@@ -1723,6 +2193,21 @@ def _assemble_scores(
         rho_art=rho_art,
         quarantine=quarantine,
         fids=fids,
+    )
+
+
+def _recovery_without_templates(
+    blind_arch: ExtractedArchive,
+    steer: _SteeredArchives,
+    components: Floats,
+    *,
+    learned_tension: Floats,
+) -> dict[str, dict[str, Any]]:
+    bare = components.copy()
+    bare[COMPONENT_NAMES.index("ax4_tension")] = learned_tension
+    alt = _assemble_scores(blind_arch, steer, bare)
+    return _match_known_targets(
+        blind_arch.ra_deg, blind_arch.dec_deg, alt.ranks, quarantine=alt.quarantine
     )
 
 
@@ -1750,15 +2235,37 @@ def _score_blind(
     e3c = np.max([evt_surprise(c) for c in blind_arch.e3c_scores.T], axis=0)
     spec, gallery = _spectral_ood(blind_arch, nirspec_gallery_path)
     tension, tension_r2 = _tension_scores(ref_arch, blind_arch)
+    tension = np.asarray(
+        np.max(
+            [
+                evt_surprise(tension),
+                evt_surprise(_miri_tension(ref_arch, blind_arch)),
+                np.zeros(n, dtype=np.float64),
+            ],
+            axis=0,
+        ),
+        dtype=np.float64,
+    )
     sae = np.maximum(
         evt_surprise(steer.blind.r_sae.numpy()), evt_surprise(_pair_surprisal(steer))
     )
     cohort, cohort_nan = _cohort_ood(ref_arch, blind_arch, steer)
-    components = np.stack([cohort, midpc, patch, e3c, spec, tension, sae])
+    components = np.stack([
+        cohort,
+        midpc,
+        patch,
+        e3c,
+        spec,
+        np.maximum(tension, _sed_surprise(blind_arch.band_phot, n)),
+        sae,
+    ])
     return _assemble_scores(blind_arch, steer, components), {
         "tension_r2": round(tension_r2, 4),
         "ax3_gallery": gallery,
         "cohort_nan": cohort_nan,
+        "recovery_without_templates": _recovery_without_templates(
+            blind_arch, steer, components, learned_tension=tension
+        ),
     }
 
 
@@ -1785,25 +2292,29 @@ def _report_row(
 def _save_blind_scores(
     dst: Path, blind_arch: ExtractedArchive, scores: _BlindScores
 ) -> None:
-    np.savez_compressed(
-        dst,
-        sample_id=np.array(blind_arch.sample_ids),
-        field=np.array(blind_arch.field_names),
-        ra_deg=blind_arch.ra_deg,
-        dec_deg=blind_arch.dec_deg,
-        ax1=scores.ax1,
-        ax2=scores.ax2,
-        ax3=scores.ax3,
-        ax4=scores.ax4,
-        ax_patch=scores.ax_patch,
-        components=scores.components.T,
-        component_names=np.array(COMPONENT_NAMES),
-        rho_art=scores.rho_art,
-        quarantine=scores.quarantine,
-        combined=scores.combined,
-        rank=scores.ranks,
-        e3c_scores=blind_arch.e3c_scores,
-    )
+    payload: dict[str, Any] = {
+        "sample_id": np.array(blind_arch.sample_ids),
+        "field": np.array(blind_arch.field_names),
+        "ra_deg": blind_arch.ra_deg,
+        "dec_deg": blind_arch.dec_deg,
+        "ax1": scores.ax1,
+        "ax2": scores.ax2,
+        "ax3": scores.ax3,
+        "ax4": scores.ax4,
+        "ax_patch": scores.ax_patch,
+        "components": scores.components.T,
+        "component_names": np.array(COMPONENT_NAMES),
+        "rho_art": scores.rho_art,
+        "quarantine": scores.quarantine,
+        "combined": scores.combined,
+        "rank": scores.ranks,
+        "e3c_scores": blind_arch.e3c_scores,
+        "phot_vec": blind_arch.phot_vec,
+        "u_obs": blind_arch.u_obs,
+    }
+    if blind_arch.band_phot is not None:
+        payload["band_phot"] = blind_arch.band_phot
+    np.savez_compressed(dst, **payload)
 
 
 def _write_blind_outputs(
@@ -1875,10 +2386,11 @@ def run_engine4_and_blind(  # noqa: PLR0913 The public runner has optional input
     *,
     nirspec_gallery_path: Path | None,
     work_dir: Path,
-    sae_steps: int = 1500,
+    sae_steps: int = DEFAULT_SAE_STEPS,
     gold_catalog_path: Path | None = None,
     allow_overlap: bool = False,
     seed: int = 42,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fit Engine 4 on the reference archive and rank the blind fields out of sample.
 
@@ -1904,29 +2416,36 @@ def run_engine4_and_blind(  # noqa: PLR0913 The public runner has optional input
     scores, diagnostics = _score_blind(
         ref_arch, blind_arch, steer, nirspec_gallery_path=nirspec_gallery_path
     )
+    summary: dict[str, Any] = {
+        "seed": seed,
+        "n_ref": len(ref_arch.sample_ids),
+        "field_counts": {
+            "ref": dict(sorted(Counter(ref_arch.field_names).items())),
+            "blind": dict(sorted(Counter(blind_arch.field_names).items())),
+        },
+        "min_ref_blind_sep_arcsec": round(min_sep, 2),
+        "sae_loss": steer.sae_loss,
+        "artifact_latents": int(steer.art_latents.numel()),
+        **diagnostics,
+    }
+    if provenance:
+        summary.update(provenance)
     return _write_blind_outputs(
         work_dir,
         blind_arch,
         scores=scores,
-        summary={
-            "n_ref": len(ref_arch.sample_ids),
-            "field_counts": {
-                "ref": dict(sorted(Counter(ref_arch.field_names).items())),
-                "blind": dict(sorted(Counter(blind_arch.field_names).items())),
-            },
-            "min_ref_blind_sep_arcsec": round(min_sep, 2),
-            "sae_loss": steer.sae_loss,
-            "artifact_latents": int(steer.art_latents.numel()),
-            **diagnostics,
-        },
+        summary=summary,
         gold_catalog_path=gold_catalog_path,
     )
+
+
+_git_sha = git_sha
 
 
 def _upload_hf_files(hf_repo: str | None, paths: list[Path]) -> None:
     if not hf_repo:
         return
-    api = huggingface_hub.HfApi(token=os.environ.get("HF_TOKEN"))
+    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
     api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
     for fp in paths:
         if not fp.exists():
@@ -1944,7 +2463,7 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
     all_presets = tuple(dict.fromkeys((*BACKBONE_PRESETS, *RESIDUAL_PRESETS)))
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.stage_e34")
     p.add_argument("mode", choices=("engine3", "engine4_blind"))
-    p.add_argument("--preset", choices=all_presets, default="vit_l_plus")
+    p.add_argument("--preset", choices=all_presets, default="vit_l_plus_36")
     p.add_argument("--backbone-ckpt", type=Path, default=None)
     p.add_argument("--e2-ckpt", type=Path, default=None)
     p.add_argument("--nirspec-gallery", type=Path, default=None)
@@ -1952,7 +2471,7 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--blind-manifest", type=Path, default=None)
     p.add_argument("--gold-catalog", type=Path, default=None)
     p.add_argument("--work-dir", type=Path, default=Path("/content/tierb_e34"))
-    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--steps", type=int, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-ref", type=int, default=0, help="0 reads every object")
     p.add_argument("--max-blind", type=int, default=0, help="0 reads every object")
@@ -1965,10 +2484,12 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
             p.error("engine4_blind requires --backbone-ckpt")
         if args.blind_manifest is None:
             p.error("engine4_blind requires --blind-manifest")
+        args.steps = DEFAULT_SAE_STEPS if args.steps is None else args.steps
     else:
-        args.preset = "het_35m" if args.preset == "vit_l_plus" else args.preset
+        args.preset = "het_35m" if args.preset == "vit_l_plus_36" else args.preset
         if args.preset not in RESIDUAL_PRESETS:
             p.error(f"engine3 requires a residual preset, got {args.preset!r}")
+        args.steps = DEFAULT_E3_STEPS if args.steps is None else args.steps
     return args
 
 
@@ -1980,6 +2501,7 @@ def _run_engine3_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, f
         work_dir=args.work_dir,
         device=dev,
         seed=args.seed,
+        hf_repo=args.hf_repo,
     )
     stem = (
         f"{args.preset}_bf16"
@@ -1993,12 +2515,14 @@ def _run_engine3_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, f
             for k, v in model.state_dict().items()
         },
         str(dst),
+        metadata={"flux_unit": "nJy", "preset": args.preset, "seed": str(args.seed)},
     )
     _upload_hf_files(args.hf_repo, [dst])
     return stats
 
 
 def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, Any]:
+    backbone_sha = _file_sha256(args.backbone_ckpt)
     backbone, readout = _load_backbone_and_readout(
         args.preset, args.backbone_ckpt, e2_ckpt=args.e2_ckpt, dev=dev
     )
@@ -2028,6 +2552,12 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
         gold_catalog_path=args.gold_catalog,
         allow_overlap=False,
         seed=args.seed,
+        provenance={
+            "git_sha": _git_sha(),
+            "backbone_sha256": backbone_sha,
+            "ref_manifest_sha256": _file_sha256(args.img_manifest),
+            "blind_manifest_sha256": _file_sha256(args.blind_manifest),
+        },
     )
     names = ("sae_16k.pt", "blind_scores.npz", "blind_discovery_report.json")
     _upload_hf_files(args.hf_repo, [args.work_dir / name for name in names])

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING
 import warnings
 
 import numpy as np
@@ -12,6 +11,8 @@ from scipy.ndimage import map_coordinates, maximum_filter
 from scipy.spatial import cKDTree
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import numpy.typing as npt
 
     from jwst_peculiar.config import Config, SkyCoords
@@ -32,79 +33,7 @@ FAINTER = 4.0
 # This is half the 5-pixel box used to measure a star's brightness.
 HALF_BOX = 2
 HALO_R0, HALO_SLOPE = 2.30, 0.073
-# A source aperture counts as sitting on an edge when its uncovered pixel fraction
-# exceeds this threshold.
-APERTURE_BAD_MAX = 0.05
-
-
-def _bad_fraction(
-    raw: npt.NDArray[np.float32], xy: tuple[float, float], r: float
-) -> float:
-    rad = max(float(r), 0.5)
-    gy, gx = np.mgrid[
-        math.floor(xy[1] - rad) : math.ceil(xy[1] + rad) + 1,
-        math.floor(xy[0] - rad) : math.ceil(xy[0] + rad) + 1,
-    ]
-    inside = (gx - xy[0]) ** 2 + (gy - xy[1]) ** 2 <= rad**2
-    if not inside.any():
-        ix, iy = round(xy[0]), round(xy[1])
-        ok = 0 <= ix < raw.shape[1] and 0 <= iy < raw.shape[0]
-        return 0.0 if ok and np.isfinite(raw[iy, ix]) and raw[iy, ix] != 0 else 1.0
-    ixs, iys = gx[inside], gy[inside]
-    ok = (ixs >= 0) & (ixs < raw.shape[1]) & (iys >= 0) & (iys < raw.shape[0])
-    bad = int((~ok).sum())
-    if ok.any():
-        vals = raw[iys[ok], ixs[ok]]
-        bad += int((~np.isfinite(vals) | (vals == 0)).sum())
-    return bad / int(inside.sum())
-
-
-@overload
-def aperture_edge(
-    band: Band,
-    x: float,
-    y: float,
-    radius_px: float,
-    *,
-    max_bad_frac: float = APERTURE_BAD_MAX,
-) -> bool: ...
-
-
-@overload
-def aperture_edge(
-    band: Band,
-    x: Floats,
-    y: Floats,
-    radius_px: float | Floats,
-    *,
-    max_bad_frac: float = APERTURE_BAD_MAX,
-) -> Bools: ...
-
-
-def aperture_edge(  # noqa: PLR0917 public (band, x, y, radius_px) helper signature
-    band: Band,
-    x: float | Floats,
-    y: float | Floats,
-    radius_px: float | Floats,
-    *,
-    max_bad_frac: float = APERTURE_BAD_MAX,
-) -> bool | Bools:
-    """Return whether a source aperture has too many zero or NaN pixels in `band`."""
-    if np.ndim(x) == 0 and np.ndim(y) == 0:
-        return (
-            _bad_fraction(band.raw, (float(x), float(y)), float(radius_px))
-            > max_bad_frac
-        )
-    xs = np.asarray(x, float).ravel()
-    ys = np.asarray(y, float).ravel()
-    rs = np.broadcast_to(np.asarray(radius_px, float), xs.shape)
-    return np.array(
-        [
-            _bad_fraction(band.raw, (float(xi), float(yi)), float(ri)) > max_bad_frac
-            for xi, yi, ri in zip(xs, ys, rs, strict=True)
-        ],
-        dtype=bool,
-    )
+MAX_UNCOVERED_FRAC = 0.005
 
 
 def grid(n: int) -> Grid:
@@ -267,13 +196,16 @@ class StampBoxes:
         return n
 
     def uncovered(self, colour: list[Band]) -> Bools:
-        """Say which stamps reach uncovered sky, NaN or exactly 0, in a colour band."""
+        """Say which stamps exceed 0.5% uncovered sky, NaN or zero, in a colour band."""
         out = np.zeros(len(self.t), bool)
         for b in colour:
             cov = (np.isfinite(b.raw) & (b.raw != 0)).astype(np.float32)
             for i in range(len(self.t)):
                 at = stamp_pixels(b, self.corners(i), COARSE)
-                out[i] |= map_coordinates(cov, at, order=0, cval=0).min() < 1
+                out[i] |= (
+                    float(np.mean(map_coordinates(cov, at, order=0, cval=0) < 1))
+                    > MAX_UNCOVERED_FRAC
+                )
         return out
 
 
@@ -304,10 +236,28 @@ def _touches(
     return bool((spike & (across < side + SPIKE_WIDTH)).any())
 
 
+def _spike_axes(roll: float | Sequence[float] | None) -> Floats | None:
+    if roll is None:
+        return None
+    rolls = (
+        (float(roll),)
+        if isinstance(roll, int | float)
+        else tuple(float(r) for r in roll)
+    )
+    if not rolls:
+        return None
+    angs = np.concatenate([np.radians(r + np.arange(0, 360, 60)) for r in rolls])
+    return np.asarray(np.c_[np.sin(angs), np.cos(angs)], float)
+
+
 def on_spikes(
-    t: pd.DataFrame, gaia: pd.DataFrame, *, roll: float | None, square: bool = True
+    t: pd.DataFrame,
+    gaia: pd.DataFrame,
+    *,
+    roll: float | Sequence[float] | None,
+    square: bool = True,
 ) -> Bools:
-    """Say which stamps touch a Gaia star's six spikes or its halo."""
+    """Say which stamps touch a Gaia star's six spikes (for each roll) or its halo."""
     # Without a roll angle only halos count, and with `square` off `half` is a radius.
     hit = np.zeros(len(t), bool)
     ok = np.isfinite(gaia[["ra", "dec", "phot_g_mean_mag"]].to_numpy(float)).all(
@@ -319,14 +269,7 @@ def on_spikes(
     mid = mid_sky(t)
     sxy, oxy = sky_xy(star.ra, star.dec, mid), sky_xy(t.ra, t.dec, mid)
     mag = star.phot_g_mean_mag.to_numpy(float)
-    axes = (
-        None
-        if roll is None
-        else np.c_[
-            np.sin(np.radians(roll + np.arange(0, 360, 60))),
-            np.cos(np.radians(roll + np.arange(0, 360, 60))),
-        ]
-    )
+    axes = _spike_axes(roll)
     pad = t.half.to_numpy(float)
     near = cKDTree(sxy).query_ball_point(
         oxy, float(np.max(np.maximum(reach(mag), halo(mag)))) + pad * np.sqrt(2)
@@ -422,7 +365,9 @@ def flags(
     t["flag_blob"] = box.count(at, lone.peak.to_numpy(float), skip_self=False) > 0
     at = (st.ra.to_numpy(float), st.dec.to_numpy(float))
     t["flag_star"] = box.count(at, _star_brightness(det, st), skip_self=True) > 0
-    t["flag_spike"] = on_spikes(t, gaia, roll=det.roll)
+    t["flag_spike"] = on_spikes(
+        t, gaia, roll=det.roll if det.roll is not None else cfg.roll
+    )
     t["flag_edge"] = box.uncovered(colour)
     t["flag_merged"] = merged(t, t.filter(like="flag_").to_numpy().any(axis=1))
     t["flag_piece"] = faint_piece(t)

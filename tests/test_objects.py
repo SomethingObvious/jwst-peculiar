@@ -840,24 +840,22 @@ def test_init_keeps_the_bands_every_field_has(tmp_path: Path) -> None:
     assert "fields" not in keys
 
 
-def test_photometry_drops_cover_where_a_band_has_no_pixels() -> None:
-    t = pd.DataFrame({"ra": [RA0, RA0 + 0.01], "dec": [DEC0, DEC0], "cover": True})
+def test_photometry_marks_uncovered_errors_nan() -> None:
+    t = pd.DataFrame({"ra": [RA0, RA0 + 0.01], "dec": [DEC0, DEC0]})
     blank = np.array([[RA0 + d, DEC0 + d] for d in np.linspace(-2e-4, 2e-4, 9)])
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=blank)
-    assert t.cover.tolist() == [True, False]
-    # No blank sky on this band means no noise to measure, so nothing counts as
-    # covered.
-    t["cover"] = True
+    assert t.e_f444w_10.notna().tolist() == [True, False]
+    assert t.e_f444w_25.notna().tolist() == [True, False]
+    # No blank sky on this band means no noise to measure, so errors stay NaN.
     away = blank + 0.01
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=away)
-    assert t.cover.tolist() == [False, False]
     assert t.e_f444w_10.isna().all()
+    assert t.e_f444w_25.isna().all()
     # One blank aperture has no scatter, which is not the same as no noise.
-    t["cover"] = True
     one = np.vstack([blank[4:5], away])
     photometry(t, band(np.zeros((60, 60), np.float32) + 1), name="f444w", blank=one)
-    assert t.cover.tolist() == [False, False]
     assert t.e_f444w_10.isna().all()
+    assert t.e_f444w_25.isna().all()
 
 
 def test_a_compact_candidate_near_a_mosaic_edge_is_flagged() -> None:
@@ -1549,7 +1547,7 @@ def test_a_bad_body_is_refused(port: int, listed: Config) -> None:
     body = b'{"key": "a:3"}'
     head = f"POST /run/api/verdict HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n"
     head += f"Content-Length: {len(body) + 10}\r\n\r\n"
-    assert _raw(port, head.encode() + body) == 400
+    assert _raw(port, head.encode() + body) == 408
     verdict = {"key": "a:3", "verdict": None, "star": "false"}
     status, said = _ask(port, "POST", "/run/api/verdict", body=verdict)
     assert (status, json.loads(said)) == (
@@ -1576,15 +1574,29 @@ def test_verdicts_saved_by_a_spreadsheet_still_load(port: int, listed: Config) -
         "note": "x",
         "updated": "2026-01-01",
     }
-    verdict = {"key": "a:3", "verdict": "known", "star": False, "note": ""}
+    verdict = {"key": "a:3", "verdict": "known", "star": False, "note": "'=note"}
     assert _ask(port, "POST", "/run/api/verdict", body=verdict)[0] == 200
+    # Partial POST with only star=True preserves verdict and note.
+    assert (
+        _ask(port, "POST", "/run/api/verdict", body={"key": "a:3", "star": True})[0]
+        == 200
+    )
+    got_a3 = read_verdicts(listed.out)["a:3"]
+    assert got_a3["verdict"] == "known"
+    assert got_a3["star"] is True
+    assert got_a3["note"] == "'=note"
+    # Hand-edited short rows with missing trailing cells must still load cleanly.
+    with (listed.out / "verdicts.csv").open("a", encoding="utf-8", newline="") as f:
+        f.write("a:2,known\n")
+    assert read_verdicts(listed.out)["a:2"]["note"] == ""
     save_verdict(listed.out, "a:1", None)
     with (listed.out / "verdicts.csv").open(encoding="utf-8", newline="") as f:
         rows = list(csv.reader(f))
     assert rows[0] == ["key", "verdict", "star", "note", "updated", "mine"]
     assert rows[1][:4] == ["a:1", "", "0", ""]
     assert rows[1][5] == "keep me"
-    assert rows[2][:4] == ["a:3", "known", "0", ""]
+    assert rows[2][:4] == ["a:2", "known", "0", ""]
+    assert rows[3][:4] == ["a:3", "known", "1", "''=note"]
     with pytest.raises(ValueError, match="Unknown verdict"):
         save_verdict(listed.out, "a:1", "odd")
 
@@ -2203,13 +2215,34 @@ def test_long_note_and_server_error_codes(
 
 def test_export_scopes_verdicts_to_listed_keys(listed: Config, tmp_path: Path) -> None:
     """Exported verdicts.json must omit verdicts outside the exported list."""
-    save_verdict(listed.out, "a:1", "interesting", note="listed")
+    save_verdict(listed.out, "a:1", "interesting", note="=HYPERLINK(x)")
     save_verdict(listed.out, "other:99", "artifact", note="private")
+    # Partial POST merges only supplied fields and never wipes an existing note.
+    # Also add a private custom column to confirm export omits it.
+    raw_csv = (listed.out / "verdicts.csv").read_text(encoding="utf-8")
+    assert "'=HYPERLINK(x)" in raw_csv
+    assert read_verdicts(listed.out)["a:1"]["note"] == "=HYPERLINK(x)"
+    lines = raw_csv.splitlines()
+    lines[0] += ",custom_col"
+    lines[1:] = [f"{ln},private_val" for ln in lines[1:]]
+    (listed.out / "verdicts.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    from jwst_peculiar.verdicts import KEEP
+
+    save_verdict(listed.out, "a:1", KEEP, star=True, note=KEEP)
+    merged = read_verdicts(listed.out)["a:1"]
+    assert merged["verdict"] == "interesting"
+    assert merged["star"] is True
+    assert merged["note"] == "=HYPERLINK(x)"
+    assert merged["custom_col"] == "private_val"
     b = ObjectBundle(listed, listed.out / "rank.csv", writable=False)
-    out = tmp_path / "site"
-    export(b, out)
+    try:
+        out = tmp_path / "site"
+        export(b, out)
+    finally:
+        b.close()
     exported = json.loads((out / "run" / "verdicts.json").read_text(encoding="utf-8"))
     assert "a:1" in exported
+    assert "custom_col" not in exported["a:1"]
     assert "other:99" not in exported
 
 

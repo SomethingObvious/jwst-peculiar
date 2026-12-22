@@ -19,7 +19,6 @@ from jwst_peculiar.triage import (
     evt_surprise,
     greedy_dpp,
     pareto_peel,
-    quantile_residualize,
     split_budget_queue,
 )
 
@@ -142,24 +141,6 @@ def test_covariate_knn_ood_deconfounds_and_prevents_self_vouching() -> None:
     assert float(np.min(scores_k15[clones])) > bg_max + 0.3
 
 
-def test_quantile_residualize_removes_drift_and_heteroscedasticity() -> None:
-    rng = np.random.default_rng(2)
-    n = 800
-    cov = rng.uniform(0.0, 10.0, size=(n, 1))
-    scale = 0.2 + 0.5 * cov[:, 0]
-    raw = 2.0 * cov[:, 0] + scale * rng.normal(0.0, 1.0, size=n)
-
-    resid = quantile_residualize(raw, cov, n_bins=8)
-    lo = resid[cov[:, 0] < 2.5]
-    hi = resid[cov[:, 0] > 7.5]
-
-    assert abs(float(np.median(lo))) < 0.2
-    assert abs(float(np.median(hi))) < 0.2
-    assert abs(float(np.quantile(lo, 0.95) - np.quantile(lo, 0.5)) - 1.0) < 0.3
-    assert abs(float(np.quantile(hi, 0.95) - np.quantile(hi, 0.5)) - 1.0) < 0.3
-    assert abs(float(np.corrcoef(resid, cov[:, 0])[0, 1])) < 0.1
-
-
 def test_cross_modal_tension_catches_spiral_with_red_sed() -> None:
     rng = np.random.default_rng(3)
     n_each = 150
@@ -197,7 +178,8 @@ def test_evt_combine_axes_and_pareto_peel_surface_single_axis_outlier() -> None:
     # Row 7 is extreme on axis 2 only and completely ordinary on axes 1 and 3.
     a1[7], a2[7], a3[7] = 0.0, 14.0, 0.0
 
-    max_s, top_axis, fronts = combine_axes({"morph": a1, "sed": a2, "graph": a3})
+    cal = {k: evt_surprise(v) for k, v in {"morph": a1, "sed": a2, "graph": a3}.items()}
+    max_s, top_axis, fronts = combine_axes(cal)
     assert int(np.argmax(max_s)) == 7
     assert top_axis[7] == "sed"
     assert int(fronts[7]) == 0
@@ -367,3 +349,37 @@ def test_rank_diverse_and_discover_end_to_end(
         cli.main(["discover", "--help"])
     assert done.value.code == 0
     assert "--cohort" in capsys.readouterr().out
+
+
+def test_lane_quotas_total_one_and_explore_backfill() -> None:
+    from jwst_peculiar import triage
+
+    assert vars(triage)["_lane_quotas"](1, (0.4, 0.4, 0.2)) == (0, 1, 0)
+    emb = np.eye(6, dtype=float)
+    explore = np.array([5.0, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf])
+    exploit = np.array([1.0, 9.0, 8.0, 7.0, 6.0, 5.0])
+    disagree = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    q = split_budget_queue(explore, exploit, disagree, emb, total=5)
+    assert len(q) == 5
+    counts = q["lane"].value_counts().to_dict()
+    assert counts["explore"] == 1
+    assert counts["exploit"] == 3
+    assert counts["disagree"] == 1
+
+
+def test_discover_excludes_judged_objects(tmp_path: Path) -> None:
+    """Already-judged objects must stay off the next discover queue."""
+    from jwst_peculiar.verdicts import save_verdict
+
+    rng = np.random.default_rng(14)
+    n = 40
+    cat = _make_colour_catalog(n, rng=rng)
+    cat["ra"] = RA0 + np.arange(n) * 0.01
+    emb = rng.normal(0.0, 0.1, size=(n, 10)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+    cfg, _ = _write_fake_run(tmp_path / "run", cat, emb)
+    assert discover.main(cfg, ["-n", "10", "--k", "8", "--cohort", "20"]) == 0
+    first_id = str(pd.read_csv(cfg.out / "discover.csv")["id"].iloc[0])
+    save_verdict(cfg.out, first_id, "not_anomalous")
+    assert discover.main(cfg, ["-n", "10", "--k", "8", "--cohort", "20"]) == 0
+    assert first_id not in pd.read_csv(cfg.out / "discover.csv")["id"].tolist()

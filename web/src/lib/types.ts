@@ -31,8 +31,19 @@ export interface TileInfo {
   dec: number;
   /** This comes from the list's description column, when it has one. */
   description?: string;
-  /** This is true for a 2x2 four-panel compact tile, where each panel spans `size`. */
+  /** This is true for a multi-panel compact tile or band sheet, where each panel spans `size`. */
   compact?: boolean;
+  /** Each value is −log10 of the object's tail probability on a test or group of tests. */
+  axes?: Record<string, number>;
+  /** This runs from 0 to 1, where 1 is most like an artefact. */
+  artefact?: number;
+  /** This is true when the artefact gate took the object out of the ranking. */
+  flagged?: boolean;
+  z_phot?: number;
+  /** Each point is a wavelength in µm, a flux, and its error. */
+  sed?: [number, number, number][];
+  /** This is how many panels a band sheet has along each side. */
+  panels?: number;
 }
 
 export interface Bundle {
@@ -54,7 +65,7 @@ export interface VerdictRecord {
 
 export const VERDICTS: { id: Verdict; label: string; key: string }[] = [
   { id: 'interesting', label: 'Interesting', key: '1' },
-  { id: 'artifact', label: 'Artifact', key: '2' },
+  { id: 'artifact', label: 'Artefact', key: '2' },
   { id: 'known', label: 'Known Object', key: '3' },
   { id: 'not_anomalous', label: 'Not Anomalous', key: '4' },
 ];

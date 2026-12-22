@@ -1205,7 +1205,9 @@ def test_chunked_steering_matches_and_downweights_softly() -> None:
     flagged = _combined(chunked)
     assert np.all(flagged > 0.0)
     assert np.all(flagged[:3] < clean[:3])
-    assert np.allclose(flagged, clean * (1.0 - 0.5 * chunked.rho_art.numpy()))
+    assert np.allclose(
+        flagged, clean * (1.0 - stage_e34.ART_RHO_PENALTY * chunked.rho_art.numpy())
+    )
 
 
 def test_tension_mlp_scores_blind_rows_out_of_sample() -> None:
@@ -1475,16 +1477,26 @@ def test_artifact_guards_flag_mosaic_edge_and_hex_star_not_lrd() -> None:
     r = np.hypot(y - 31.5, x - 31.5)
     wht = np.ones((2, 64, 64), dtype=np.float64)
 
-    # Half-dead mosaic-edge cutout.
+    # Half-dead and narrow-strip mosaic-edge cutouts.
     wht_edge = wht.copy()
     wht_edge[:, :, :28] = 0.0
     assert spike_fn(np.zeros_like(wht), wht_edge, 2.0) > 0.7
+    wht_strip = wht.copy()
+    wht_strip[:, :, -8:] = 0.0
+    lrd = 80.0 * np.exp(-0.5 * (r / 1.4) ** 2)
+    assert spike_fn(np.stack([lrd, lrd]), wht_strip, 2.0) > 0.3
+
+    # Pure uncorrelated sky noise with no coherent central source.
+    noise = np.random.default_rng(7).normal(0.0, 1.0, (6, 64, 64))
+    assert spike_fn(noise, np.ones_like(noise), 2.0) > 0.8
 
     # Bright foreground star with 6-fold hexagonal diffraction spokes.
     spokes = np.maximum(np.cos(6.0 * np.arctan2(y - 31.5, x - 31.5)), 0.0) ** 8
     star = 120.0 * np.exp(-0.5 * (r / 1.5) ** 2) + 12.0 * spokes * (r > 5.0)
     assert spike_fn(np.stack([star, star]), wht, 2.0) > 0.5
 
-    # Compact high-S/N Little Red Dot with clean interior coverage.
-    lrd = 80.0 * np.exp(-0.5 * (r / 1.4) ** 2)
+    # Compact high-S/N Little Red Dot and faint 6-sigma galaxy stay clean.
     assert spike_fn(np.stack([lrd, lrd]), wht, 2.0) < 0.05
+    faint = noise.copy()
+    faint[0] += 6.0 * np.exp(-0.5 * (r / 1.5) ** 2)
+    assert spike_fn(faint, np.ones_like(faint), 2.0) < 0.05

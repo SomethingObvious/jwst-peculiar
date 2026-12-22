@@ -92,7 +92,7 @@ TARGET_MATCH_ARCSEC = 2.0
 ART_VALID_FRAC_MAX = 0.85
 ART_ENRICH_RATIO_MIN = 4.0
 ART_MAX_LATENTS = 64
-ART_RHO_PENALTY = 0.5
+ART_RHO_PENALTY = 0.75
 STEER_BATCH_SIZE = 1024
 MIN_UNIT_NORM = 1e-6
 BLIND_MIN_SEP_ARCSEC = 60.0
@@ -102,10 +102,13 @@ BLIND_FIELD_OFFSET = 1000
 MIN_STRICT_OBJECTS = 64
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 3
-EDGE_MARGIN_PX = 8
-EDGE_GAP_LOW = 0.08
-EDGE_GAP_HIGH = 0.35
+CACHE_VERSION = 4
+EDGE_MARGIN_PX = 3
+EDGE_GAP_LOW = 0.03
+EDGE_GAP_HIGH = 0.20
+EMPTY_CORE_RADIUS_PX = 14.0
+EMPTY_EXCESS_LOW = 1.0
+EMPTY_EXCESS_HIGH = 2.0
 HEX_CORE_RADIUS_PX = 4.0
 HEX_CORE_SNR_MIN = 40.0
 HEX_COH_LOW = 0.22
@@ -418,26 +421,43 @@ def _hex_star_score(snr: Floats, resid: Floats, ring: Bools) -> float:
     return float(np.clip((coh - HEX_COH_LOW) / (HEX_COH_HIGH - HEX_COH_LOW), 0.0, 1.0))
 
 
+def _empty_core_score(snr: Floats, cover: Bools) -> float:
+    """Return a [0, 1] penalty when a stamp holds sky noise with no coherent source."""
+    if not np.any(cover):
+        return 1.0
+    smooth = np.asarray(gaussian_filter(snr, sigma=1.0), dtype=np.float64)
+    core = cover & (_radius_grid(len(snr)) <= EMPTY_CORE_RADIUS_PX)
+    if not np.any(core):
+        return 1.0
+    excess = float(np.max(smooth[core]) - np.median(smooth[cover]))
+    return float(
+        np.clip(
+            (EMPTY_EXCESS_HIGH - excess) / (EMPTY_EXCESS_HIGH - EMPTY_EXCESS_LOW),
+            0.0,
+            1.0,
+        )
+    )
+
+
 def _spike_anisotropy(flux: AnyFloats, wht: AnyFloats, fwhm_px: float) -> float:
-    """Score in [0, 1] linear trails, mosaic-edge gaps, and 6-spike stars."""
+    """Score in [0, 1] trails, mosaic edges, empty sky noise, and 6-spike stars."""
     # Occupancy is counted instead of flux, so one bright neighbour cannot fill a line
     # and a compact source with an empty annulus scores near 0.
     valid = (wht > 0.0) & np.isfinite(flux)
     cover = np.any(valid, axis=0)
-    edge_art = _mosaic_edge_score(cover)
     band_snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
     snr = np.where(cover, np.max(band_snr, axis=0), 0.0)
+    base_art = max(_mosaic_edge_score(cover), _empty_core_score(snr, cover))
     host = azimuthal_host_subtract(snr[None], cover[None].astype(np.float64))[0]
     inner = min(max(SPIKE_MIN_RADIUS_PX, SPIKE_FWHM_MULT * fwhm_px), SKY_RADIUS_PX)
     ring = cover & (_radius_grid(len(snr)) > inner)
     if not np.any(ring):
-        return edge_art
+        return base_art
     resid = snr - host
     resid -= float(np.median(resid[ring]))
     sigma = max(1.0, MAD_TO_SIGMA * float(np.median(np.abs(resid[ring]))))
     line_art = _peak_line_excess(ring & (resid > SPIKE_HIT_SIGMA * sigma), ring)
-    hex_art = _hex_star_score(snr, resid, ring)
-    return max(line_art, edge_art, hex_art)
+    return max(base_art, line_art, _hex_star_score(snr, resid, ring))
 
 
 def _psf_matched_stack(flux: AnyFloats, wht: AnyFloats, fwhm_px: Floats) -> Floats:
@@ -1484,7 +1504,9 @@ def _assemble_scores(
         rho_art = np.maximum(
             rho_art, np.clip(blind_arch.spike.astype(np.float64), 0.0, 1.0)
         )
-    fused = _fuse_components_by_field(components, fids)
+    # NIRSpec gallery targets rare sources (LRDs, lenses), so gallery distance is kept
+    # in ax3 for twin matching but omitted from the anomaly rank fusion.
+    fused = _fuse_components_by_field(components[[0, 1, 2, 3, 5, 6]], fids)
     combined = fused * (1.0 - ART_RHO_PENALTY * rho_art)
     return _BlindScores(
         ax1=np.maximum(evt_surprise(cohort), midpc),

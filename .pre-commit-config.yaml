@@ -62,7 +62,7 @@ repos:
         name: no FITS, arrays or weights
         entry: Data and model files stay out of git. Put them under datasets/ or rawfits/.
         language: fail
-        files: \.(fits|fz|npz|npy|pt|pth|safetensors|tif|tiff)$
+        files: \.(fits|fits\.gz|fz|h5|hdf5|npz|npy|pt|pth|safetensors|tif|tiff)$
       - id: no-attribution
         name: no tool attribution in commit messages
         entry: '(?i)(co-authored-by|generated with)'

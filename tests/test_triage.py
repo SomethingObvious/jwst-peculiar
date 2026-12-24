@@ -352,7 +352,8 @@ def test_rank_diverse_and_discover_end_to_end(
 
     y = np.tile([0, 1, 2], n // 3 + 1)[:n].astype(np.intp)
     np.savez(cfg.out / MODEL, **fit(emb, y))
-    np.save(cfg.out / "patch_ood.npy", rng.uniform(0.0, 1.0, size=n))
+    fld = cfg.cut_fields()[0]
+    np.save(cfg.out / "fields" / fld / "patch_ood.npy", rng.uniform(0.0, 1.0, size=n))
     assert discover.main(cfg, ["-n", "20", "--k", "10", "--cohort", "40"]) == 0
     tri_df = pd.read_csv(cfg.out / "discover.csv")
     assert tri_df["lane"].value_counts().to_dict() == {

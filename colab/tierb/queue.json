@@ -1,7 +1,4 @@
 {
-  "campaign": "tierb_v1",
-  "retry_wait_sec": 600,
-  "poll_interval_sec": 15,
   "jobs": [
     {
       "id": "stage0_gates_cpu_02_03_05",

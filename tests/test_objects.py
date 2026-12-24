@@ -165,8 +165,9 @@ def test_snr_tiles_show_how_significant_a_source_is_not_how_bright() -> None:
     noise = np.random.default_rng(0).normal(0, 1, (200, 200)).astype(np.float32)
     sky = noise + gaussian(100, 100, sigma=2.0, amp=30.0)
     w = band(sky).wcs
-    faint = compact.snr_tile([(sky, w, 1.0)] * 4, RA0, DEC0)
-    bright = compact.snr_tile([(10 * sky, w, 1.0)] * 4, RA0, DEC0)
+    both_tiles = vars(compact)["_both_tiles"]
+    faint = both_tiles([(sky, w, 1.0)] * 4, RA0, DEC0)[1]
+    bright = both_tiles([(10 * sky, w, 1.0)] * 4, RA0, DEC0)[1]
     assert int(np.abs(faint.astype(int) - bright).max()) <= 1
     mid = compact.TILE // 2
     # A 30-sigma peak is bright, and plain sky stays dark.
@@ -178,10 +179,11 @@ def test_a_source_on_a_mosaic_edge_draws_as_bright_as_inside_it() -> None:
     noise = np.random.default_rng(0).normal(0, 1, (200, 200)).astype(np.float32)
     sky = noise + 3 + gaussian(100, 100, sigma=2.0, amp=5.0)
     w = band(sky).wcs
-    full = compact.snr_tile([(sky, w, 1.0)] * 4, RA0, DEC0)
+    both_tiles = vars(compact)["_both_tiles"]
+    full = both_tiles([(sky, w, 1.0)] * 4, RA0, DEC0)[1]
     edge = sky.copy()
     edge[:, :92] = 0
-    cut = compact.snr_tile([(edge, w, 1.0)] * 4, RA0, DEC0)
+    cut = both_tiles([(edge, w, 1.0)] * 4, RA0, DEC0)[1]
     mid = compact.TILE // 2
     # If counted as sky, the zeros would pull the median down and the spread up.
     assert abs(int(cut[mid, mid, 0]) - int(full[mid, mid, 0])) <= 4
@@ -193,9 +195,11 @@ def test_each_band_draws_in_its_own_panel() -> None:
     lit = noise + gaussian(100, 100, sigma=2.0, amp=30.0)
     t, mid = compact.TILE, compact.TILE // 2
 
+    both_tiles = vars(compact)["_both_tiles"]
+
     def centres(i: int) -> list[int]:
         bands = [(lit if j == i else noise, w, 1.0) for j in range(4)]
-        out = compact.snr_tile(bands, RA0, DEC0).astype(int)
+        out = both_tiles(bands, RA0, DEC0)[1].astype(int)
         # The first row is the lowest, with band 2 and band 3 below and colour
         # and band 0 above.
         return [
@@ -1535,6 +1539,7 @@ def test_paths_stay_inside_the_viewer_and_the_list(port: int) -> None:
         "/" + quote(str(here)),
         "/run/../server.py",
         "/run/mosaics/a%00.png",
+        "/assets/a%00.js",
     ):
         want = {"error": f"There is nothing at {unquote(path).lstrip('/')}"}
         assert _ask(port, "GET", path) == (404, json.dumps(want).encode()), path
@@ -2164,3 +2169,106 @@ def test_cut_pool_worker_exits_when_parent_is_killed(tmp_path: Path) -> None:
         if parent.poll() is None:
             parent.kill()
             parent.wait(timeout=5)
+
+
+def test_long_note_and_server_error_codes(
+    port: int, listed: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long notes remain readable, bad requests return 400, server faults return 500."""
+    url, note = "/run/api/verdict", "x" * 200_000
+    body = {"key": "a:1", "verdict": "known", "note": note}
+    assert _ask(port, "POST", url, body=body)[0] == 200
+    status, said = _ask(port, "GET", "/run/verdicts.json")
+    assert (status, json.loads(said)["a:1"]["note"]) == (200, note)
+    assert _ask(port, "POST", url, body={"key": "a:3", "verdict": "odd"})[0] == 400
+
+    path = listed.out / "verdicts.csv"
+    good = {"key": "a:3", "verdict": "artifact"}
+    for held in (
+        b"tile,verdict\r\na:1,known\r\n",
+        b"key,verdict,star,note,updated\r\na:1,known,1,calf\xe9,\r\n",
+    ):
+        path.write_bytes(held)
+        assert _ask(port, "POST", url, body=good)[0] == 500
+        assert _ask(port, "GET", "/run/verdicts.json")[0] == 500
+        assert path.read_bytes() == held
+    path.unlink()
+    lock = listed.out / "verdicts.csv.lock"
+    lock.touch()
+    os.utime(lock, (4e9, 4e9))
+    monkeypatch.setattr("jwst_peculiar.verdicts.STALE_LOCK", 0.05)
+    assert _ask(port, "POST", url, body=good)[0] == 500
+
+
+def test_export_scopes_verdicts_to_listed_keys(listed: Config, tmp_path: Path) -> None:
+    """Exported verdicts.json must omit verdicts outside the exported list."""
+    save_verdict(listed.out, "a:1", "interesting", note="listed")
+    save_verdict(listed.out, "other:99", "artifact", note="private")
+    b = ObjectBundle(listed, listed.out / "rank.csv", writable=False)
+    out = tmp_path / "site"
+    export(b, out)
+    exported = json.loads((out / "run" / "verdicts.json").read_text(encoding="utf-8"))
+    assert "a:1" in exported
+    assert "other:99" not in exported
+
+
+def test_encoder_width_mismatch_and_zero_n_and_image_only(tmp_path: Path) -> None:
+    """Mismatched model width fails cleanly; --image-only skips model; n<=0 empty."""
+    e = np.eye(4, dtype=np.float32)
+    t = pd.DataFrame({
+        "id": [f"f:{i}" for i in range(4)],
+        "field": ["f"] * 4,
+        "label": list(range(4)),
+        "ra": np.linspace(10.0, 10.01, 4),
+        "dec": np.zeros(4),
+        "half": np.full(4, 0.6),
+        "sn": np.full(4, 20.0),
+        "a_arcsec": np.full(4, 0.2),
+    })
+    assert Sky(t).unique(np.arange(4), 0) == []
+    assert Sky(t).unique(np.arange(4), -3) == []
+    bad_model = {
+        "coef": np.ones((3, 8), dtype=np.float32),
+        "intercept": np.zeros(3, dtype=np.float32),
+        "classes": np.array([0, 1, 2]),
+    }
+    from jwst_peculiar.rank import p_classes
+
+    with pytest.raises(SystemExit, match="expects 8-dim"):
+        p_classes(bad_model, e)
+    cfg = Config(name="t", out=tmp_path, pattern="d/{field}_{band}.fits")
+    np.savez(
+        cfg.out / MODEL,
+        coef=bad_model["coef"],
+        intercept=bad_model["intercept"],
+        classes=bad_model["classes"],
+    )
+    obj = Objects(t=t, e=e)
+    rar, weighted = scores(cfg, obj, use_model=False)
+    assert weighted is None
+    assert np.isfinite(rar).all()
+
+
+@pytest.mark.parametrize("dies_in", ["describe", "cut_compact"])
+def test_interrupted_redo_is_retried_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dies_in: str
+) -> None:
+    """A redo interrupted mid-field unlinks markers so the next cut retries cleanly."""
+    cfg = dataclasses.replace(half_blank(tmp_path), tile=0)
+    folder = cfg.out / "fields" / "a"
+    folder.mkdir(parents=True)
+    for name in ("stamps.npy", compact.LIST):
+        (folder / name).write_bytes(b"old")
+
+    def die(*_a: object, **_k: object) -> None:
+        msg = "power cut"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as m:
+        m.setattr(cut, dies_in, die)
+        with pytest.raises(SystemExit, match="power cut"):
+            cut_main(cfg, ["--redo", "--workers", "1"])
+    assert cut_main(cfg, ["--workers", "1"]) == 0
+    rows = pd.read_csv(folder / "objects.csv")
+    assert len(np.load(folder / "stamps.npy")) == len(rows)
+    assert "flags_version" in pd.read_csv(folder / compact.LIST).columns

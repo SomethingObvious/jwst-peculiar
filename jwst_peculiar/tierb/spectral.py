@@ -13,6 +13,8 @@ from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional a
 from torch.utils.checkpoint import checkpoint
 from typing_extensions import override
 
+from jwst_peculiar.tierb.backbone import apply_axial_rope
+
 if TYPE_CHECKING:
     import numpy.typing as npt
 
@@ -100,17 +102,6 @@ def _precompute_log_lambda_rope(log_lam: torch.Tensor, head_dim: int) -> SpecRop
     return torch.cos(ang)[:, None, :, :], torch.sin(ang)[:, None, :, :]
 
 
-def _apply_log_lambda_rope(x: torch.Tensor, rope: SpecRopeTable) -> torch.Tensor:
-    cos, sin = rope
-    half = cos.shape[-1]
-    d_h = x.shape[-1]
-    x_f = x.float()
-    x1, x2 = x_f[..., :half], x_f[..., half : 2 * half]
-    rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
-    out = torch.cat([rot, x_f[..., 2 * half :]], dim=-1) if 2 * half < d_h else rot
-    return out.to(dtype=x.dtype)
-
-
 class _SpecBlock(nn.Module):
     def __init__(self, cfg: SpectralConfig) -> None:
         super().__init__()
@@ -133,8 +124,8 @@ class _SpecBlock(nn.Module):
         bsz, seq, dim = x.shape
         qkv = self.qkv(self.n1(x)).view(bsz, seq, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = _apply_log_lambda_rope(q.transpose(1, 2), rope)
-        k = _apply_log_lambda_rope(k.transpose(1, 2), rope)
+        q = apply_axial_rope(q.transpose(1, 2), rope)
+        k = apply_axial_rope(k.transpose(1, 2), rope)
         attn = F.scaled_dot_product_attention(
             q, k, v.transpose(1, 2), attn_mask=valid_mask[:, None, None, :]
         )

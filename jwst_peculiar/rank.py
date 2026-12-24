@@ -143,6 +143,8 @@ class Sky:
         tight_arcsec: float | None = None,
     ) -> list[int]:
         """Walk an ordering and keep the first object of each system, up to `n`."""
+        if n <= 0:
+            return []
         keep: list[int] = []
         taken: set[int] = set()
         for i in order:
@@ -176,10 +178,16 @@ def rarity(
     out = np.empty(len(e))
     for i in range(0, len(e), block):
         s = e[i : i + block] @ others.T
+        n_other = len(others)
         for a in range(len(s)):
-            s[a, sky.near(i + a)] = -1
-        s.partition(-k_eff, axis=1)
-        out[i : i + block] = 1 - s[:, -k_eff]
+            near = sky.near(i + a)
+            s[a, near] = -np.inf
+            elig = n_other - len(near)
+            if elig <= 0:
+                out[i + a] = 1.0
+            else:
+                rk = min(k_eff, elig)
+                out[i + a] = 1.0 - float(np.partition(s[a], -rk)[-rk])
     return out
 
 
@@ -204,7 +212,14 @@ def p_classes(
     model: dict[str, Any], e: npt.NDArray[np.float32]
 ) -> tuple[Floats, Floats, Floats]:
     """Return `(p_bad, p_ordinary, p_worth)` class probabilities under `model`."""
-    z = e @ model["coef"].T + model["intercept"]
+    coef = model["coef"]
+    if e.shape[1] != coef.shape[1]:
+        msg = (
+            f"Label model expects {coef.shape[1]}-dim embeddings, got {e.shape[1]}. "
+            "Retrain the label model for this encoder or pass --image-only."
+        )
+        raise SystemExit(msg)
+    z = e @ coef.T + model["intercept"]
     if z.ndim == 1 or z.shape[1] == 1:
         p1 = 1.0 / (1.0 + np.exp(-np.clip(z.ravel(), -500.0, 500.0)))
         p = np.column_stack([1.0 - p1, p1])
@@ -239,27 +254,37 @@ def reference(obj: Objects, other: Objects) -> npt.NDArray[np.float32]:
     return np.asarray(other.e[other.pool][_away(obj, other)], np.float32)
 
 
+def load_label_model(cfg: Config) -> dict[str, Any] | None:
+    """Load the run's or configured hub label model, or return None when unset."""
+    path = cfg.out / MODEL
+    if not path.exists():
+        if cfg.label_model is None:
+            return None
+        path = model_file(cfg.label_model, MODEL)
+        if not path.is_file():
+            msg = f"The config names a label model at {path}, but there's none."
+            raise SystemExit(msg)
+    return dict(np.load(path))
+
+
 def scores(
     cfg: Config,
     obj: Objects,
     ref: npt.NDArray[np.float32] | None = None,
     *,
     k: int = K,
+    use_model: bool = True,
 ) -> tuple[Floats, Floats | None]:
     """Return rarity and, if a model exists, rarity times the worth-a-look chance."""
     pool = obj.pool
     rar = np.full(len(pool), -np.inf)
     sky = Sky(obj.t.loc[pool].reset_index(drop=True))
     rar[pool] = rarity(obj.e[pool], sky, ref=ref, k=k)
-    path = cfg.out / MODEL
-    if not path.exists():
-        if cfg.label_model is None:
-            return rar, None
-        path = model_file(cfg.label_model, MODEL)
-        if not path.is_file():
-            msg = f"The config names a label model at {path}, but there's none."
-            raise SystemExit(msg)
-    model = dict(np.load(path))
+    if not use_model:
+        return rar, None
+    model = load_label_model(cfg)
+    if model is None:
+        return rar, None
     weighted = np.full(len(pool), -np.inf)
     if pool.any():
         weighted[pool] = rar[pool] * p_worth(model, obj.e[pool])
@@ -367,13 +392,6 @@ def _save_list(
     with written(path) as tmp:
         out.to_csv(tmp, index=False)
     return path
-
-
-def write_list(
-    cfg: Config, obj: Objects, score: Floats, *, n: int, name: str = "rank.csv"
-) -> Path:
-    """Write the top `n` systems by `score` to `name` in the run folder."""
-    return _save_list(cfg, obj, ranked(cfg, obj, score, n=n), score=score, name=name)
 
 
 def write_sample(
@@ -495,8 +513,8 @@ def rank_main(cfg: Config, argv: list[str]) -> int:
     if a.reference:
         ref = reference(obj, load(read_config(a.reference), encoder=a.encoder))
         print(f"{len(ref)} reference objects")
-    rar, weighted = scores(cfg, obj, ref, k=a.k)
-    use = rar if a.image_only or weighted is None else weighted
+    rar, weighted = scores(cfg, obj, ref, k=a.k, use_model=not a.image_only)
+    use = rar if weighted is None else weighted
     if a.sample:
         path = write_sample(cfg, obj, use, n=a.n, dedupe_arcsec=a.dedupe_arcsec)
     else:

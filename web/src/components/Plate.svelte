@@ -143,6 +143,9 @@
    * it is.
    */
   function zoomAbout(sx: number, sy: number, f: number) {
+    if (!data) {
+      return;
+    }
     const [ix, iy] = toImage(sx, sy);
     const next = clampRel(rel * f);
     const z = fitZoom * next;
@@ -252,7 +255,7 @@
         1:1
       </button>
       <span class="zoom num" title="Screen pixels per image pixel">
-        {zoom.toFixed(2)}<span class="u">&times;</span>
+        {#if data}{zoom.toFixed(2)}<span class="u">&times;</span>{:else}—{/if}
       </span>
     </div>
   </div>
@@ -264,8 +267,10 @@
       bind:clientWidth={cw}
       bind:clientHeight={ch}
     >
+      <!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
       <canvas
         bind:this={canvas}
+        role="img"
         class:grab={Boolean(data)}
         {onpointerdown}
         {onpointermove}

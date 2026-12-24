@@ -6,7 +6,9 @@ import io
 import itertools
 import json
 import math
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+import zlib
 
 from astropy.io import fits
 import numpy as np
@@ -26,6 +28,7 @@ from jwst_peculiar.native_fits import (
 )
 from jwst_peculiar.rank import Objects
 from jwst_peculiar.rank import fit as fit_label_model
+from jwst_peculiar.tierb import autopilot as autopilot_mod
 from jwst_peculiar.tierb import cloud as cloud_mod
 from jwst_peculiar.tierb import harvest as harvest_mod
 from jwst_peculiar.tierb import stage_e2, stage_e34
@@ -119,6 +122,7 @@ from jwst_peculiar.triage import evt_surprise, greedy_dpp, split_budget_queue
 
 if TYPE_CHECKING:
     from pathlib import Path
+    import urllib.request
 
 
 def test_triage_tied_evt_gpd_dpp_and_split_budget() -> None:
@@ -680,7 +684,7 @@ def test_compact_gap_rule_includes_unstamped_faint_resolved() -> None:
 def _write_synth_fits_pair(
     root: Path, band: str, *, ra0: float, dec0: float
 ) -> tuple[Path, Path]:
-    rng = np.random.default_rng(abs(hash(band)) % (2**31))
+    rng = np.random.default_rng(zlib.crc32(band.encode()))
     hdr = fits.Header({
         "NAXIS": 2,
         "NAXIS1": 160,
@@ -873,7 +877,12 @@ def test_stage_e34_cpu(tmp_path: Path) -> None:
     )
     assert len(arch.sample_ids) >= 6
     rep = run_engine4_and_blind(
-        arch, arch, nirspec_gallery_path=None, work_dir=tmp_path / "e4", sae_steps=2
+        arch,
+        arch,
+        nirspec_gallery_path=None,
+        work_dir=tmp_path / "e4",
+        sae_steps=2,
+        allow_overlap=True,
     )
     assert rep["n_blind"] == len(arch.sample_ids)
 
@@ -1500,3 +1509,593 @@ def test_artifact_guards_flag_mosaic_edge_and_hex_star_not_lrd() -> None:
     faint = noise.copy()
     faint[0] += 6.0 * np.exp(-0.5 * (r / 1.5) ** 2)
     assert spike_fn(faint, np.ones_like(faint), 2.0) < 0.05
+
+
+@pytest.mark.parametrize("job", ["restore", "completed"])
+def test_hub_outage_is_not_a_fresh_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, job: str
+) -> None:
+    """Transient HF errors must raise rather than wiping checkpoints or history."""
+    from huggingface_hub.errors import (
+        LocalEntryNotFoundError,
+        RemoteEntryNotFoundError,
+    )
+
+    test_tok = "test-hub-tok"
+
+    def ask() -> object:
+        if job == "restore":
+            restore = vars(cloud_mod)["_restore_checkpoint_from_sync"]
+            return restore(tmp_path, None, "u/r")
+        return vars(autopilot_mod)["_download_completed_ids"]("u/r", token=test_tok)
+
+    def hub_raises(err: Exception) -> None:
+        def _download(**_kw: object) -> None:
+            raise err
+
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", _download)
+
+    def _create_repo(**_kw: object) -> None:
+        return None
+
+    api = SimpleNamespace(create_repo=_create_repo)
+
+    def _make_api(**_kw: object) -> SimpleNamespace:
+        return api
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_api)
+    hub_raises(LocalEntryNotFoundError("503"))
+    with pytest.raises(LocalEntryNotFoundError):
+        ask()
+    reply: Any = SimpleNamespace(headers={}, request=None)
+    hub_raises(RemoteEntryNotFoundError("404", response=reply))
+    assert not ask()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("err_cls", [RuntimeError, TimeoutError])
+def test_failed_upload_keeps_newest_checkpoint(
+    tmp_path: Path, err_cls: type[Exception]
+) -> None:
+    """A failed previous upload must not delete the freshly written checkpoint."""
+    sent: list[bytes] = []
+
+    def flaky(path: Path) -> None:
+        sent.append(path.read_bytes())
+        if len(sent) == 1:
+            msg = "503"
+            raise err_cls(msg)
+
+    def _write_old(path: Path) -> None:
+        path.write_bytes(b"old")
+
+    def _write_new(path: Path) -> None:
+        path.write_bytes(b"new")
+
+    syncer = AtomicCheckpointSyncer(tmp_path, sync_fn=flaky)
+    syncer.save_atomic(_write_old)
+    syncer.save_atomic(_write_new)
+    syncer.wait_sync()
+    assert (tmp_path / "ckpt_latest.pt").read_bytes() == b"new"
+    assert sent == [b"old", b"new"]
+
+
+def test_train_cli_requires_manifest_and_nonempty_split(tmp_path: Path) -> None:
+    """CLI train mode must fail rather than train on random noise or empty splits."""
+    work = tmp_path / "w"
+    args = ["train", "--preset", "tiny", "--work-dir", str(work), "--max-steps", "1"]
+    empty = write_shard_manifest(tmp_path, {"train": [], "val": []})
+    with pytest.raises(SystemExit):
+        cloud_mod.main(args)
+    with pytest.raises(RuntimeError, match="No 'train' shards"):
+        cloud_mod.main([*args, "--shard-manifest", str(empty)])
+    assert not (work / "milestones").exists()
+
+
+def test_hub_token_not_redirected_and_scheme_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bearer tokens must be unredirected and unsupported URL schemes rejected."""
+    seen: list[urllib.request.Request] = []
+
+    def _record(req: urllib.request.Request, *_a: object) -> None:
+        seen.append(req)
+
+    monkeypatch.setenv("HF_TOKEN", "secret")
+    monkeypatch.setattr(cloud_mod, "_fetch_once", _record)
+    url = "https://huggingface.co/datasets/u/r/resolve/main/a.tar"
+    vars(cloud_mod)["_download_direct"](url, tmp_path / "a.tar")
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    assert "Authorization" not in seen[0].headers
+    with pytest.raises(ValueError, match="Unsupported"):
+        vars(cloud_mod)["_download_direct"]("ftp://example.com/a.tar", tmp_path / "b")
+
+
+@pytest.mark.parametrize("order", [("field", "gold"), ("gold", "field")])
+def test_gold_stamp_whitened_by_parent_field(
+    tmp_path: Path, order: tuple[str, str]
+) -> None:
+    """Gold recut shards must share their parent field's non-gold autocorrelation."""
+    rng = np.random.default_rng(21)
+    sky = rng.normal(0.0, 1.0, (9, 2, 64, 64))
+    smooth = gaussian_filter(rng.normal(0.0, 1.0, (6, 2, 64, 64)), (0, 0, 1.5, 1.5))
+    pack = vars(harvest_mod)["_serialize_sample_npz"]
+
+    def _mk(name: str, flux: np.ndarray[Any, Any]) -> tuple[str, bytes]:
+        bands = [
+            {
+                "packed": np.frombuffer(
+                    pack_sanitized_pair(flux[s], np.ones((64, 64))), dtype=np.uint8
+                ),
+                "stream_id": s,
+                "band_slot": s,
+                "m_opt": band_optical_meta(
+                    b, pix_arcsec=0.03, sigma_med=1.0, is_wide=False
+                ),
+            }
+            for s, b in enumerate(("f115w", "f444w"))
+        ]
+        return name, cast("bytes", pack(name, ra=60.0, dec=10.0, bands=bands))
+
+    stamps: dict[str, tuple[str, list[np.ndarray[Any, Any]]]] = {
+        "field": ("f", list(sky)),
+        "gold": ("f_gold", [sky[0], *list(smooth)]),
+    }
+
+    def scores(shards: tuple[str, ...]) -> dict[str, np.ndarray[Any, Any]]:
+        root = tmp_path / "_".join(shards)
+        urls: list[str] = []
+        for shard in shards:
+            stem, cuts = stamps[shard]
+            urls += vars(harvest_mod)["_write_tar_shards"](
+                [_mk(f"{stem}_{i:05d}", c) for i, c in enumerate(cuts)],
+                out_dir=root,
+                prefix=shard,
+                samples_per_shard=16,
+            )
+        arch = stage_e34.extract_archive_features(
+            write_shard_manifest(root, {"train": urls, "val": []}),
+            JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"]),
+            None,
+            opts=stage_e34.ExtractOptions(work_dir=root / "ex", compute_e3c=True),
+        )
+        return dict(zip(arch.sample_ids, arch.e3c_scores, strict=True))
+
+    got = scores(order)
+    assert np.array_equal(got["f_gold_00000"], got["f_00000"])
+    with pytest.raises(ValueError, match="non-gold"):
+        scores(("gold",))
+
+
+def test_single_lw_band_rejected_and_lockout_catches_nan(tmp_path: Path) -> None:
+    """Single-band LW stamps must not pass multi-band filter; NaN sky stays locked."""
+    pairs = {"f444w": _write_synth_fits_pair(tmp_path, "f444w", ra0=60.0, dec0=10.0)}
+    shards = harvest_local_mosaics_to_shards(
+        "one_lw",
+        pairs,
+        (np.array([60.0]), np.array([10.0])),
+        cfg=HarvestConfig(out_dir=tmp_path / "sh"),
+    )
+    assert shards["train"] == []
+    assert shards["val"] == []
+    locked = SplitManifest([(0.0, 0.0, 0.0)]).is_blind_locked(
+        np.array([360.0 - 59.0 / 3600.0, 360.0 - 61.0 / 3600.0, np.nan]),
+        np.array([0.0, 0.0, 0.0]),
+    )
+    assert locked.tolist() == [True, False, True]
+
+
+def test_shortlist_quarantine_and_strict_overlap_and_spectral_nan(
+    tmp_path: Path,
+) -> None:
+    """Quarantined rows must not enter shortlist, overlap defaults strict, NaN->0."""
+    arch = _blind_archive(10, seed=0)
+    with pytest.raises(ValueError, match="arcsec"):
+        stage_e34.run_engine4_and_blind(
+            arch, arch, nirspec_gallery_path=None, work_dir=tmp_path / "strict"
+        )
+    gal_p = tmp_path / "empty_gal.npz"
+    np.savez(gal_p, z_spec=np.zeros((1, 8), dtype=np.float32))
+    arch_z = stage_e34.ExtractedArchive(
+        sample_ids=arch.sample_ids,
+        field_names=arch.field_names,
+        ra_deg=arch.ra_deg,
+        dec_deg=arch.dec_deg,
+        z_cls=arch.z_cls,
+        z_spec=np.zeros((len(arch.sample_ids), 8), dtype=np.float32),
+        u_obs=arch.u_obs,
+        e3c_scores=arch.e3c_scores,
+        phot_vec=arch.phot_vec,
+    )
+    ood, _ = vars(stage_e34)["_spectral_ood"](arch_z, gal_p)
+    assert np.isfinite(ood).all()
+    with pytest.raises(FileNotFoundError):
+        vars(stage_e34)["_spectral_ood"](arch_z, tmp_path / "missing.npz")
+    # Verify _write_blind_outputs directly excludes a top-scoring quarantined row.
+    n = len(arch.sample_ids)
+    quar = np.arange(n) == 0
+    scores_cls = vars(stage_e34)["_BlindScores"]
+    forced = scores_cls(
+        ax1=np.linspace(10.0, 1.0, n),
+        ax2=np.ones(n),
+        ax3=np.zeros(n),
+        ax4=np.linspace(10.0, 1.0, n),
+        ax_patch=np.zeros(n),
+        components=np.zeros((7, n)),
+        combined=np.linspace(10.0, 1.0, n),
+        ranks=np.arange(1, n + 1, dtype=np.intp),
+        rho_art=np.zeros(n),
+        quarantine=quar,
+        fids=np.zeros(n, dtype=np.intp),
+    )
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    rep = vars(stage_e34)["_write_blind_outputs"](
+        ok_dir,
+        arch,
+        scores=forced,
+        summary={"n_ref": n},
+        gold_catalog_path=None,
+    )
+    assert rep["quarantined"] == 1
+    assert all(
+        row["sample_id"] != arch.sample_ids[0] for row in rep["top200_shortlist"]
+    )
+
+
+def test_stage_e2_blind_lockout_and_missing_omni_init(tmp_path: Path) -> None:
+    """Stage E2 must drop blind-locked spectra and reject missing --omni-init paths."""
+    buf, one = io.BytesIO(), np.ones(16, np.float32)
+    np.savez(
+        buf,
+        lam_um=np.linspace(1.0, 5.0, 16),
+        flux=one,
+        ivar=one,
+        res_r=one,
+        ra_deg=150.12,
+        dec_deg=2.25,
+        sn50=5.0,
+        z_spec=2.0,
+        grade=3,
+        spec_id="blind_spec",
+    )
+    urls = vars(harvest_mod)["_write_tar_shards"](
+        [("s0", buf.getvalue())], out_dir=tmp_path, prefix="sp", samples_per_shard=1
+    )
+    man = write_shard_manifest(tmp_path, {"train": urls, "val": []})
+    assert stage_e2.load_nirspec_records(man, fifo_dir=tmp_path / "f") == []
+    ns = SimpleNamespace(omni_init=tmp_path / "missing.pt", spectral_preset="tiny")
+    with pytest.raises(FileNotFoundError):
+        vars(stage_e2)["_load_or_pretrain_omni"](ns, [], torch.device("cpu"))
+
+
+def test_cohort_ood_ranks_outlier_above_inlier() -> None:
+    rng = np.random.default_rng(7)
+    base = np.zeros((90, 16), dtype=np.float32)
+    base[:, 0] = 1.0
+    z_ref = base + rng.normal(0.0, 0.05, size=base.shape).astype(np.float32)
+    u_obs = rng.normal(0.0, 1.0, size=(90, 13))
+    meta = ReferenceMetadata(
+        ra_deg=np.linspace(10.0, 40.0, 90),
+        dec_deg=np.zeros(90),
+        field_ids=np.arange(90) % 3,
+        program_masks=np.left_shift(
+            np.uint64(1), (np.arange(90) % 3).astype(np.uint64)
+        ),
+        u_obs=u_obs,
+    )
+    inlier = np.zeros((1, 16), dtype=np.float32)
+    inlier[0, 0] = 1.0
+    outlier = np.zeros((1, 16), dtype=np.float32)
+    outlier[0, 1] = 1.0
+    q_meta = ReferenceMetadata(
+        ra_deg=np.array([60.0, 61.0]),
+        dec_deg=np.zeros(2),
+        field_ids=np.array([9, 9]),
+        program_masks=np.array([1 << 10, 1 << 10], dtype=np.uint64),
+        u_obs=u_obs[:2],
+    )
+    ood = DeconfoundedReferenceIndex(z_ref, meta).query_cohort_ood(
+        np.vstack([inlier, outlier]), q_meta, cohort=60, k=5
+    )
+    assert np.isfinite(ood).all()
+    assert float(ood[1]) > float(ood[0]) + 3.0
+
+
+def test_autopilot_wall_stop_returns_exit_75(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_p = tmp_path / "queue.json"
+    queue_p.write_text(
+        json.dumps({
+            "jobs": [
+                {
+                    "id": "train_wall",
+                    "cmd": ["python", "-m", "jwst_peculiar.tierb.cloud", "train"],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    cfg = AutopilotConfig(
+        repo_dir=tmp_path, hf_repo="dummy/repo", queue_rel="queue.json"
+    )
+    outcome_cls = vars(autopilot_mod)["_JobOutcome"]
+    monkeypatch.setattr(
+        autopilot_mod, "_hardware_summary", lambda: {"gpu_name": "L4", "vram_gb": 24.0}
+    )
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        autopilot_mod,
+        "_execute_one_job",
+        lambda *_a, **_k: outcome_cls(
+            rc=autopilot_mod.WALL_STOP_EXIT_CODE,
+            sha="deadbeef",
+            run_name="r.log",
+            log_text="wall",
+        ),
+    )
+    rc = run_autopilot(
+        cfg,
+        token="tok",  # noqa: S106 Dummy token for local monkeypatched test.
+    )
+    assert rc == autopilot_mod.WALL_STOP_EXIT_CODE
+
+    manifest = write_shard_manifest(tmp_path, {"train": ["a.tar"], "val": []})
+    monkeypatch.setattr(
+        cloud_mod,
+        "train_steps",
+        lambda **_k: {
+            "preset": "tiny",
+            "steps_completed": 5,
+            "last_loss": 1.0,
+            "wall_stopped": True,
+        },
+    )
+    monkeypatch.setattr(
+        harvest_mod, "iter_packed_shard_batches", lambda *_a, **_k: iter(())
+    )
+    cli_rc = cloud_mod.main([
+        "train",
+        "--preset",
+        "tiny",
+        "--work-dir",
+        str(tmp_path / "w"),
+        "--shard-manifest",
+        str(manifest),
+        "--max-steps",
+        "10",
+    ])
+    assert cli_rc == autopilot_mod.WALL_STOP_EXIT_CODE
+
+
+def test_syncer_stops_after_repeated_failures_and_dominant_field_widens(
+    tmp_path: Path,
+) -> None:
+    def always_fail(_p: Path) -> None:
+        msg = "quota_exceeded"
+        raise RuntimeError(msg)
+
+    syncer = AtomicCheckpointSyncer(tmp_path / "s", sync_fn=always_fail)
+    for i in range(3):
+        syncer.save_atomic(lambda p, n=i: p.write_bytes(f"v{n}".encode()))
+    with pytest.raises(RuntimeError, match="quota_exceeded"):
+        syncer.save_atomic(lambda p: p.write_bytes(b"v3"))
+    assert (tmp_path / "s" / "ckpt_latest.pt").read_bytes() == b"v3"
+
+    rng = np.random.default_rng(19)
+    n_dom, n_other = 200, 40
+    z_ref = rng.normal(0.0, 1.0, size=(n_dom + n_other, 16)).astype(np.float32)
+    u_obs = np.vstack([
+        rng.normal(0.0, 0.05, size=(n_dom, 13)),
+        rng.normal(3.0, 0.05, size=(n_other, 13)),
+    ])
+    fids = np.array([0] * n_dom + [1] * 20 + [2] * 20, dtype=np.intp)
+    meta = ReferenceMetadata(
+        ra_deg=np.linspace(10.0, 50.0, n_dom + n_other),
+        dec_deg=np.zeros(n_dom + n_other),
+        field_ids=fids,
+        program_masks=np.left_shift(np.uint64(1), fids.astype(np.uint64)),
+        u_obs=u_obs,
+    )
+    q_meta = ReferenceMetadata(
+        ra_deg=np.array([70.0]),
+        dec_deg=np.zeros(1),
+        field_ids=np.array([9]),
+        program_masks=np.array([1 << 10], dtype=np.uint64),
+        u_obs=np.zeros((1, 13)),
+    )
+    ood = DeconfoundedReferenceIndex(z_ref, meta).query_cohort_ood(
+        z_ref[:1], q_meta, cohort=20, k=5
+    )
+    assert np.isfinite(ood).all()
+
+
+def test_restore_picks_newer_hf_over_stale_drive_and_timeout_keeps_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    sync_dir = tmp_path / "drive"
+    sync_dir.mkdir()
+    torch.save({"step": 1}, sync_dir / "ckpt_latest.pt")
+    hf_file = tmp_path / "hf_ckpt.pt"
+    torch.save({"step": 3}, hf_file)
+    monkeypatch.setattr(
+        "huggingface_hub.HfApi",
+        lambda **_k: SimpleNamespace(create_repo=lambda **_kw: None),
+    )
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda **_k: str(hf_file))
+    local_dir = tmp_path / "local"
+    vars(cloud_mod)["_restore_checkpoint_from_sync"](
+        local_dir, sync_dir, hf_repo="dummy/repo"
+    )
+    restored = torch.load(local_dir / "ckpt_latest.pt", weights_only=True)
+    assert restored["step"] == 3
+
+    gate = threading.Event()
+    try:
+        syncer = AtomicCheckpointSyncer(
+            tmp_path / "to", sync_fn=lambda _p: gate.wait(5.0)
+        )
+        syncer.save_atomic(lambda p: p.write_bytes(b"first"))
+        orig_wait = syncer.wait_sync
+        monkeypatch.setattr(syncer, "wait_sync", lambda: orig_wait(timeout_s=0.05))
+        with pytest.raises(TimeoutError):
+            syncer.save_atomic(lambda p: p.write_bytes(b"second"))
+        assert (tmp_path / "to" / "ckpt_latest.pt").read_bytes() == b"second"
+    finally:
+        gate.set()
+
+
+def test_try_train_step_skips_nonfinite_and_aborts_on_fifth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zeroed = 0
+
+    def fake_zero(*_a: object, **_k: object) -> None:
+        nonlocal zeroed
+        zeroed += 1
+
+    def bad_step(*_a: object, **_k: object) -> object:
+        msg = "The total norm of order 2.0 for gradients is non-finite"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(cloud_mod, "_train_one_step", bad_step)
+    state = SimpleNamespace(opt=SimpleNamespace(zero_grad=fake_zero))
+    try_step = vars(cloud_mod)["_try_train_step"]
+    loss, _, bad = try_step(
+        state,
+        device=torch.device("cpu"),
+        step=0,
+        opts=TrainOptions(),
+        bad_steps=0,
+    )
+    assert loss is None
+    assert bad == 1
+    assert zeroed == 1
+    with pytest.raises(RuntimeError, match="non-finite"):
+        try_step(
+            state,
+            device=torch.device("cpu"),
+            step=4,
+            opts=TrainOptions(),
+            bad_steps=4,
+        )
+
+
+def test_measure_manifest_autocorr_fetches_missing_stream_from_extra_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When >8 shards exist and shard 0 lacks LW, extra harvested shards fill LW."""
+    rng = np.random.default_rng(23)
+
+    def _one_stream_sample(stream: int) -> dict[str, Any]:
+        return {
+            "flux": torch.from_numpy(rng.normal(0, 1, (1, 64, 64)).astype(np.float32)),
+            "wht": torch.ones((1, 64, 64), dtype=torch.float32),
+            "stream_id": torch.tensor([stream], dtype=torch.long),
+            "m_opt": torch.zeros((1, 10), dtype=torch.float32),
+        }
+
+    # Build 9 fake URLs (>8 triggers prefix selection): f1_train_0000 has SW only,
+    # f1_train_0001 has LW only, and 7 filler shards from f2.
+    urls = [f"file:///f1_train_000{i}.tar" for i in range(2)] + [
+        f"file:///f2_train_000{i}.tar" for i in range(7)
+    ]
+    seen_urls: list[str] = []
+
+    def fake_stream(pairs: list[tuple[str, str]], **_k: object) -> object:
+        for _, u in pairs:
+            seen_urls.append(u)
+            yield tmp_path / u.removeprefix("file:///")
+
+    def fake_stride(tar_path: Path) -> dict[str, list[dict[str, Any]]]:
+        if tar_path.name == "f1_train_0000.tar":
+            return {"f1": [_one_stream_sample(0) for _ in range(4)]}
+        if tar_path.name == "f1_train_0001.tar":
+            return {"f1": [_one_stream_sample(1) for _ in range(4)]}
+        return {"f2": [_one_stream_sample(0), _one_stream_sample(1)]}
+
+    monkeypatch.setattr(stage_e34, "stream_shards_fifo", fake_stream)
+    monkeypatch.setattr(stage_e34, "_stride_non_gold_samples", fake_stride)
+    kernels = vars(stage_e34)["_measure_manifest_autocorr"](
+        urls, tmp_path / "fifo", cache_path=tmp_path / "ac.npz"
+    )
+    assert "file:///f1_train_0001.tar" in seen_urls
+    assert kernels["f1"].shape == (2, 9, 9)
+    # LW stream was measured from f1_train_0001 (not the exact identity kernel).
+    assert not np.allclose(kernels["f1"][1], vars(stage_e34)["_identity_autocorr"]())
+
+
+def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def trip_after_one(_self: AtomicCheckpointSyncer) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls > 1
+
+    monkeypatch.setattr(AtomicCheckpointSyncer, "wall_expired", trip_after_one)
+    out = train_steps(
+        preset="tiny",
+        work_dir=tmp_path / "run",
+        max_steps=5,
+        options=TrainOptions(device=torch.device("cpu"), batch_size=1),
+    )
+    assert out["wall_stopped"] is True
+    assert out["steps_completed"] == 1
+    saved = torch.load(tmp_path / "run" / "ckpts" / "ckpt_latest.pt", weights_only=True)
+    assert saved["step"] == 1
+    assert saved["preset"] == "tiny"
+    with pytest.raises(ValueError, match="does not match"):
+        vars(cloud_mod)["_validate_ckpt_identity"](saved, preset="vit_l_plus", seed=42)
+
+    # When both Drive and HF are set, a Drive failure must not kill a working HF backup.
+    uploaded: list[str] = []
+
+    def fail_drive(_src: Path, _dst: Path) -> None:
+        msg = "drive_full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(cloud_mod, "_atomic_copy", fail_drive)
+    monkeypatch.setattr(
+        "huggingface_hub.HfApi",
+        lambda **_k: SimpleNamespace(
+            create_repo=lambda **_kw: None,
+            upload_file=lambda **kw: uploaded.append(str(kw["path_in_repo"])),
+            super_squash_history=lambda **_kw: None,
+        ),
+    )
+    sync_fn = vars(cloud_mod)["_make_remote_sync_fn"](tmp_path / "drv", "dummy/repo")
+    assert sync_fn is not None
+    ckpt_file = tmp_path / "run" / "ckpts" / "ckpt_latest.pt"
+    sync_fn(ckpt_file)
+    assert uploaded == ["ckpt_latest.pt"]
+
+
+def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
+    fids = np.array([0] * 12 + [1] * 64 + [4] * 12, dtype=np.intp)
+    strata = np.array([0] * 10 + [1, 1] + [0] * 32 + [1] * 32 + [0] * 12, dtype=np.intp)
+    groups = vars(stage_e34)["_stratified_groups"](fids, strata)
+    # Sparse 2-row stratum merges; 32/32 stays split and never collides with fid 4.
+    assert len(np.unique(groups[:12])) == 1
+    assert len(np.unique(groups[12:76])) == 2
+    assert set(groups[12:76]).isdisjoint(set(groups[76:]))
+    assert len(stage_e34.FAMILY_WEIGHTS) == len(stage_e34.FUSED_COMPONENTS)
+    urls = [
+        f"https://x/{f}_train_000{i}.tar" for f in ("a", "b", "c") for i in range(4)
+    ]
+    urls.append("https://x/a_train_gold_0000.tar")
+    picked = vars(stage_e34)["_select_autocorr_urls"](urls)
+    assert len(picked) == 3
+    assert all("_gold" not in u for u in picked)
+    summary = vars(stage_e34)["_category_summary"]([
+        {"status": "flagged", "rank": 1.0, "pct": 0.1},
+        {"status": "ranked", "rank": 2.0, "pct": 0.5},
+    ])
+    assert summary["n_flagged"] == 1
+    assert summary["recall_top_200"] == pytest.approx(0.5)
+    assert summary["recall_top_1pct"] == pytest.approx(0.5)

@@ -34,7 +34,8 @@ jwst-peculiar label survey.yaml          # fit the classifier to your verdicts
 [examples/smacs0723.yaml](https://github.com/SomethingObvious/jwst-peculiar/blob/main/examples/smacs0723.yaml) runs the pipeline on Webb's First Deep Field. The four mosaics total 4.2 GB from MAST.
 
 ```
-cd examples
+git clone https://github.com/SomethingObvious/jwst-peculiar.git
+cd jwst-peculiar/examples
 mkdir mosaics
 curl -L -o mosaics/jw02736-o001_t001_nircam_clear-f090w_i2d.fits "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:JWST/product/jw02736-o001_t001_nircam_clear-f090w_i2d.fits"
 curl -L -o mosaics/jw02736-o001_t001_nircam_clear-f150w_i2d.fits "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:JWST/product/jw02736-o001_t001_nircam_clear-f150w_i2d.fits"
@@ -53,7 +54,7 @@ By default, a stamp requires S/N over 40 and a semimajor axis over 0.12", so sma
 ## Tests
 
 ```
-pip install -e .[dev]
+pip install -e ".[dev]"
 pytest
 cd web && npm ci && npm test
 ```

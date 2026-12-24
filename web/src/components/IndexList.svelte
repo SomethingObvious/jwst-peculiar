@@ -90,7 +90,7 @@
       <input
         class="ctl"
         type="search"
-        placeholder="Filter by key, mosaic or note"
+        placeholder="Filter by key, mosaic, or note"
         spellcheck="false"
         bind:value={filters.text}
         bind:this={filterInput}
@@ -161,6 +161,8 @@
           id="cand-{i}"
           role="option"
           aria-selected={i === current}
+          aria-setsize={order.length}
+          aria-posinset={k + 1}
           tabindex="-1"
           onclick={() => {
             onselect(i);

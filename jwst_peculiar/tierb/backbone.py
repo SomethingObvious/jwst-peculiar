@@ -183,8 +183,8 @@ def _precompute_axial_rope(coords: torch.Tensor, head_dim: int) -> RopeTable:
     return torch.cos(ang)[None, None, :, :], torch.sin(ang)[None, None, :, :]
 
 
-def _apply_axial_rope(x: torch.Tensor, rope: RopeTable) -> torch.Tensor:
-    """Apply precomputed FP32 2D axial rotary embeddings to (B, H, T, d_h)."""
+def apply_axial_rope(x: torch.Tensor, rope: RopeTable) -> torch.Tensor:
+    """Apply precomputed FP32 rotary embeddings to (B, H, T, d_h)."""
     cos, sin = rope
     half = cos.shape[-1]
     d_h = x.shape[-1]
@@ -193,19 +193,6 @@ def _apply_axial_rope(x: torch.Tensor, rope: RopeTable) -> torch.Tensor:
     rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
     out = torch.cat([rot, x_f[..., 2 * half :]], dim=-1) if 2 * half < d_h else rot
     return out.to(dtype=x.dtype)
-
-
-class RMSNorm(nn.Module):
-    """Apply native fused root-mean-square layer normalisation."""
-
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    @override
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x, (self.weight.shape[0],), self.weight, self.eps)
 
 
 class SwiGLUBlock(nn.Module):
@@ -218,13 +205,13 @@ class SwiGLUBlock(nn.Module):
         super().__init__()
         self.num_heads = cfg.num_heads
         self.head_dim = cfg.embed_dim // cfg.num_heads
-        self.norm1 = RMSNorm(cfg.embed_dim)
+        self.norm1 = nn.RMSNorm(cfg.embed_dim, eps=1e-6)
         self.qkv = nn.Linear(cfg.embed_dim, 3 * cfg.embed_dim, bias=False)
-        self.q_norm = RMSNorm(self.head_dim)
-        self.k_norm = RMSNorm(self.head_dim)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
         self.proj = nn.Linear(cfg.embed_dim, cfg.embed_dim, bias=False)
         self.ls1 = nn.Parameter(torch.full((cfg.embed_dim,), LAYERSCALE_INIT))
-        self.norm2 = RMSNorm(cfg.embed_dim)
+        self.norm2 = nn.RMSNorm(cfg.embed_dim, eps=1e-6)
         self.w12 = nn.Linear(cfg.embed_dim, 2 * cfg.mlp_dim, bias=False)
         self.w3 = nn.Linear(cfg.mlp_dim, cfg.embed_dim, bias=False)
         self.ls2 = nn.Parameter(torch.full((cfg.embed_dim,), LAYERSCALE_INIT))
@@ -238,8 +225,8 @@ class SwiGLUBlock(nn.Module):
         bsz, seq, dim = x.shape
         qkv = self.qkv(x).view(bsz, seq, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = _apply_axial_rope(self.q_norm(q).transpose(1, 2), rope)
-        k = _apply_axial_rope(self.k_norm(k).transpose(1, 2), rope)
+        q = apply_axial_rope(self.q_norm(q).transpose(1, 2), rope)
+        k = apply_axial_rope(self.k_norm(k).transpose(1, 2), rope)
         out = F.scaled_dot_product_attention(
             q, k, v.transpose(1, 2), attn_mask=attn_mask
         )
@@ -427,7 +414,7 @@ class JEPAPredictor(nn.Module):
             )
             for _ in range(pred_depth)
         ])
-        self.norm = RMSNorm(pred_dim)
+        self.norm = nn.RMSNorm(pred_dim, eps=1e-6)
         self.out_proj = nn.Linear(pred_dim, cfg.embed_dim)
 
     @override
@@ -479,7 +466,7 @@ class PixelReconstructionDecoder(nn.Module):
             )
             for _ in range(cfg.dec_depth)
         ])
-        self.norm = RMSNorm(cfg.dec_dim)
+        self.norm = nn.RMSNorm(cfg.dec_dim, eps=1e-6)
         self.band_head = nn.Sequential(
             nn.Linear(cfg.dec_dim + OPT_META_DIM, cfg.dec_dim),
             nn.GELU(),
@@ -556,7 +543,7 @@ class JWSTFoundationBackbone(nn.Module):
         self.blocks = nn.ModuleList([
             SwiGLUBlock(self.cfg) for _ in range(self.cfg.depth)
         ])
-        self.norm = RMSNorm(self.cfg.embed_dim)
+        self.norm = nn.RMSNorm(self.cfg.embed_dim, eps=1e-6)
         self.jepa_predictor = JEPAPredictor(self.cfg)
         self.decoder = PixelReconstructionDecoder(self.cfg)
 
@@ -722,16 +709,7 @@ class FP32MasterEMA:
             for n, s in zip(self._names, self._shadows, strict=True)
         ]
         weight = 1.0 - self.decay
-        foreach_lerp = getattr(torch, "_foreach_lerp_", None)
-        if foreach_lerp is not None:
-            try:
-                foreach_lerp(self._shadows, src, weight)
-            except RuntimeError:
-                pass
-            else:
-                return
-        for s_t, p_t in zip(self._shadows, src, strict=True):
-            s_t.lerp_(p_t, weight)
+        torch._foreach_lerp_(self._shadows, src, weight)  # pyright: ignore[reportPrivateUsage,reportPrivateImportUsage]
 
     @torch.no_grad()
     def copy_to(self, teacher: nn.Module) -> None:
@@ -744,16 +722,7 @@ class FP32MasterEMA:
             src.append(self.shadow[name].to(dtype=param.dtype, device=param.device))
         if not dst:
             return
-        foreach_copy = getattr(torch, "_foreach_copy_", None)
-        if foreach_copy is not None:
-            try:
-                foreach_copy(dst, src)
-            except RuntimeError:
-                pass
-            else:
-                return
-        for d_t, s_t in zip(dst, src, strict=True):
-            d_t.copy_(s_t)
+        torch._foreach_copy_(dst, src)  # pyright: ignore[reportPrivateUsage,reportPrivateImportUsage]
 
 
 def _epps_pulley_quadrature(

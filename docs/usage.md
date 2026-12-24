@@ -1,6 +1,6 @@
 # Usage
 
-Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs.
+Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs; see [discovery.md](discovery.md) for multi-axis EVT discovery (`discover`) and [tierb.md](tierb.md) for the Tier B multi-engine architecture. Setting `detect: chi2` in the config detects on an inverse-variance multi-band chi2 stack instead of a single filter.
 
 ## Config
 
@@ -26,19 +26,22 @@ Without `fields`, every mosaic matching the pattern in the detect band becomes a
 
 ```
 jwst-peculiar init mosaics survey.yaml               write a config from the file names
+jwst-peculiar init mosaics survey.yaml --all-bands   keep every available band in the config
 jwst-peculiar check survey.yaml                      report what the config finds
 jwst-peculiar run survey.yaml                        run check, cut, embed, rank, colour, and compact
 jwst-peculiar cut survey.yaml                        detect, measure, flag, and cut stamps
 jwst-peculiar embed survey.yaml                      compute Zoobot embeddings for the stamps
 jwst-peculiar rank survey.yaml -n 500                write the rarest systems to rank.csv
+jwst-peculiar rank survey.yaml --diverse -n 500      diversify the top list with greedy DPP
 jwst-peculiar rank survey.yaml --sample -n 200       draw a random batch to label
 jwst-peculiar rank survey.yaml --reference big.yaml  rank against another run as well
 jwst-peculiar rank survey.yaml --colour -n 300       write the oddest colours to colour.csv
+jwst-peculiar discover survey.yaml -n 500            score multi-axis EVT anomalies into discover.csv
 jwst-peculiar like survey.yaml 150.1192,2.2058       find the objects most like these
 jwst-peculiar view survey.yaml --list sample.csv     open a list in the viewer
 jwst-peculiar label survey.yaml                      fit the classifier to verdicts
-jwst-peculiar compact survey.yaml -n 500             build the compact list
-jwst-peculiar view survey.yaml --export site/        export a list as a static site
+jwst-peculiar compact survey.yaml -n 500             build the compact list (add --lanes or --xd)
+jwst-peculiar view survey.yaml --export site/        export a list (and its verdicts/notes) as a static site
 ```
 
 `check` lists the fields, any missing mosaics, the memory and disk space a run requires, the device `embed` will use, and whether the Zoobot weights are already downloaded. It also stops on a misspelled key. `run` executes `check`, `cut`, `embed`, `rank`, and (when F115W, F150W, F277W, and F444W are present) `rank --colour` and `compact`, stopping at the first step that fails. Options passed after the config go to `cut`, such as `run survey.yaml --redo`.

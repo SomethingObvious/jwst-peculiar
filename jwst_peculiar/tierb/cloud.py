@@ -18,12 +18,16 @@ import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+import urllib.parse
 import urllib.request
 
+import huggingface_hub
+from huggingface_hub.errors import RemoteEntryNotFoundError
 import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 
+from jwst_peculiar.tierb.autopilot import WALL_STOP_EXIT_CODE
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     NUM_BAND_TOKENS,
@@ -72,7 +76,6 @@ CEILING_PAIR_BITS_MIN = 4.0
 CEILING_EFF_RATIO_MIN = 0.50
 CEILING_RECALL_1PCT_MIN = 0.20
 ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
-VALID_STAGE0_GATES = frozenset({"0.1", "0.2", "0.3", "0.4", "0.5"})
 
 
 @dataclass(frozen=True)
@@ -94,9 +97,11 @@ class TrainOptions:
     band_drop_prob: float = 0.0
     band_drop_weight: float = 0.25
     init_weights: Path | None = None
+    seed: int | None = None
 
 
-def _move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
+def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
+    """Move a packed variable-band batch to `device`."""
     nb = device.type == "cuda"
     return PackedBandInputs(
         flux_ref=packed.flux_ref.to(device=device, non_blocking=nb),
@@ -119,7 +124,7 @@ def _hf_token_for_url(url: str) -> str | None:
 
 def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
     with (
-        urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 URL uses a validated https or file scheme.
+        urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 URL uses a validated http, https, or file scheme.
         tmp.open("wb") as out,
     ):
         shutil.copyfileobj(resp, out, length=1024 * 1024)
@@ -131,14 +136,19 @@ def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
 
 
 def _download_direct(url: str, dst: Path) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https", "file"}:
+        msg = f"Unsupported shard URL scheme: {url!r}"
+        raise ValueError(msg)
     tmp = dst.with_name(f"{dst.name}.tmp")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "jwst-tierb/1.0"}
+    req = urllib.request.Request(  # noqa: S310 URL scheme validated above.
+        url, headers={"User-Agent": "jwst-tierb/1.0"}
+    )
     if url.startswith("https://huggingface.co/"):
         tok = _hf_token_for_url(url)
         if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-    req = urllib.request.Request(url, headers=headers)  # noqa: S310 URL uses a validated https or file scheme.
+            req.add_unredirected_header("Authorization", f"Bearer {tok}")
     for attempt in range(3):
         try:
             _fetch_once(req, tmp, dst)
@@ -259,6 +269,7 @@ class AtomicCheckpointSyncer:
         self.t_last_ckpt = self.t_start
         self._thread: threading.Thread | None = None
         self._sync_error: BaseException | None = None
+        self._consecutive_failures = 0
 
     def should_checkpoint(self) -> bool:
         """Return True when the 35-minute checkpoint cadence has elapsed."""
@@ -275,6 +286,8 @@ class AtomicCheckpointSyncer:
             self.sync_fn(dst)
         except BaseException as exc:  # noqa: BLE001 Re-raise sync errors on join.
             self._sync_error = exc
+        else:
+            self._consecutive_failures = 0
 
     def save_atomic(self, writer: Callable[[Path], None]) -> Path:
         """Write a temporary checkpoint, replace the latest atomically, and sync."""
@@ -283,12 +296,29 @@ class AtomicCheckpointSyncer:
         dst = self.local_dir / "ckpt_latest.pt"
         try:
             writer(tmp)
-            self.wait_sync()
-            tmp.replace(dst)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
             raise
+        try:
+            self.wait_sync()
+        except Exception as exc:
+            if self._thread is not None:
+                # Keep the fresh local checkpoint before surfacing the upload timeout.
+                with contextlib.suppress(OSError):
+                    tmp.replace(dst)
+                raise
+            self._consecutive_failures += 1
+            if self._consecutive_failures > 2:  # noqa: PLR2004 Fail after 3 consecutive sync errors.
+                with contextlib.suppress(OSError):
+                    tmp.replace(dst)
+                raise
+            sys.stderr.write(
+                f"[tierb.cloud] previous sync failed "
+                f"({self._consecutive_failures}/3): {exc}\n"
+            )
+            sys.stderr.flush()
+        tmp.replace(dst)
         self.t_last_ckpt = time.monotonic()
         if self.sync_fn is not None:
             self._sync_error = None
@@ -325,6 +355,26 @@ def _atomic_copy(src: Path, dst: Path) -> None:
         raise
 
 
+def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
+    api = huggingface_hub.HfApi(token=os.environ.get("HF_TOKEN"))
+    if hf_repo not in created:
+        api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+        created.add(hf_repo)
+    api.upload_file(
+        path_or_fileobj=str(src),
+        path_in_repo=src.name,
+        repo_id=hf_repo,
+        repo_type="model",
+    )
+    if src.name == "ckpt_latest.pt":
+        with contextlib.suppress(Exception):
+            api.super_squash_history(
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message="Squash rolling checkpoint LFS history",
+            )
+
+
 def _make_remote_sync_fn(
     sync_dir: Path | None, hf_repo: str | None
 ) -> Callable[[Path], None] | None:
@@ -333,34 +383,35 @@ def _make_remote_sync_fn(
     created: set[str] = set()
 
     def _sync(src: Path) -> None:
+        targets: list[tuple[str, Callable[[], None]]] = []
         if sync_dir is not None:
-            _atomic_copy(src, sync_dir / src.name)
+            targets.append(("Drive", lambda: _atomic_copy(src, sync_dir / src.name)))
         if hf_repo is not None:
-            from huggingface_hub import (  # noqa: PLC0415 The hub package is optional.
-                HfApi,
-            )
-
-            api = HfApi(token=os.environ.get("HF_TOKEN"))
-            if hf_repo not in created:
-                api.create_repo(
-                    repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
-                )
-                created.add(hf_repo)
-            api.upload_file(
-                path_or_fileobj=str(src),
-                path_in_repo=src.name,
-                repo_id=hf_repo,
-                repo_type="model",
-            )
-            if src.name == "ckpt_latest.pt":
-                with contextlib.suppress(Exception):
-                    api.super_squash_history(
-                        repo_id=hf_repo,
-                        repo_type="model",
-                        commit_message="Squash rolling checkpoint LFS history",
-                    )
+            targets.append(("HF", lambda: _upload_to_hf(src, hf_repo, created)))
+        errs: list[Exception] = []
+        for label, fn in targets:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 Try both backup destinations before raising.
+                sys.stderr.write(f"[tierb.cloud] {label} sync failed: {exc}\n")
+                sys.stderr.flush()
+                errs.append(exc)
+        if len(errs) == len(targets):
+            raise errs[0]
 
     return _sync
+
+
+def _ckpt_step(path: Path) -> int:
+    try:
+        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except OSError:
+        raise
+    except Exception as exc:  # noqa: BLE001 Corrupt candidate loses to any valid checkpoint.
+        sys.stderr.write(f"[tierb.cloud] ignoring corrupt checkpoint {path}: {exc}\n")
+        sys.stderr.flush()
+        return -1
+    return int(raw.get("step", -1)) if isinstance(raw, dict) else -1
 
 
 def _restore_checkpoint_from_sync(
@@ -369,45 +420,43 @@ def _restore_checkpoint_from_sync(
     local_ckpt = local_dir / "ckpt_latest.pt"
     if local_ckpt.exists():
         return
+    candidates: list[Path] = []
     if sync_dir is not None:
         remote_ckpt = sync_dir / "ckpt_latest.pt"
         if remote_ckpt.exists():
-            _atomic_copy(remote_ckpt, local_ckpt)
-            return
+            candidates.append(remote_ckpt)
     if hf_repo is not None:
-        from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
-            hf_hub_download,
+        token = os.environ.get("HF_TOKEN")
+        huggingface_hub.HfApi(token=token).create_repo(
+            repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
         )
-
-        with contextlib.suppress(Exception):
-            dl = Path(
-                hf_hub_download(
-                    repo_id=hf_repo,
-                    filename="ckpt_latest.pt",
-                    repo_type="model",
-                    token=os.environ.get("HF_TOKEN"),
+        with contextlib.suppress(RemoteEntryNotFoundError):
+            candidates.append(
+                Path(
+                    huggingface_hub.hf_hub_download(
+                        repo_id=hf_repo,
+                        filename="ckpt_latest.pt",
+                        repo_type="model",
+                        token=token,
+                    )
                 )
             )
-            _atomic_copy(dl, local_ckpt)
+    if not candidates:
+        return
+    newest = max(candidates, key=_ckpt_step)
+    _atomic_copy(newest, local_ckpt)
 
 
-def safe_colab_unassign(syncer: AtomicCheckpointSyncer | None = None) -> None:
-    """Join the checkpoint upload and immediately release the hosted Colab runtime."""
+def safe_colab_unassign() -> None:
+    """Release the hosted Colab runtime when available."""
     try:
-        if syncer is not None:
-            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
-    except BaseException as exc:  # noqa: BLE001 Always proceed to runtime.unassign().
-        sys.stderr.write(f"[tierb.cloud] sync failed before unassign: {exc}\n")
-        sys.stderr.flush()
-    finally:
-        try:
-            from google.colab import (  # type: ignore[import-not-found]  # noqa: PLC0415 Colab runtime is optional.
-                runtime,
-            )
+        from google.colab import (  # type: ignore[import-not-found]  # noqa: PLC0415 Colab runtime is optional.
+            runtime,
+        )
 
-            runtime.unassign()
-        except (ImportError, AttributeError, RuntimeError):
-            pass
+        runtime.unassign()
+    except (ImportError, AttributeError, RuntimeError):
+        pass
 
 
 def export_inference_safetensors(model: JWSTFoundationBackbone, dst: Path) -> Path:
@@ -772,6 +821,8 @@ class _TrainState:
     ema: FP32MasterEMA
     opt: torch.optim.Optimizer
     start_step: int
+    preset: str
+    seed: int | None = None
 
 
 def _train_one_step(
@@ -788,7 +839,7 @@ def _train_one_step(
     last_stats: dict[str, Any] = {}
     for micro in range(accum):
         packed = (
-            _move_packed(next(opts.batch_iter), device)
+            move_packed(next(opts.batch_iter), device)
             if opts.batch_iter is not None
             else _make_dummy_packed(
                 device, d4_k=(step + micro) % 8, batch_size=opts.batch_size
@@ -805,7 +856,9 @@ def _train_one_step(
         )
         (loss / float(accum)).backward()  # type: ignore[no-untyped-call]
         loss_acc = loss_acc + loss.detach().float() / float(accum)
-    torch.nn.utils.clip_grad_norm_(state.student.parameters(), 1.0)
+    torch.nn.utils.clip_grad_norm_(
+        state.student.parameters(), 1.0, error_if_nonfinite=True
+    )
     state.opt.step()
     return loss_acc, last_stats
 
@@ -839,15 +892,16 @@ def _make_state_writer(
                 for k, v in student_sd.items()
             }
             opt_sd = _cast_opt_state(opt_sd, to_bf16=True)
-        torch.save(
-            {
-                "step": step,
-                "student": student_sd,
-                "opt": opt_sd,
-                "ema_shadow": state.ema.state_dict(),
-            },
-            path,
-        )
+        payload: dict[str, Any] = {
+            "step": step,
+            "preset": state.preset,
+            "student": student_sd,
+            "opt": opt_sd,
+            "ema_shadow": state.ema.state_dict(),
+        }
+        if state.seed is not None:
+            payload["seed"] = state.seed
+        torch.save(payload, path)
 
     return _write
 
@@ -867,9 +921,6 @@ def scheduled_lr(step: int, max_steps: int, base_lr: float) -> float:
         return base_lr * (0.1 + 0.9 * float(step + 1) / float(warmup))
     progress = min(1.0, float(step - warmup) / float(max(1, max_steps - warmup)))
     return base_lr * (0.05 + 0.475 * (1.0 + math.cos(math.pi * progress)))
-
-
-_scheduled_lr = scheduled_lr
 
 
 def _set_optimizer_lr(opt: torch.optim.Optimizer, lr: float) -> None:
@@ -929,7 +980,20 @@ def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
     return {k: v.float() if v.is_floating_point() else v for k, v in raw.items()}
 
 
-def _init_training_state(  # noqa: PLR0913 Init-weights is keyword-only.
+def _validate_ckpt_identity(
+    st: dict[str, Any], *, preset: str, seed: int | None
+) -> None:
+    saved_preset = st.get("preset")
+    if saved_preset is not None and str(saved_preset) != preset:
+        msg = f"Checkpoint preset {saved_preset!r} does not match {preset!r}."
+        raise ValueError(msg)
+    saved_seed = st.get("seed")
+    if seed is not None and saved_seed is not None and int(saved_seed) != seed:
+        msg = f"Checkpoint seed {saved_seed} does not match requested seed {seed}."
+        raise ValueError(msg)
+
+
+def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-only.
     preset: str,
     *,
     work_dir: Path,
@@ -937,6 +1001,7 @@ def _init_training_state(  # noqa: PLR0913 Init-weights is keyword-only.
     device: torch.device,
     grad_checkpointing: bool = False,
     init_weights: Path | None = None,
+    seed: int | None = None,
 ) -> _TrainState:
     _configure_cuda_tf32(device)
     cfg = replace(BACKBONE_PRESETS[preset], grad_checkpointing=grad_checkpointing)
@@ -951,6 +1016,7 @@ def _init_training_state(  # noqa: PLR0913 Init-weights is keyword-only.
     ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
     if ckpt.exists():
         st = torch.load(ckpt, map_location="cpu", weights_only=True)
+        _validate_ckpt_identity(st, preset=preset, seed=seed)
         student.load_state_dict({
             k: v.float() if v.is_floating_point() else v
             for k, v in st["student"].items()
@@ -971,7 +1037,7 @@ def _init_training_state(  # noqa: PLR0913 Init-weights is keyword-only.
         ema.load_state_dict(ema_state)
         ema.to(device)
     ema.copy_to(teacher)
-    return _TrainState(student, teacher, ema, opt, start_step)
+    return _TrainState(student, teacher, ema, opt, start_step, preset=preset, seed=seed)
 
 
 def _snapshot_teacher_ema_cpu(
@@ -1053,7 +1119,7 @@ def _parse_stage0_gates(gates: str) -> set[str]:
     if cleaned in {"", "all"}:
         return set(ALL_STAGE0_GATES)
     selected = {part.strip() for part in cleaned.split(",") if part.strip()}
-    unknown = selected - VALID_STAGE0_GATES
+    unknown = selected - ALL_STAGE0_GATES
     if unknown:
         msg = f"Unknown Stage 0 gate(s): {sorted(unknown)}."
         raise ValueError(msg)
@@ -1137,7 +1203,43 @@ def run_stage0_gates(
             syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
         finally:
             if unassign:
-                safe_colab_unassign(None)
+                safe_colab_unassign()
+
+
+def _flush_if_advanced(
+    syncer: AtomicCheckpointSyncer,
+    completed: int,
+    state: _TrainState,
+    *,
+    compact: bool,
+) -> None:
+    if completed > state.start_step:
+        syncer.save_atomic(_make_state_writer(completed, state, compact=compact))
+
+
+def _try_train_step(
+    state: _TrainState,
+    *,
+    device: torch.device,
+    step: int,
+    opts: TrainOptions,
+    bad_steps: int,
+) -> tuple[torch.Tensor | None, dict[str, Any], int]:
+    try:
+        loss, stats = _train_one_step(state, device=device, step=step, options=opts)
+    except RuntimeError as exc:
+        if "non-finite" not in str(exc).lower():
+            raise
+        state.opt.zero_grad(set_to_none=True)
+        bad_steps += 1
+        sys.stderr.write(
+            f"[train] skipped non-finite gradient at step={step + 1} ({bad_steps}/5)\n"
+        )
+        sys.stderr.flush()
+        if bad_steps >= 5:  # noqa: PLR2004 Abort after 5 consecutive bad steps.
+            raise
+        return None, {}, bad_steps
+    return loss, stats, 0
 
 
 def _run_training_loop(
@@ -1147,34 +1249,37 @@ def _run_training_loop(
     max_steps: int,
     device: torch.device,
     opts: TrainOptions,
-) -> tuple[int, torch.Tensor]:
-    completed = state.start_step
-    last_loss = torch.zeros((), device=device, dtype=torch.float32)
-    log_every = max(1, opts.log_interval)
+) -> tuple[int, torch.Tensor, bool]:
+    completed, bad_steps = state.start_step, 0
+    init_loss = 0.0 if state.start_step >= max_steps else float("nan")
+    last_loss = torch.tensor(init_loss, device=device, dtype=torch.float32)
+    wall_stopped, log_every = False, max(1, opts.log_interval)
     for step in range(state.start_step, max_steps):
         if syncer.wall_expired():
-            if completed > state.start_step:
-                syncer.save_atomic(
-                    _make_state_writer(completed, state, compact=opts.compact_ckpt)
-                )
+            wall_stopped = True
+            _flush_if_advanced(syncer, completed, state, compact=opts.compact_ckpt)
             break
-        lr_val = _scheduled_lr(step, max_steps, opts.lr)
+        lr_val = scheduled_lr(step, max_steps, opts.lr)
         _set_optimizer_lr(state.opt, lr_val)
         t0 = time.perf_counter()
         try:
-            last_loss, stats = _train_one_step(
-                state, device=device, step=step, options=opts
+            step_loss, stats, bad_steps = _try_train_step(
+                state, device=device, step=step, opts=opts, bad_steps=bad_steps
             )
         except StopIteration:
-            if completed > state.start_step:
-                syncer.save_atomic(
-                    _make_state_writer(completed, state, compact=opts.compact_ckpt)
-                )
+            _flush_if_advanced(syncer, completed, state, compact=opts.compact_ckpt)
             break
-        state.ema.update(state.student)
-        state.ema.copy_to(state.teacher)
+        except Exception:
+            _flush_if_advanced(syncer, completed, state, compact=opts.compact_ckpt)
+            raise
+        if step_loss is not None:
+            last_loss = step_loss
+            state.ema.update(state.student)
+            state.ema.copy_to(state.teacher)
         completed = step + 1
-        if completed in {1, max_steps} or completed % log_every == 0:
+        if step_loss is not None and (
+            completed in {1, max_steps} or completed % log_every == 0
+        ):
             _log_train_step(
                 completed,
                 max_steps,
@@ -1186,7 +1291,7 @@ def _run_training_loop(
             syncer.save_atomic(
                 _make_state_writer(completed, state, compact=opts.compact_ckpt)
             )
-    return completed, last_loss
+    return completed, last_loss, wall_stopped
 
 
 def train_steps(
@@ -1217,24 +1322,28 @@ def train_steps(
             device=device,
             grad_checkpointing=opts.grad_checkpointing,
             init_weights=opts.init_weights,
+            seed=opts.seed,
         )
         if opts.compile_trunk and device.type == "cuda":
             state.student.compile_blocks()
             state.teacher.compile_blocks()
-        completed, last_loss = _run_training_loop(
+        completed, last_loss, wall_stopped = _run_training_loop(
             state, syncer, max_steps=max_steps, device=device, opts=opts
         )
         mile = export_inference_safetensors(
             state.teacher, work_dir / "milestones" / f"{preset}_bf16.safetensors"
         )
         if sync_fn is not None:
-            syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
-            sync_fn(mile)
+            try:
+                syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
+            finally:
+                sync_fn(mile)
         return {
             "preset": preset,
             "steps_completed": completed,
             "last_loss": float(last_loss),
             "milestone": str(mile),
+            "wall_stopped": wall_stopped,
         }
     finally:
         close_fn = getattr(opts.batch_iter, "close", None)
@@ -1244,7 +1353,7 @@ def train_steps(
             syncer.wait_sync(timeout_s=UPLOAD_JOIN_TIMEOUT)
         finally:
             if unassign:
-                safe_colab_unassign(None)
+                safe_colab_unassign()
 
 
 def _stage0_report_ok(out: dict[str, Any]) -> bool:
@@ -1256,12 +1365,8 @@ def _resolve_shard_manifest(
 ) -> Path | None:
     if manifest is not None or not hf_shard_repo:
         return manifest
-    from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
-        hf_hub_download,
-    )
-
     return Path(
-        hf_hub_download(
+        huggingface_hub.hf_hub_download(
             repo_id=hf_shard_repo,
             filename="shard_manifest.json",
             repo_type="dataset",
@@ -1289,38 +1394,49 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--compile-trunk", action="store_true")
     parser.add_argument("--ckpt-interval-min", type=float, default=35.0)
     parser.add_argument("--compact-ckpt", action="store_true")
-    parser.add_argument("--band-drop-prob", type=float, default=0.0)
+    parser.add_argument(
+        "--band-drop-prob",
+        type=float,
+        default=0.0,
+        help="Band-drop consistency prob (0.0 uses 35%% default; >0 overrides it).",
+    )
     parser.add_argument("--band-drop-weight", type=float, default=0.25)
     parser.add_argument("--init-weights", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--unassign", action="store_true")
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the Tier B Colab CLI for Stage 0 smoke and Stage 1/2 training."""
-    args = _parse_cloud_args(argv)
-    if args.mode == "stage0":
-        out = run_stage0_gates(
-            args.work_dir,
-            preset=args.preset,
-            unassign=args.unassign,
-            gates=args.gates,
-            grad_checkpointing=args.grad_checkpointing,
-        )
-        ok = _stage0_report_ok(out)
-    else:
-        batch_iter = None
+def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    try:
         manifest_p = _resolve_shard_manifest(args.shard_manifest, args.hf_shard_repo)
-        if manifest_p is not None:
-            from jwst_peculiar.tierb.harvest import (  # noqa: PLC0415 Local import avoids a circular dependency with harvest.
-                iter_packed_shard_batches,
-            )
+        if manifest_p is None:
+            msg = "train mode requires --shard-manifest or --hf-shard-repo."
+            raise SystemExit(msg)
+        from jwst_peculiar.tierb.harvest import (  # noqa: PLC0415 Local import avoids a circular dependency with harvest.
+            iter_packed_shard_batches,
+        )
 
-            batch_iter = iter_packed_shard_batches(
-                manifest_p,
-                fifo_dir=args.work_dir / "fifo",
-                batch_size=args.batch_size,
+        # Restore before reading step so fresh VMs shift the shard shuffle seed too.
+        ckpt_dir = args.work_dir / "ckpts"
+        _restore_checkpoint_from_sync(ckpt_dir, args.sync_dir, args.hf_repo)
+        ckpt_p = ckpt_dir / "ckpt_latest.pt"
+        step_offset = (
+            int(
+                torch.load(ckpt_p, map_location="cpu", weights_only=True, mmap=True)[
+                    "step"
+                ]
             )
+            if ckpt_p.exists()
+            else 0
+        )
+        torch.manual_seed(args.seed + step_offset)
+        batch_iter = iter_packed_shard_batches(
+            manifest_p,
+            fifo_dir=args.work_dir / "fifo",
+            batch_size=args.batch_size,
+            seed=args.seed + step_offset,
+        )
         opts = TrainOptions(
             batch_size=args.batch_size,
             grad_accum_steps=args.grad_accum_steps,
@@ -1334,20 +1450,44 @@ def main(argv: list[str] | None = None) -> int:
             band_drop_prob=args.band_drop_prob,
             band_drop_weight=args.band_drop_weight,
             init_weights=args.init_weights,
+            seed=args.seed,
         )
         out = train_steps(
             preset=args.preset,
             work_dir=args.work_dir,
             max_steps=args.max_steps,
-            unassign=args.unassign,
+            unassign=False,
             options=opts,
         )
-        ok = (
-            bool(np.isfinite(float(out["last_loss"])))
-            and int(out["steps_completed"]) >= args.max_steps
+        finite = bool(np.isfinite(float(out["last_loss"])))
+        if out.get("wall_stopped") and finite:
+            rc = WALL_STOP_EXIT_CODE
+        elif finite and int(out["steps_completed"]) >= args.max_steps:
+            rc = 0
+        else:
+            rc = 1
+        return out, rc
+    finally:
+        if args.unassign:
+            safe_colab_unassign()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the Tier B Colab CLI for Stage 0 smoke and Stage 1/2 training."""
+    args = _parse_cloud_args(argv)
+    if args.mode == "stage0":
+        out = run_stage0_gates(
+            args.work_dir,
+            preset=args.preset,
+            unassign=args.unassign,
+            gates=args.gates,
+            grad_checkpointing=args.grad_checkpointing,
         )
+        rc = 0 if _stage0_report_ok(out) else 1
+    else:
+        out, rc = _run_train_cli(args)
     sys.stdout.write(json.dumps(out, indent=2) + "\n")
-    return 0 if ok else 1
+    return rc
 
 
 if __name__ == "__main__":

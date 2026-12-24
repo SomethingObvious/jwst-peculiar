@@ -526,6 +526,21 @@ class DeconfoundedReferenceIndex:
         )
         return np.asarray(same_field | same_prog | cone, dtype=bool)
 
+    def _cap_pool_per_field(self, pool: Ints, *, cohort: int) -> Ints:
+        """Limit any single field to half the cohort so LOO retains cross-field rows."""
+        cap = max(cohort // 2, 1)
+        counts: dict[int, int] = {}
+        kept: list[int] = []
+        for idx in pool.tolist():
+            fid = int(self.field_ids[idx])
+            n_f = counts.get(fid, 0)
+            if n_f < cap:
+                counts[fid] = n_f + 1
+                kept.append(idx)
+                if len(kept) >= cohort:
+                    break
+        return np.asarray(kept, dtype=np.intp)
+
     def _gather_pool(
         self,
         init_cand: Ints,
@@ -542,9 +557,9 @@ class DeconfoundedReferenceIndex:
             excl = self._candidate_excluded(
                 cand, xyz_q=xyz_q, field_id=field_id, program_mask=prog_mask
             )
-            pool = cand[~excl]
+            pool = self._cap_pool_per_field(cand[~excl], cohort=cohort)
             if len(pool) >= cohort or ask >= n_ref:
-                return np.asarray(pool[:cohort], dtype=np.intp)
+                return pool
             ask = min(n_ref, max(ask * 2, cohort))
             _, raw = self.u_tree.query(uq_row, k=ask)
             cand = np.atleast_1d(np.asarray(raw, dtype=np.intp))
@@ -561,6 +576,53 @@ class DeconfoundedReferenceIndex:
         nbrs = np.asarray(raw_nbrs, dtype=np.intp).reshape(len(uq_std), -1)
         return xyz_q, q_fields, q_progs, uq_std, nbrs
 
+    def _loo_cohort_score(self, pool: Ints, d_query: float, take: int) -> float:
+        """Return the cohort-calibrated LOO z-score, or NaN when calibration fails.
+
+        Baseline rows apply the same field, program, and sky-cone exclusion as
+        queries, and scale their neighbour count to match the query's top
+        fraction (`take / len(pool)`) across each baseline row's eligible set.
+        """
+        n_pool = len(pool)
+        if n_pool < 2:  # noqa: PLR2004 Need at least 2 baseline rows for a scale.
+            return math.nan
+        sim = self.z_ref[pool] @ self.z_ref[pool].T
+        f_p, p_p, xyz_p = (
+            self.field_ids[pool],
+            self.program_masks[pool],
+            self.xyz_ref[pool],
+        )
+        sim[
+            (f_p[:, None] == f_p[None, :])
+            | ((p_p[:, None] & p_p[None, :]) != np.uint64(0))
+            | (
+                np.linalg.norm(xyz_p[:, None, :] - xyz_p[None, :, :], axis=2)
+                <= self.cone_chord
+            )
+        ] = -np.inf
+        n_valid = np.sum(np.isfinite(sim), axis=1)
+        valid_idx = np.flatnonzero(n_valid >= take)
+        if len(valid_idx) < min(n_pool, 20):
+            return math.nan
+        base = np.array(
+            [
+                1.0
+                - float(
+                    np.mean(
+                        np.partition(
+                            sim[i],
+                            -(tk := max(1, round(take * int(n_valid[i]) / n_pool))),
+                        )[-tk:]
+                    )
+                )
+                for i in valid_idx.tolist()
+            ],
+            dtype=np.float64,
+        )
+        med = float(np.median(base))
+        mad = 1.4826 * float(np.median(np.abs(base - med)))
+        return (d_query - med) / max(mad, SCALE_ZERO_TOL)
+
     def query_cohort_ood(
         self,
         z_query: npt.NDArray[np.floating[Any]],
@@ -569,7 +631,7 @@ class DeconfoundedReferenceIndex:
         cohort: int = 200,
         k: int = 15,
     ) -> Floats:
-        """Compute cross-program, sky-excluded covariate-cohort kNN cosine distances."""
+        """Compute LOO-calibrated cross-program, sky-excluded cohort OOD z-scores."""
         zq = np.asarray(z_query, dtype=np.float32)
         _validate_meta_len(q_meta, len(zq))
         if len(zq) == 0:
@@ -593,7 +655,8 @@ class DeconfoundedReferenceIndex:
                 continue
             dists = 1.0 - (self.z_ref[pool] @ zq[i])
             take = min(k, len(dists))
-            out[i] = float(np.mean(np.partition(dists, take - 1)[:take]))
+            d_query = float(np.mean(np.partition(dists, take - 1)[:take]))
+            out[i] = self._loo_cohort_score(pool, d_query, take)
         return out
 
 

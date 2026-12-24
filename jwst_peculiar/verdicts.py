@@ -20,6 +20,7 @@ _FIELDS = ["key", "verdict", "star", "note", "updated"]
 # A save takes milliseconds, so a lock this old was left by a viewer that died.
 STALE_LOCK = 10.0
 _REPLACE_TRIES = 10
+csv.field_size_limit(1 << 20)
 
 
 def _reap_stale(lock: Path) -> bool:
@@ -45,8 +46,8 @@ def _take(lock: Path) -> int:
             if _reap_stale(lock):
                 continue
             if time.monotonic() - start > 2 * STALE_LOCK:
-                msg = f"{lock} is held by another viewer."
-                raise TimeoutError(msg) from None
+                msg = f"{lock} is held by another viewer or the folder is read-only."
+                raise OSError(msg) from None
             time.sleep(0.02)
 
 
@@ -114,7 +115,11 @@ def save_verdict(
 def _save(
     run_dir: Path, key: str, verdict: str | None, *, star: bool, note: str
 ) -> str:
-    rows = read_verdicts(run_dir)
+    try:
+        rows = read_verdicts(run_dir)
+    except (ValueError, KeyError, csv.Error) as exc:
+        msg = f"Existing verdicts.csv could not be read: {exc}"
+        raise OSError(msg) from exc
     updated = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     mine = {k: v for k, v in rows.get(key, {}).items() if k not in _FIELDS}
     if verdict is None and not star and not note and not any(mine.values()):
@@ -142,6 +147,8 @@ def _save(
                     "verdict": r["verdict"] or "",
                     "star": int(r["star"]),
                 })
+            f.flush()
+            os.fsync(f.fileno())
         _replace(tmp, run_dir / "verdicts.csv")
     except BaseException:
         tmp.unlink(missing_ok=True)

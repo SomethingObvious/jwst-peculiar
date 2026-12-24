@@ -13,10 +13,13 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tarfile
 import tempfile
 from typing import TYPE_CHECKING, Any
 import urllib.request
+import zipfile
+import zlib
 
 from astropy.io import fits
 import numpy as np
@@ -488,7 +491,7 @@ def _pack_buffers_to_shards(
     ra_k, dec_k, sp_k = coords_splits
     by_split: dict[str, list[tuple[str, bytes]]] = {"train": [], "val": []}
     for i, b_list in enumerate(buffers):
-        if len(b_list) < 2:  # noqa: PLR2004 Each sample requires multiple bands.
+        if len({float(b["m_opt"][0]) for b in b_list}) < 2:  # noqa: PLR2004 Require at least 2 distinct bands.
             continue
         sid = f"{field_name}_{i:06d}"
         by_split[str(sp_k[i])].append((
@@ -567,7 +570,6 @@ def _detect_coords_from_mosaic(
     tmp: Path,
     *,
     max_sources: int,
-    seed: int,
 ) -> tuple[Floats, Floats]:
     sci_p = _download_file(pair.sci_url, tmp / "det_sci.fits.gz")
     wht_p = _download_file(pair.wht_url, tmp / "det_wht.fits.gz")
@@ -585,7 +587,6 @@ def _detect_coords_from_mosaic(
             order = np.argsort(-snr[ys, xs])[:max_sources]
             ys, xs = ys[order], xs[order]
         ra, dec = mos.wcs.all_pix2world(xs.astype(np.float64), ys.astype(np.float64), 0)
-        _ = seed
         return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
     finally:
         sci_p.unlink(missing_ok=True)
@@ -615,7 +616,6 @@ def harvest_dja_field(
                 assets.bands[det_band],
                 tmp,
                 max_sources=cfg.max_sources_per_field,
-                seed=cfg.seed,
             )
         selected = _select_allowed_coords(ra, dec, cfg=cfg, manifest=manifest)
         if selected is None:
@@ -698,7 +698,18 @@ def _iter_tar_samples(
                     yield unpack_sample_dict(
                         extracted.read(), d4_k=int(rng.integers(0, 8))
                     )
-    except (tarfile.TarError, EOFError, OSError):
+    except (
+        tarfile.TarError,
+        EOFError,
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+    ) as exc:
+        sys.stderr.write(
+            f"[tierb.harvest] skipping corrupt shard {tar_path.name}: {exc}\n"
+        )
+        sys.stderr.flush()
         return
 
 
@@ -771,7 +782,8 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     urls: list[str] = list(manifest.get(split, []))
     if not urls:
-        return
+        msg = f"No {split!r} shards found in manifest {manifest_path}."
+        raise RuntimeError(msg)
     rng = np.random.default_rng(seed)
     target_buf = max(batch_size * 4, SHUFFLE_BUFFER_SAMPLES) if shuffle else batch_size
     buf: list[dict[str, torch.Tensor]] = []
@@ -818,13 +830,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_fields:
         print(json.dumps({"total_fields": len(index), "fields": sorted(index)[:40]}))
         return 0
-    chosen = (
-        [f.strip() for f in args.fields.split(",") if f.strip() in index]
-        if args.fields != "auto"
-        else [f for f, a in sorted(index.items()) if a.phot_url is not None][
+    if args.fields != "auto":
+        requested = [f.strip() for f in args.fields.split(",") if f.strip()]
+        unknown = [f for f in requested if f not in index]
+        if unknown:
+            p.error(f"Unknown DJA field(s): {', '.join(unknown)}")
+        chosen = requested
+    else:
+        chosen = [f for f, a in sorted(index.items()) if a.phot_url is not None][
             : args.max_fields
         ]
-    )
     cfg = HarvestConfig(
         out_dir=args.out_dir,
         max_sources_per_field=args.max_sources_per_field,

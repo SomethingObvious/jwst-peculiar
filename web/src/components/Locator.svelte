@@ -152,8 +152,10 @@
 <div class="locator" bind:clientWidth={width}>
   <!-- The keyboard reaches the same objects through the index, so the map is a pointer
   shortcut. -->
+  <!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
   <canvas
     bind:this={canvas}
+    role="img"
     style:height="{height}px"
     onclick={click}
     aria-label="Where this object sits in its field, with {dots.length} others marked"

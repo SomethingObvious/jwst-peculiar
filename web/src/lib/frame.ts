@@ -241,7 +241,9 @@ export function edgeTicks(
   return out;
 }
 
-const SCALE_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 300] as const;
+const SCALE_STEPS = [
+  0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 300,
+] as const;
 
 /**
  * This picks a round scale bar length in arcsec that comes out between about 50 and

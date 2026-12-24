@@ -17,13 +17,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      # Install the CPU builds because the tests use a small stand-in for DINO and
-      # the CUDA wheels are a couple of gigabytes. torchvision comes from the same
-      # index because timm will not import with a build for another torch version.
+      # Install CPU PyTorch builds because tests use lightweight synthetic models
+      # and CUDA wheels are several gigabytes. torchvision comes from the same
+      # index so timm imports cleanly against the matching torch build.
       - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
-      - run: ruff check jwst_peculiar tests
-      - run: ruff format --check jwst_peculiar tests
+      - run: ruff check jwst_peculiar tests colab
+      - run: ruff format --check jwst_peculiar tests colab
       - run: mypy jwst_peculiar tests
       - run: basedpyright
       - run: pytest -q

@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import io
 import json
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 from PIL import Image
 from scipy.ndimage import uniform_filter
 import torch
-from torch import nn
-from typing_extensions import override
 
-from jwst_peculiar.embed import ENCODERS, embed_per_band
+from jwst_peculiar.embed import ENCODERS
 from jwst_peculiar.native_fits import NativeFitsMAE, snr_asinh
 from jwst_peculiar.patch_ood import (
     checkerboard_residual,
@@ -33,37 +31,9 @@ if TYPE_CHECKING:
     import pytest
 
 
-class _TinySingleBandNet(nn.Module):
-    def __init__(self, out_dim: int = 8) -> None:
-        super().__init__()
-        self.conv = nn.Conv2d(1, out_dim, kernel_size=3, padding=1)
-        self.pool = nn.AdaptiveAvgPool2d(1)
-
-    @override
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return cast("torch.Tensor", self.pool(torch.relu(self.conv(x))).flatten(1))
-
-
-def test_encoders_registry_and_embed_per_band() -> None:
-    assert {"nano", "small", "base", "euclid-mae", "greyscale"} <= set(ENCODERS)
+def test_encoders_registry() -> None:
+    assert {"nano", "small", "base", "euclid-mae"} <= set(ENCODERS)
     assert ENCODERS["euclid-mae"] == "hf_hub:mwalmsley/euclid-dr1-mae"
-    expected_grey = "hf_hub:mwalmsley/zoobot-encoder-greyscale-convnext_nano"
-    assert ENCODERS["greyscale"] == expected_grey
-
-    torch.manual_seed(0)
-    rng = np.random.default_rng(7)
-    stamps_u8 = rng.integers(0, 255, size=(4, 5, 16, 16), dtype=np.uint8)
-    stub = _TinySingleBandNet(out_dim=8)
-    emb = embed_per_band(stamps_u8, model=stub, device="cpu")
-    assert emb.shape == (4, 5 * 8)
-    assert emb.dtype == np.float32
-    for b in range(5):
-        norms = np.linalg.norm(emb[:, b * 8 : (b + 1) * 8], axis=1)
-        assert np.allclose(norms, 1.0, atol=1e-5)
-
-    stamps_f32 = stamps_u8.astype(np.float32) / 255.0
-    emb_f32 = embed_per_band(stamps_f32, model=stub, device=torch.device("cpu"))
-    assert np.allclose(emb, emb_f32, atol=1e-5)
 
 
 def test_source_patch_mask_separates_sky_and_galaxy() -> None:

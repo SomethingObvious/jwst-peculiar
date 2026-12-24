@@ -907,7 +907,7 @@ class SplitManifest:
         self.val_buffer_arcsec = val_buffer_arcsec
 
     def _in_blind_regions(self, xyz: Floats, *, extra_arcsec: float = 0.0) -> Bools:
-        locked = np.zeros(len(xyz), dtype=bool)
+        locked = ~np.all(np.isfinite(xyz), axis=1)
         if len(xyz) == 0 or not self.blind_regions:
             return locked
         for bra, bdec, brad in self.blind_regions:

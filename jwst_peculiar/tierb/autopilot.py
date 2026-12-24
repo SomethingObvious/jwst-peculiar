@@ -13,11 +13,14 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
+import huggingface_hub
+from huggingface_hub.errors import RemoteEntryNotFoundError
 import torch
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+WALL_STOP_EXIT_CODE = 75
 DEFAULT_HF_REPO = "hoyporti/jwst-tierb-runs"
 DEFAULT_QUEUE_REL = "colab/tierb/queue.json"
 DEFAULT_RETRY_WAIT_SEC = 600
@@ -95,11 +98,7 @@ def _upload_hf_bytes(
     if not hf_repo or not token:
         return
     try:
-        from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
-            HfApi,
-        )
-
-        api = HfApi(token=token)
+        api = huggingface_hub.HfApi(token=token)
         if hf_repo not in _CREATED_HF_REPOS:
             api.create_repo(
                 repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True
@@ -120,23 +119,22 @@ def _upload_hf_bytes(
 def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any]:
     if not hf_repo or not token:
         return {}
+    huggingface_hub.HfApi(token=token).create_repo(
+        repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True
+    )
     try:
-        from huggingface_hub import (  # noqa: PLC0415 This hub dependency is optional.
-            hf_hub_download,
-        )
-
         local = Path(
-            hf_hub_download(
+            huggingface_hub.hf_hub_download(
                 repo_id=hf_repo,
                 filename="completed.json",
                 repo_type="dataset",
                 token=token,
             )
         )
-        data = json.loads(local.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001 A missing file on the first run is expected.
+    except RemoteEntryNotFoundError:
         return {}
+    data = json.loads(local.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
 
 
 def _publish_status(
@@ -211,7 +209,10 @@ def _wait_for_git_fix(
 def _load_queue(cfg: AutopilotConfig) -> dict[str, Any]:
     path = cfg.repo_dir / cfg.queue_rel
     data = json.loads(path.read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        msg = f"Expected JSON object in queue file {path}."
+        raise TypeError(msg)
+    return data
 
 
 def _job_eligible(
@@ -228,13 +229,21 @@ def _job_eligible(
     return float(hw.get("vram_gb", 0.0)) >= float(job.get("min_vram_gb", 0.0))
 
 
+@dataclass(frozen=True)
+class _JobOutcome:
+    rc: int
+    sha: str
+    run_name: str
+    log_text: str
+
+
 def _execute_one_job(
     cfg: AutopilotConfig,
     job: dict[str, Any],
     *,
     hw: dict[str, Any],
     token: str | None,
-) -> tuple[bool, str]:
+) -> _JobOutcome:
     job_id = str(job["id"])
     cmd = [str(x) for x in job["cmd"]]
     sha = _git_output(cfg.repo_dir, ["rev-parse", "--short", "HEAD"])
@@ -262,7 +271,12 @@ def _execute_one_job(
     rc, log_text, elapsed = _run_job_subprocess(cmd, cwd=cfg.repo_dir, on_heartbeat=_hb)
     stamp = _utc_stamp()
     run_name = f"{stamp}_{job_id}.log"
-    state = "succeeded" if rc == 0 else "failed_waiting_fix"
+    if rc == 0:
+        state = "succeeded"
+    elif rc == WALL_STOP_EXIT_CODE:
+        state = "wall_stopped_requeue"
+    else:
+        state = "failed_waiting_fix"
     _publish_status(
         cfg,
         token=token,
@@ -279,7 +293,7 @@ def _execute_one_job(
         log_text=log_text,
         run_log_name=run_name,
     )
-    return rc == 0, sha
+    return _JobOutcome(rc=rc, sha=sha, run_name=run_name, log_text=log_text)
 
 
 def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
@@ -290,8 +304,11 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     retries = 0
     while True:
         queue = _load_queue(cfg)
-        jobs: list[dict[str, Any]] = list(queue.get("jobs", []))
-        pending = [j for j in jobs if _job_eligible(j, completed=completed, hw=hw)]
+        pending = [
+            j
+            for j in queue.get("jobs", [])
+            if _job_eligible(j, completed=completed, hw=hw)
+        ]
         if not pending:
             _publish_status(
                 cfg,
@@ -305,13 +322,10 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
                 log_text="All eligible jobs in queue completed.\n",
             )
             return 0
-        job = pending[0]
-        ok, sha = _execute_one_job(cfg, job, hw=hw, token=hf_tok)
-        if ok:
-            completed[str(job["id"])] = {
-                "git_sha": sha,
-                "completed_utc": _utc_stamp(),
-            }
+        job_id = str(pending[0]["id"])
+        out = _execute_one_job(cfg, pending[0], hw=hw, token=hf_tok)
+        if out.rc == 0:
+            completed[job_id] = {"git_sha": out.sha, "completed_utc": _utc_stamp()}
             _upload_hf_bytes(
                 cfg.hf_repo,
                 "completed.json",
@@ -321,16 +335,35 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
             retries = 0
             _sync_repo_head(cfg.repo_dir)
             continue
+        if out.rc == WALL_STOP_EXIT_CODE:
+            return WALL_STOP_EXIT_CODE
         retries += 1
-        if retries > cfg.max_retries:
-            return 1
-        new_sha = _wait_for_git_fix(
-            cfg.repo_dir,
-            current_sha=sha,
-            wait_sec=int(queue.get("retry_wait_sec", cfg.retry_wait_sec)),
-            poll_sec=int(queue.get("poll_interval_sec", cfg.poll_sec)),
-        )
-        if new_sha is None:
+        fail_state = "failed_exhausted" if retries > cfg.max_retries else None
+        if fail_state is None and (
+            _wait_for_git_fix(
+                cfg.repo_dir,
+                current_sha=out.sha,
+                wait_sec=int(queue.get("retry_wait_sec", cfg.retry_wait_sec)),
+                poll_sec=int(queue.get("poll_interval_sec", cfg.poll_sec)),
+            )
+            is None
+        ):
+            fail_state = "failed_timeout"
+        if fail_state is not None:
+            _publish_status(
+                cfg,
+                token=hf_tok,
+                status={
+                    "state": fail_state,
+                    "job_id": job_id,
+                    "git_sha": out.sha,
+                    "exit_code": out.rc,
+                    "run_log": f"runs/{out.run_name}",
+                    "finished_utc": _utc_stamp(),
+                    "hardware": hw,
+                },
+                log_text=out.log_text,
+            )
             return 1
 
 

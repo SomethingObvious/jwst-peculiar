@@ -98,6 +98,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -120,8 +121,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         )
 
     def _read(self, path: str) -> tuple[bytes, str, bool]:
-        # A backslash or a drive would let a Windows path climb out of the folders.
-        if "\\" in path or ":" in path:
+        # A backslash, drive, or NUL byte would escape or fail path resolution.
+        if "\\" in path or ":" in path or "\0" in path:
             raise FileNotFoundError(path)
         if path.startswith("run/"):
             sub = path[4:]
@@ -145,7 +146,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         path = unquote(urlsplit(self.path).path).lstrip("/") or "index.html"
         try:
             body, ctype, cache = self._read(path)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             self._error(HTTPStatus.NOT_FOUND, f"There is nothing at {path}")
             return
         except Exception as exc:

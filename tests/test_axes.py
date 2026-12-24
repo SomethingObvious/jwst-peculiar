@@ -583,7 +583,11 @@ def test_check_verdict_positions_guards_segments_and_compact(
     ]).to_csv(cfg.out / "verdicts.csv", index=False)
     same_seg = pd.DataFrame([{"label": 1, "ra": RA0, "dec": DEC0}])
     same_red = pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.01, "dec": DEC0}])
-    monkeypatch.setattr(cut, "red_only", lambda *_a, **_k: same_red)
+
+    def _ret_same_red(*_a: object, **_k: object) -> pd.DataFrame:
+        return same_red
+
+    monkeypatch.setattr(cut, "red_only", _ret_same_red)
     vars(cut)["_check_verdict_positions"](
         cfg, "a", out=field_dir, m=SimpleNamespace(seg=same_seg)
     )
@@ -593,7 +597,11 @@ def test_check_verdict_positions_guards_segments_and_compact(
             cfg, "a", out=field_dir, m=SimpleNamespace(seg=moved_seg)
         )
     moved_red = pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.02, "dec": DEC0}])
-    monkeypatch.setattr(cut, "red_only", lambda *_a, **_k: moved_red)
+
+    def _ret_moved_red(*_a: object, **_k: object) -> pd.DataFrame:
+        return moved_red
+
+    monkeypatch.setattr(cut, "red_only", _ret_moved_red)
     with pytest.raises(SystemExit, match=f"a:{red_lab}"):
         vars(cut)["_check_verdict_positions"](
             cfg, "a", out=field_dir, m=SimpleNamespace(seg=same_seg)

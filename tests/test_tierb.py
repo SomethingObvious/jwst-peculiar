@@ -1822,20 +1822,34 @@ def test_autopilot_wall_stop_returns_exit_75(
         repo_dir=tmp_path, hf_repo="dummy/repo", queue_rel="queue.json"
     )
     outcome_cls = vars(autopilot_mod)["_JobOutcome"]
-    monkeypatch.setattr(
-        autopilot_mod, "_hardware_summary", lambda: {"gpu_name": "L4", "vram_gb": 24.0}
-    )
-    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", lambda *_a, **_k: {})
-    monkeypatch.setattr(
-        autopilot_mod,
-        "_execute_one_job",
-        lambda *_a, **_k: outcome_cls(
+
+    def _no_completed(*_a: object, **_k: object) -> dict[str, object]:
+        return {}
+
+    def _wall_outcome(*_a: object, **_k: object) -> object:
+        return outcome_cls(
             rc=autopilot_mod.WALL_STOP_EXIT_CODE,
             sha="deadbeef",
             run_name="r.log",
             log_text="wall",
-        ),
+        )
+
+    def _fake_train_steps(**_k: object) -> dict[str, object]:
+        return {
+            "preset": "tiny",
+            "steps_completed": 5,
+            "last_loss": 1.0,
+            "wall_stopped": True,
+        }
+
+    def _empty_batches(*_a: object, **_k: object) -> object:
+        return iter(())
+
+    monkeypatch.setattr(
+        autopilot_mod, "_hardware_summary", lambda: {"gpu_name": "L4", "vram_gb": 24.0}
     )
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", _no_completed)
+    monkeypatch.setattr(autopilot_mod, "_execute_one_job", _wall_outcome)
     rc = run_autopilot(
         cfg,
         token="tok",  # noqa: S106 Dummy token for local monkeypatched test.
@@ -1843,19 +1857,8 @@ def test_autopilot_wall_stop_returns_exit_75(
     assert rc == autopilot_mod.WALL_STOP_EXIT_CODE
 
     manifest = write_shard_manifest(tmp_path, {"train": ["a.tar"], "val": []})
-    monkeypatch.setattr(
-        cloud_mod,
-        "train_steps",
-        lambda **_k: {
-            "preset": "tiny",
-            "steps_completed": 5,
-            "last_loss": 1.0,
-            "wall_stopped": True,
-        },
-    )
-    monkeypatch.setattr(
-        harvest_mod, "iter_packed_shard_batches", lambda *_a, **_k: iter(())
-    )
+    monkeypatch.setattr(cloud_mod, "train_steps", _fake_train_steps)
+    monkeypatch.setattr(harvest_mod, "iter_packed_shard_batches", _empty_batches)
     cli_rc = cloud_mod.main([
         "train",
         "--preset",
@@ -1918,27 +1921,38 @@ def test_syncer_stops_after_repeated_failures_and_dominant_field_widens(
     assert np.isfinite(ood).all()
 
 
-def test_restore_picks_newer_hf_over_stale_drive_and_timeout_keeps_local(
+def test_restore_picks_newer_hf_over_stale_drive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-
     sync_dir = tmp_path / "drive"
     sync_dir.mkdir()
     torch.save({"step": 1}, sync_dir / "ckpt_latest.pt")
     hf_file = tmp_path / "hf_ckpt.pt"
     torch.save({"step": 3}, hf_file)
-    monkeypatch.setattr(
-        "huggingface_hub.HfApi",
-        lambda **_k: SimpleNamespace(create_repo=lambda **_kw: None),
-    )
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda **_k: str(hf_file))
+
+    def _noop_kw(**_kw: object) -> None:
+        return None
+
+    def _make_stub_api(**_k: object) -> SimpleNamespace:
+        return SimpleNamespace(create_repo=_noop_kw)
+
+    def _fake_download(**_k: object) -> str:
+        return str(hf_file)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_stub_api)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _fake_download)
     local_dir = tmp_path / "local"
     vars(cloud_mod)["_restore_checkpoint_from_sync"](
         local_dir, sync_dir, hf_repo="dummy/repo"
     )
     restored = torch.load(local_dir / "ckpt_latest.pt", weights_only=True)
     assert restored["step"] == 3
+
+
+def test_syncer_timeout_preserves_local_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
 
     gate = threading.Event()
 
@@ -2075,15 +2089,21 @@ def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
         msg = "drive_full"
         raise OSError(msg)
 
+    def _noop_hf(**_kw: object) -> None:
+        return None
+
+    def _rec_upload(**kw: object) -> None:
+        uploaded.append(str(kw["path_in_repo"]))
+
+    def _make_upload_api(**_k: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            create_repo=_noop_hf,
+            upload_file=_rec_upload,
+            super_squash_history=_noop_hf,
+        )
+
     monkeypatch.setattr(cloud_mod, "_atomic_copy", fail_drive)
-    monkeypatch.setattr(
-        "huggingface_hub.HfApi",
-        lambda **_k: SimpleNamespace(
-            create_repo=lambda **_kw: None,
-            upload_file=lambda **kw: uploaded.append(str(kw["path_in_repo"])),
-            super_squash_history=lambda **_kw: None,
-        ),
-    )
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_upload_api)
     sync_fn = vars(cloud_mod)["_make_remote_sync_fn"](tmp_path / "drv", "dummy/repo")
     assert sync_fn is not None
     ckpt_file = tmp_path / "run" / "ckpts" / "ckpt_latest.pt"

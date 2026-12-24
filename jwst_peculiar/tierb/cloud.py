@@ -385,9 +385,11 @@ def _make_remote_sync_fn(
     def _sync(src: Path) -> None:
         targets: list[tuple[str, Callable[[], None]]] = []
         if sync_dir is not None:
-            targets.append(("Drive", lambda: _atomic_copy(src, sync_dir / src.name)))
+            dst_path = sync_dir / src.name
+            targets.append(("Drive", lambda p=dst_path: _atomic_copy(src, p)))
         if hf_repo is not None:
-            targets.append(("HF", lambda: _upload_to_hf(src, hf_repo, created)))
+            repo_id = hf_repo
+            targets.append(("HF", lambda r=repo_id: _upload_to_hf(src, r, created)))
         errs: list[Exception] = []
         for label, fn in targets:
             try:

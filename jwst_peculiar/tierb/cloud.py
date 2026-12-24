@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 import math
 import os
@@ -385,11 +386,9 @@ def _make_remote_sync_fn(
     def _sync(src: Path) -> None:
         targets: list[tuple[str, Callable[[], None]]] = []
         if sync_dir is not None:
-            dst_path = sync_dir / src.name
-            targets.append(("Drive", lambda p=dst_path: _atomic_copy(src, p)))
+            targets.append(("Drive", partial(_atomic_copy, src, sync_dir / src.name)))
         if hf_repo is not None:
-            repo_id = hf_repo
-            targets.append(("HF", lambda r=repo_id: _upload_to_hf(src, r, created)))
+            targets.append(("HF", partial(_upload_to_hf, src, hf_repo, created)))
         errs: list[Exception] = []
         for label, fn in targets:
             try:

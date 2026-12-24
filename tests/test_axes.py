@@ -16,6 +16,7 @@ from jwst_peculiar.config import (
     BAND_PIVOT_UM,
     COMPACT_TESTS,
     COMPACT_VERSION,
+    REDO_MARKER,
     Config,
     band_wavelength,
     is_medium_band,
@@ -579,10 +580,10 @@ def test_failed_redo_marker_is_retried_by_plain_cut(
     monkeypatch.setattr(cut, "cut_field", fail_then_ok)
     with pytest.raises(SystemExit, match="These failed"):
         cut.main(cfg, ["--redo", "--workers", "1"])
-    assert (fdir / cut.REDO_MARKER).is_file()
+    assert (fdir / REDO_MARKER).is_file()
     assert cut.main(cfg, ["--workers", "1"]) == 0
     assert calls == [True, True]
-    assert not (fdir / cut.REDO_MARKER).exists()
+    assert not (fdir / REDO_MARKER).exists()
 
 
 def test_config_rejects_negative_tile(tmp_path: Path) -> None:
@@ -971,11 +972,11 @@ def test_wave_m13_cut_config_stamp_and_miri_anchor(tmp_path: Path) -> None:
     # --redo with unchanged config and narrowed fields marks only expected fields.
     (cfg.out / "fields" / "b").mkdir()
     vars(cut)["_pending_fields"](cfg, ["a"], ["stamps.npy"], redo=True)
-    assert (cfg.out / "fields" / "a" / cut.REDO_MARKER).exists()
-    assert not (cfg.out / "fields" / "b" / cut.REDO_MARKER).exists()
+    assert (cfg.out / "fields" / "a" / REDO_MARKER).exists()
+    assert not (cfg.out / "fields" / "b" / REDO_MARKER).exists()
     # --redo with a changed config and narrowed fields marks all cut folders.
     vars(cut)["_pending_fields"](diff_cfg, ["a"], ["stamps.npy"], redo=True)
-    assert (cfg.out / "fields" / "b" / cut.REDO_MARKER).exists()
+    assert (cfg.out / "fields" / "b" / REDO_MARKER).exists()
     # Plain cut on an older unstamped run with finished fields leaves it unstamped.
     (cfg.out / cut.CUT_STAMP).unlink()
     vars(cut)["_prepare_cut_dir"](diff_cfg, redo=False)

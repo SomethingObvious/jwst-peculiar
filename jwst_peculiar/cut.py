@@ -42,6 +42,7 @@ from jwst_peculiar.config import (
     EMPTY,
     MESH,
     OBJECT_VERSION,
+    REDO_MARKER,
     Settings,
     arcsec_per_pixel,
     is_miri,
@@ -605,9 +606,26 @@ def _mosaic_cone(cfg: Config, mosaic: str) -> str:
     return _cone(pd.DataFrame({"ra": ra, "dec": dec}))
 
 
+_GAIA_COLS = ("ra", "dec", "phot_g_mean_mag", "classprob_dsc_combmod_star")
+
+
+def _fetch_gaia_cached(cfg: Config, mosaic: str, cone: str) -> pd.DataFrame:
+    cache = cfg.out / "gaia" / f"{mosaic}.csv"
+    fields = ", ".join(_GAIA_COLS)
+    q = (
+        f"SELECT {fields} FROM gaiadr3.gaia_source "  # noqa: S608 only numbers go in
+        f"WHERE phot_g_mean_mag < 21 AND 1 = CONTAINS(POINT('ICRS', ra, dec), {cone})"
+    )
+    got = _query_gaia(q, mosaic)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with written(cache) as tmp:
+        got.to_csv(tmp, index=False)
+    return got
+
+
 def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     """Return Gaia DR3 sources to G 21 over the field, cached in the run folder."""
-    cols = ["ra", "dec", "phot_g_mean_mag", "classprob_dsc_combmod_star"]
+    cols = list(_GAIA_COLS)
     if cfg.gaia is False:
         return pd.DataFrame({c: [] for c in cols}, dtype=float)
     if cfg.gaia is not True:
@@ -621,14 +639,7 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
         if tile is not None and cfg.band_path(mosaic, cfg.ref_band()).is_file()
         else _cone(t)
     )
-    where = f"1 = CONTAINS(POINT('ICRS', ra, dec), {cone})"
-    src, fields = "gaiadr3.gaia_source", ", ".join(cols)
-    q = f"SELECT {fields} FROM {src} WHERE phot_g_mean_mag < 21 AND {where}"  # noqa: S608 only numbers go in
-    got = _query_gaia(q, mosaic)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    with written(cache) as tmp:
-        got.to_csv(tmp, index=False)
-    return got
+    return _fetch_gaia_cached(cfg, mosaic, cone)
 
 
 def _gaia_once(url: str, q: str) -> pd.DataFrame:
@@ -642,6 +653,10 @@ def _gaia_once(url: str, q: str) -> pd.DataFrame:
             .to_pandas()
         )
         return got
+
+
+class _GaiaTruncated(SystemExit):
+    """Raised when Gaia TAP truncates a single mosaic's crowded cone query."""
 
 
 def _query_gaia(q: str, name: str) -> pd.DataFrame:
@@ -670,7 +685,7 @@ def _query_gaia(q: str, name: str) -> pd.DataFrame:
             f"Gaia query for {name} was truncated by the server. "
             "Pass a local gaia CSV or set gaia: false to skip spikes."
         )
-        raise SystemExit(msg) from overflow
+        raise _GaiaTruncated(msg) from overflow
     last = errors[-1]
     msg = f"Couldn't query Gaia for {name} ({last})."
     msg += " Set gaia: false to skip spikes."
@@ -1160,7 +1175,6 @@ def _watch_parent() -> None:
 
 TILE_STAMP = "tile_size.txt"
 CUT_STAMP = "cut_config.json"
-REDO_MARKER = ".redo"
 
 
 def _file_digest(path: Path | None) -> str | None:
@@ -1196,24 +1210,31 @@ def _cut_signature(cfg: Config) -> dict[str, Any]:
     return dict(json.loads(json.dumps(raw)))
 
 
-def _check_cut_stamp(cfg: Config) -> None:
+def _read_cut_stamp(cfg: Config) -> dict[str, Any] | None:
     cut_stamp = cfg.out / CUT_STAMP
     if not cut_stamp.is_file():
-        return
+        return None
     try:
-        saved_cfg = json.loads(cut_stamp.read_text(encoding="utf-8"))
+        saved = json.loads(cut_stamp.read_text(encoding="utf-8"))
     except (ValueError, OSError) as err:
         msg = (
             f"Run folder {cfg.out} has an unreadable {CUT_STAMP}. "
             f"Re-run cut with --redo or use a fresh out folder."
         )
         raise SystemExit(msg) from err
-    if not isinstance(saved_cfg, dict):
+    if not isinstance(saved, dict):
         msg = (
             f"Run folder {cfg.out} has an unreadable {CUT_STAMP}. "
             f"Re-run cut with --redo or use a fresh out folder."
         )
         raise SystemExit(msg)
+    return saved
+
+
+def _check_cut_stamp(cfg: Config) -> None:
+    saved_cfg = _read_cut_stamp(cfg)
+    if saved_cfg is None:
+        return
     cur_cfg = _cut_signature(cfg)
     changed = sorted(
         k for k in set(saved_cfg) | set(cur_cfg) if saved_cfg.get(k) != cur_cfg.get(k)
@@ -1291,14 +1312,11 @@ def _prepare_cut_dir(cfg: Config, *, redo: bool = False) -> None:
 
 
 def _cut_stamp_changed(cfg: Config) -> bool:
-    cut_stamp = cfg.out / CUT_STAMP
-    if not cut_stamp.is_file():
-        return True
     try:
-        saved_cfg = json.loads(cut_stamp.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
+        saved_cfg = _read_cut_stamp(cfg)
+    except SystemExit:
         return True
-    return not isinstance(saved_cfg, dict) or saved_cfg != _cut_signature(cfg)
+    return saved_cfg is None or saved_cfg != _cut_signature(cfg)
 
 
 def _pending_fields(
@@ -1325,7 +1343,7 @@ def _pending_fields(
 
 
 def _prefetch_gaia(cfg: Config, waiting: list[tuple[str, bool]]) -> None:
-    """Fetch each mosaic's Gaia cache once in the parent before parallel tiling."""
+    """Fetch each mosaic's Gaia cache once in the parent before cutting fields."""
     if cfg.gaia is not True:
         return
     mosaics = sorted({split_tile(name)[0] for name, _ in waiting})
@@ -1334,22 +1352,9 @@ def _prefetch_gaia(cfg: Config, waiting: list[tuple[str, bool]]) -> None:
         if cache.exists() or not cfg.band_path(mosaic, cfg.ref_band()).is_file():
             continue
         try:
-            cols = "ra, dec, phot_g_mean_mag, classprob_dsc_combmod_star"
-            cone = _mosaic_cone(cfg, mosaic)
-            q = (
-                f"SELECT {cols} FROM gaiadr3.gaia_source "  # noqa: S608 only numbers go in
-                f"WHERE phot_g_mean_mag < 21 "
-                f"AND 1 = CONTAINS(POINT('ICRS', ra, dec), {cone})"
-            )
-            got = _query_gaia(q, mosaic)
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            with written(cache) as tmp:
-                got.to_csv(tmp, index=False)
-        except SystemExit:
-            # Stop prefetching on a Gaia outage instead of stalling every mosaic.
-            return
-        except (OSError, KeyError, IndexError, ValueError, TypeError):
-            # Leave per-mosaic failures for the field worker so other fields still cut.
+            _fetch_gaia_cached(cfg, mosaic, _mosaic_cone(cfg, mosaic))
+        except (_GaiaTruncated, OSError, KeyError, IndexError, ValueError, TypeError):
+            # Leave per-mosaic failures and cone truncations for the field worker.
             continue
 
 
@@ -1360,7 +1365,6 @@ def _run_pool_jobs(
     workers: int,
     said: Callable[[str, Callable[[], str]], None],
 ) -> None:
-    _prefetch_gaia(cfg, waiting)
     print(f"cutting {len(waiting)} fields, {workers} at a time", flush=True)
     pool = ProcessPoolExecutor(workers, initializer=_watch_parent)
     try:
@@ -1395,6 +1399,7 @@ def _run_cut_jobs(
         else:
             (cfg.out / "fields" / name / REDO_MARKER).unlink(missing_ok=True)
 
+    _prefetch_gaia(cfg, waiting)
     if workers <= 1:
         for name, do_redo in waiting:
             said(name, partial(cut_field, cfg, name, redo=do_redo))

@@ -368,8 +368,13 @@ def _offgrid_line_emitters(
     z_em = rng.uniform(z_lo, z_hi, size=n_per)
     f_line = rng.uniform(2.8, 5.0, size=n_per)
     out = bg.copy()
+    break_rng = np.random.default_rng(12345)
     for i in range(n_per):
-        obs = lam_rest * (1.0 + float(z_em[i]))
+        zf = float(z_em[i])
+        if lam_rest < 0.25:  # noqa: PLR2004 UV lines (He II 1640) sit redward of an IGM Ly-alpha break.
+            blue = lam < 0.1216 * (1.0 + zf)
+            out[i, blue] = break_rng.normal(0.0, 1.0, int(np.sum(blue)))
+        obs = lam_rest * (1.0 + zf)
         hit = np.abs(lam - obs) <= 0.5 * dlam
         if hit.any():
             out[i, hit] += f_line[i] / np.maximum(dlam[hit], 0.05)

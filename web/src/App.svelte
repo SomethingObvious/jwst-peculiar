@@ -124,7 +124,7 @@
       const v = new Verdicts(b, base);
       await v.load();
       verdicts = v;
-      cache = new TileCache(base);
+      cache = new TileCache(base, 30, b.run.rev);
       current = Math.max(0, hashTile(b));
       bundle = b;
       document.title = `${b.run.name} · jwst-peculiar`;
@@ -229,7 +229,11 @@
           const stopped = err instanceof DOMException && err.name === 'AbortError';
           if (current === i && !stopped) {
             const rank = bundle?.tiles[i]?.rank ?? i + 1;
-            tileError = `Couldn't load the object at rank ${String(rank)}. ${err instanceof Error ? err.message : String(err)}. Step away and back to try again.`;
+            const detail = err instanceof Error ? err.message : String(err);
+            const hint = /reload/iu.test(detail)
+              ? ''
+              : ' Step away and back to try again.';
+            tileError = `Couldn't load the object at rank ${String(rank)}. ${detail}.${hint}`;
           }
         },
       );

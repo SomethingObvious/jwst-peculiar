@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from jwst_peculiar.config import written
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
 WDDM_VRAM_FRACTION = 0.75
@@ -48,7 +49,7 @@ def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
     torch.backends.cuda.enable_flash_sdp(enabled=True)
     torch.backends.cuda.enable_mem_efficient_sdp(enabled=True)
     torch.backends.cuda.enable_math_sdp(enabled=True)
-    if not torch.cuda.is_bf16_supported():
+    if not torch.cuda.is_bf16_supported(including_emulation=False):
         msg = "CUDA device does not support native BF16 execution."
         raise RuntimeError(msg)
     total_gb = float(torch.cuda.get_device_properties(0).total_memory) / BYTES_PER_GIB
@@ -73,10 +74,9 @@ def mark_chunk_done(
     """Atomically flush and commit a chunk completion marker via os.replace."""
     marker = chunk_marker_path(work_dir, pass_name, chunk_idx)
     marker.parent.mkdir(parents=True, exist_ok=True)
-    tmp = marker.with_suffix(".tmp")
     payload = {"pass": pass_name, "chunk": chunk_idx, "meta": meta or {}}
-    tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-    tmp.replace(marker)
+    with written(marker) as tmp:
+        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
     return marker
 
 
@@ -165,9 +165,8 @@ def _guard_run_key(cfg: LaptopDeployConfig) -> tuple[Path, str]:
 def _commit_run_key(key_path: Path, payload: str) -> None:
     if not key_path.exists():
         key_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = key_path.with_suffix(".tmp")
-        tmp.write_text(payload, encoding="utf-8")
-        tmp.replace(key_path)
+        with written(key_path) as tmp:
+            tmp.write_text(payload, encoding="utf-8")
 
 
 def run_pipeline(cfg: LaptopDeployConfig, worker_map: dict[str, str]) -> dict[str, int]:

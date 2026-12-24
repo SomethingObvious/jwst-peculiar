@@ -26,7 +26,7 @@ import huggingface_hub
 from huggingface_hub.errors import RemoteEntryNotFoundError
 import numpy as np
 from safetensors.torch import save_file
-from scipy.ndimage import gaussian_filter, label
+from scipy.ndimage import gaussian_filter, label, maximum_filter
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from scipy.stats import chi2, rankdata
@@ -49,6 +49,7 @@ from jwst_peculiar.tierb.cloud import (
     git_sha,
     hf_token_for_repo,
     move_packed,
+    resume_seed,
     scheduled_lr,
     step_grad_finite,
     stream_shards_fifo,
@@ -58,6 +59,10 @@ from jwst_peculiar.tierb.harmonize import (
     MIN_SKY_PIX,
     MJY_SR_TO_NJY_PIX,
     calibrate_sky_noise,
+    drizzle_noise_scale,
+    effective_mosaic_fwhm_arcsec,
+    identity_autocorr,
+    shared_pixel_scale,
     sky_xyz,
 )
 from jwst_peculiar.tierb.harvest import (
@@ -132,7 +137,7 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 8
+CACHE_VERSION = 11
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -163,6 +168,9 @@ SKY_RADIUS_PX = 22.0
 E3C_TARGET_RADIUS_PX = 15.0
 # Inside 6 px, azimuthal subtraction over-subtracts centred wide-PSF stars.
 E3C_CHROM_INNER_PX = 6.0
+# Local +/-10 px isotropic ridge footprint suppresses round sources of any size.
+ARC_PT_MASK_SIZE = 21
+ARC_ISO_RATIO = 1.3
 # This equals 0.01 MJy/sr in nJy per 0.03-arcsec pixel, which is near the sky noise.
 PHOT_ASINH_SCALE = 0.2115
 SKY_MAX_STAMPS = 64
@@ -177,8 +185,8 @@ SPIKE_HIT_SIGMA = 3.0
 # On synthetic stamps, neighbours and edge-on discs peak near 0.49, whereas trails
 # and diffraction spikes start at 0.54.
 SPIKE_FLAG_MIN = 0.5
-# This exceeds the FWHM of F480M, which is the broadest core band.
-MORPH_FWHM_PX = 5.5
+# This exceeds the empirical mosaic FWHM of F480M, the broadest core band.
+MORPH_FWHM_PX = 6.0
 MORPH_SEG_SIGMA = 2.0
 MORPH_FALLBACK_RADIUS_PX = 6.0
 FWHM_TO_SIGMA = 1.0 / 2.354820045
@@ -194,16 +202,10 @@ SED_DLAM_UM = np.array([s.dlam_um for s in SED_BANDS])
 PHOT_BANDS = (*SED_BANDS, BAND_REGISTRY["f444w"], BAND_REGISTRY["f770w"])
 PHOT_LAM_UM = np.array([s.lam_um for s in PHOT_BANDS])
 PHOT_WIDE = np.arange(len(PHOT_BANDS)) >= len(SED_BANDS)
-# DJA mosaics drizzle SW at 0.02 arcsec and LW/MIRI at 0.04 arcsec, so correlated
-# drizzle noise scales with native pixel over the finer of mosaic and output pixels.
+# Legacy shards omit src_pix_arcsec; fall back to DJA's 0.02" SW / 0.04" LW scales.
 DJA_SW_PIX = 0.02
 DJA_LW_PIX = 0.04
 PHOT_MOSAIC_PIX = np.where(PHOT_LAM_UM < SW_MAX_UM, DJA_SW_PIX, DJA_LW_PIX)
-PHOT_NOISE = np.maximum(
-    np.array([s.native_pix_arcsec for s in PHOT_BANDS])
-    / np.minimum(PHOT_MOSAIC_PIX, np.where(PHOT_WIDE, STREAM_WIDE_PIX, STREAM_LW_PIX)),
-    1.0,
-)
 # Balmer breaks are common, so that class would bury the rare ones.
 SED_RARE_KEYS = ("lrd", "brown_dwarf", "dropout_z10", "oiii", "pop3_heii")
 TENSION_SPLITS = 3
@@ -321,7 +323,10 @@ def _engine3_one_step(
     with torch.amp.autocast(
         device_type=dev.type,
         dtype=torch.bfloat16,
-        enabled=(dev.type == "cuda" and bool(torch.cuda.is_bf16_supported())),
+        enabled=(
+            dev.type == "cuda"
+            and bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        ),
     ):
         mu, log_var = model(x_in, meta)
         loss = direct_heteroscedastic_nll(y_obs, mu, log_var, var_alea=var_a, mask=mask)
@@ -529,8 +534,9 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
         )
         sys.stdout.flush()
         return model, {"steps": float(start_step), "last_loss": last_loss}
-    # Offset torch RNG on resume so band subsets do not replay from step 0.
-    torch.manual_seed(seed + start_step)
+    # Hash (seed, start_step) on resume so adjacent seeds never replay the same stream.
+    run_seed = resume_seed(seed, start_step)
+    torch.manual_seed(run_seed)
     sc_np, cx_np = make_guarded_checkerboard_masks(64, 64)
     masks = (torch.from_numpy(sc_np).to(dev), torch.from_numpy(cx_np).to(dev))
     b_iter = iter_packed_shard_batches(
@@ -538,7 +544,7 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
         fifo_dir=work_dir / "fifo_e3",
         batch_size=2 if preset == "tiny" else 8,
         split="train",
-        seed=seed + start_step,
+        seed=run_seed,
     )
     last_loss = _run_e3_loop(
         model,
@@ -857,20 +863,56 @@ def _beam_flux(
     )
 
 
+def _phot_noise_scale(col: int, *, wide: bool, src_pix: float) -> float:
+    eff_src = (
+        src_pix
+        if math.isfinite(src_pix) and src_pix > 0.0
+        else float(PHOT_MOSAIC_PIX[col])
+    )
+    dst_pix = STREAM_WIDE_PIX if wide else STREAM_LW_PIX
+    return drizzle_noise_scale(
+        PHOT_BANDS[col].native_pix_arcsec, eff_src
+    ) * shared_pixel_scale(dst_pix / eff_src)
+
+
+def _effective_band_fwhm_px(
+    col: int, *, stored_fwhm_px: float, wide: bool, src_pix: float
+) -> float:
+    eff_src = (
+        src_pix
+        if math.isfinite(src_pix) and src_pix > 0.0
+        else float(PHOT_MOSAIC_PIX[col])
+    )
+    beam = WIDE_BEAM_PX if wide else MORPH_FWHM_PX
+    dst_pix = STREAM_WIDE_PIX if wide else STREAM_LW_PIX
+    eff_px = effective_mosaic_fwhm_arcsec(PHOT_BANDS[col], eff_src) / dst_pix
+    return min(max(stored_fwhm_px, eff_px), 0.95 * beam)
+
+
 def _band_photometry(sample: Sample) -> Float32s:
     """Return (band, 2) matched-beam flux and error in nJy/pix, with NaN if unseen."""
     flux, wht = sample["flux"].numpy(), sample["wht"].numpy()
     meta = np.exp(sample["m_opt"].numpy()[:, :3].astype(np.float64))
+    src_t = sample.get("src_pix_arcsec")
+    src_arr = src_t.numpy().astype(np.float64) if src_t is not None else None
     out = np.full((len(PHOT_BANDS), 2), np.nan, dtype=np.float32)
     for b_i, stream in enumerate(sample["stream_id"].tolist()):
         wide = stream >= NUM_CORE_STREAMS
         beam = WIDE_BEAM_PX if wide else MORPH_FWHM_PX
+        src_pix = (
+            float(src_arr[b_i]) if src_arr is not None and b_i < len(src_arr) else 0.0
+        )
         near = np.isclose(PHOT_LAM_UM, 2.0 * meta[b_i, 0], atol=1e-3)
         for col in np.flatnonzero(near & (wide == PHOT_WIDE)).tolist():
             val, err = _beam_flux(
-                flux[b_i], wht[b_i], fwhm_px=float(meta[b_i, 2]), beam_px=beam
+                flux[b_i],
+                wht[b_i],
+                fwhm_px=_effective_band_fwhm_px(
+                    col, stored_fwhm_px=float(meta[b_i, 2]), wide=wide, src_pix=src_pix
+                ),
+                beam_px=beam,
             )
-            out[col] = val, err * PHOT_NOISE[col]
+            out[col] = val, err * _phot_noise_scale(col, wide=wide, src_pix=src_pix)
     return out
 
 
@@ -878,7 +920,19 @@ def _stream_sky_autocorr(
     stamps: list[tuple[Float32s, Float32s]],
 ) -> tuple[Floats, float]:
     """Measure 9x9 sky autocorrelation and noise amplitude alpha from stamp borders."""
-    picked = stamps[:: max(1, math.ceil(len(stamps) / SKY_MAX_STAMPS))]
+    picked = (
+        [
+            stamps[i]
+            for i in sorted(
+                np.random
+                .default_rng(SHARD_SHUFFLE_SEED)
+                .choice(len(stamps), size=SKY_MAX_STAMPS, replace=False)
+                .tolist()
+            )
+        ]
+        if len(stamps) > SKY_MAX_STAMPS
+        else stamps
+    )
     side = max(1, math.ceil(math.sqrt(len(picked))))
     mos_f = np.zeros((side * SKY_STAMP_PITCH, side * SKY_STAMP_PITCH), dtype=np.float32)
     mos_w = np.zeros_like(mos_f)
@@ -921,9 +975,7 @@ def _measure_sky_autocorr(samples: list[Sample]) -> tuple[Floats, Floats]:
 
 
 def _identity_autocorr() -> Floats:
-    rk = np.zeros((9, 9), dtype=np.float64)
-    rk[4, 4] = 1.0
-    return rk
+    return identity_autocorr().astype(np.float64)
 
 
 def _rank_core_bands(sample: Sample) -> Ints:
@@ -1006,10 +1058,25 @@ def _quick_e3c_max_scores(
         np.max(np.abs(maps["s_chrom"][near & (rad >= E3C_CHROM_INNER_PX)]))
     )
     phot = _band_photometry(sample) if band_phot is None else band_phot
+    # Compare against the arc bank's local +/-10 px isotropic minimum response so
+    # round stars and resolved round galaxies of any size cannot dominate s_arc.
     return np.array(
         [
             float(np.max(np.abs(maps["s_pt"][:, near]))),
-            float(np.max(maps["s_arc"])),
+            float(
+                np.max(
+                    np.where(
+                        maps["s_arc"]
+                        > ARC_ISO_RATIO
+                        * maximum_filter(
+                            maps["s_arc_iso"],
+                            size=(1, ARC_PT_MASK_SIZE, ARC_PT_MASK_SIZE),
+                        ),
+                        maps["s_arc"],
+                        0.0,
+                    )
+                )
+            ),
             float(np.max(maps["z_chi2"][:, near])),
             max(off_chrom, _beam_chromatic_excess(phot)),
         ],
@@ -1100,7 +1167,9 @@ def _run_backbone(
     """Return (final tokens, readout layers, token validity, spectral readout)."""
     backbone, readout = models
     dev = packed.flux_ref.device
-    bf16 = dev.type == "cuda" and bool(torch.cuda.is_bf16_supported())
+    bf16 = dev.type == "cuda" and bool(
+        torch.cuda.is_bf16_supported(including_emulation=False)
+    )
     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=bf16):
         toks, r_dict, pad_valid = backbone.forward_tokens(packed, spatial_mask=None)
         layers = [r_dict[li] for li in backbone.cfg.readout_layers]
@@ -1279,15 +1348,13 @@ def _archive_arrays(arch: ExtractedArchive) -> dict[str, Any]:
 
 def _save_archive(arch: ExtractedArchive, dst: Path) -> None:
     """Write atomically, so an interrupted Colab run never leaves half a shard."""
-    tmp = dst.with_name(f"{dst.name}.tmp")
     payload: dict[str, Any] = {
         "sample_ids": np.array(arch.sample_ids, dtype=np.str_),
         "field_names": np.array(arch.field_names, dtype=np.str_),
         **_archive_arrays(arch),
     }
-    with tmp.open("wb") as fh:
+    with written(dst) as tmp, tmp.open("wb") as fh:
         np.savez(fh, **payload)
-    tmp.replace(dst)
 
 
 def _load_archive(src: Path) -> ExtractedArchive:
@@ -2030,7 +2097,11 @@ def _sed_surprise(band_phot: AnyFloats | None, n: int) -> Floats:
 
 
 def _miri_colour(arch: ExtractedArchive) -> Floats:
-    """Return ln(F770W / F444W) in one beam, with NaN below 3 sigma in either."""
+    """Return ln(F770W / F444W) in a 0.36-arcsec beam, NaN below 3 sigma in either.
+
+    Longer MIRI bands (F1280W, F1500W) are excluded because their PSFs exceed 0.36
+    arcsec and most DJA reference fields lack coverage beyond F770W.
+    """
     if arch.band_phot is None:
         return np.full(len(arch.sample_ids), np.nan, dtype=np.float64)
     pair = arch.band_phot[:, -2:].astype(np.float64)
@@ -2067,15 +2138,16 @@ def _pair_surprisal(steer: _SteeredArchives) -> Floats:
         )
     ]
     model = ConceptPairSurprisal(steer.sae.dict_size).fit(active, valid_latents=valid)
-    return np.array(
-        [
-            model.score_one(list(zip(idx, vals, strict=True)))
-            for idx, vals in zip(
-                steer.blind.top_idx.tolist(), steer.blind.top_vals.tolist(), strict=True
-            )
-        ],
-        dtype=np.float64,
-    )
+    b_idx = steer.blind.top_idx.numpy()
+    b_vals = steer.blind.top_vals.numpy()
+    out = np.empty(len(b_idx), dtype=np.float64)
+    for i in range(len(b_idx)):
+        v = b_vals[i]
+        nz = v > 0.0
+        out[i] = model.score_one(
+            list(zip(b_idx[i, nz].tolist(), v[nz].tolist(), strict=True))
+        )
+    return out
 
 
 def _stratified_groups(fids: Ints, strata: Ints | None) -> Ints:
@@ -2311,10 +2383,13 @@ def _save_blind_scores(
         "e3c_scores": blind_arch.e3c_scores,
         "phot_vec": blind_arch.phot_vec,
         "u_obs": blind_arch.u_obs,
+        "cache_version": np.int64(CACHE_VERSION),
+        "git_sha": np.array(_git_sha()),
     }
     if blind_arch.band_phot is not None:
         payload["band_phot"] = blind_arch.band_phot
-    np.savez_compressed(dst, **payload)
+    with written(dst) as tmp, tmp.open("wb") as fh:
+        np.savez_compressed(fh, **payload)
 
 
 def _write_blind_outputs(
@@ -2374,9 +2449,8 @@ def _write_blind_outputs(
             ranks=scores.ranks,
             quarantine=scores.quarantine,
         )
-    (work_dir / "blind_discovery_report.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
+    with written(work_dir / "blind_discovery_report.json") as tmp:
+        tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
 
@@ -2460,10 +2534,13 @@ def _upload_hf_files(hf_repo: str | None, paths: list[Path]) -> None:
 
 
 def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
-    all_presets = tuple(dict.fromkeys((*BACKBONE_PRESETS, *RESIDUAL_PRESETS)))
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.stage_e34")
     p.add_argument("mode", choices=("engine3", "engine4_blind"))
-    p.add_argument("--preset", choices=all_presets, default="vit_l_plus_36")
+    p.add_argument(
+        "--preset",
+        choices=tuple(dict.fromkeys((*BACKBONE_PRESETS, *RESIDUAL_PRESETS))),
+        default="vit_l_plus_36",
+    )
     p.add_argument("--backbone-ckpt", type=Path, default=None)
     p.add_argument("--e2-ckpt", type=Path, default=None)
     p.add_argument("--nirspec-gallery", type=Path, default=None)
@@ -2475,6 +2552,11 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-ref", type=int, default=0, help="0 reads every object")
     p.add_argument("--max-blind", type=int, default=0, help="0 reads every object")
+    p.add_argument(
+        "--drop-ref-overlap",
+        action="store_true",
+        help="drop reference rows within 60 arcsec of blind sky before scoring",
+    )
     p.add_argument("--hf-repo", type=str, default=None)
     args = p.parse_args(argv)
     if args.mode == "engine4_blind":
@@ -2521,6 +2603,35 @@ def _run_engine3_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, f
     return stats
 
 
+def _filter_ref_overlap(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
+) -> tuple[ExtractedArchive, int]:
+    sep, _ = _nearest_sep_arcsec(
+        (blind_arch.ra_deg, blind_arch.dec_deg), (ref_arch.ra_deg, ref_arch.dec_deg)
+    )
+    keep = sep > BLIND_MIN_SEP_ARCSEC
+    dropped = int(np.sum(~keep))
+    if dropped == 0:
+        return ref_arch, 0
+    sys.stderr.write(
+        f"[e4] dropped {dropped} reference row(s) within "
+        f"{BLIND_MIN_SEP_ARCSEC:.0f} arcsec of blind sky.\n"
+    )
+    keep_list = keep.tolist()
+    return (
+        ExtractedArchive(
+            sample_ids=[
+                s for s, ok in zip(ref_arch.sample_ids, keep_list, strict=True) if ok
+            ],
+            field_names=[
+                f for f, ok in zip(ref_arch.field_names, keep_list, strict=True) if ok
+            ],
+            **{k: v[keep] for k, v in _archive_arrays(ref_arch).items()},
+        ),
+        dropped,
+    )
+
+
 def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, Any]:
     backbone_sha = _file_sha256(args.backbone_ckpt)
     backbone, readout = _load_backbone_and_readout(
@@ -2543,6 +2654,9 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
             (args.blind_manifest, args.max_blind, True),
         )
     )
+    dropped = 0
+    if args.drop_ref_overlap:
+        ref_arch, dropped = _filter_ref_overlap(ref_arch, blind_arch)
     report = run_engine4_and_blind(
         ref_arch,
         blind_arch,
@@ -2555,6 +2669,7 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
         provenance={
             "git_sha": _git_sha(),
             "backbone_sha256": backbone_sha,
+            "ref_overlap_dropped": dropped,
             "ref_manifest_sha256": _file_sha256(args.img_manifest),
             "blind_manifest_sha256": _file_sha256(args.blind_manifest),
         },

@@ -61,7 +61,10 @@
       img.decoding = 'async';
       img.onload = () => loaded++;
       img.onerror = () => failed.add(name);
-      img.src = base + m.preview;
+      img.src =
+        base +
+        m.preview.split('/').map(encodeURIComponent).join('/') +
+        (bundle.run.rev ? `?v=${encodeURIComponent(bundle.run.rev)}` : '');
       images.set(name, img);
     }
     return img.complete && img.naturalWidth ? img : null;
@@ -116,7 +119,7 @@
       }
     }
     ctx.globalAlpha = 1;
-    const s = tile.size * scale;
+    const s = Math.max(9, tile.size * scale);
     // The stroke uses chalk, so this object's box stands apart from the dots.
     ctx.strokeStyle = palette.chalk;
     ctx.lineWidth = 1.5;

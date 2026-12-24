@@ -20,6 +20,7 @@ from jwst_peculiar.config import (
     is_miri,
     sort_bands,
 )
+from jwst_peculiar.rank import on_sphere
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -453,14 +454,7 @@ def score_xd_gmm(  # noqa: PLR0917 public (x, xe, weights, means, covs) signatur
 
 
 def _unit_sphere_arcsec(table: pd.DataFrame) -> Floats:
-    ra = np.radians(table.ra.to_numpy(float))
-    dec = np.radians(table.dec.to_numpy(float))
-    unit = np.column_stack([
-        np.cos(dec) * np.cos(ra),
-        np.cos(dec) * np.sin(ra),
-        np.sin(dec),
-    ])
-    return np.asarray(unit * math.degrees(1.0) * 3600.0, float)
+    return on_sphere(table.ra.to_numpy(float), table.dec.to_numpy(float))
 
 
 def _colour_matrix(

@@ -107,6 +107,13 @@ class TrainOptions:
     band_drop_weight: float = 0.25
     init_weights: Path | None = None
     seed: int | None = None
+    manifest_sha256: str = ""
+
+
+def resume_seed(seed: int, step: int) -> int:
+    """Derive a collision-resistant RNG seed from `(seed, step)`."""
+    digest = hashlib.blake2b(f"{seed}:{step}".encode(), digest_size=4).digest()
+    return int.from_bytes(digest, "little") % (2**31 - 1)
 
 
 def step_grad_finite(
@@ -231,9 +238,8 @@ def _build_download_request(url: str) -> urllib.request.Request:
     return req
 
 
-def _download_direct(
-    url: str, dst: Path, *, stop: threading.Event | None = None
-) -> None:
+def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -> None:
+    """Download `url` atomically to `dst` with retries and Content-Length checks."""
     req = _build_download_request(url)
     tmp = dst.with_name(f"{dst.name}.tmp")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -254,6 +260,9 @@ def _download_direct(
                 return
         else:
             return
+
+
+_download_direct = download_file
 
 
 def _put_stop_aware(
@@ -586,6 +595,7 @@ def export_inference_safetensors(
     *,
     preset: str,
     seed: int | None = None,
+    manifest_sha256: str = "",
 ) -> Path:
     """Export a BF16 inference-only safetensors milestone for HF PRO and laptop sync."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -596,6 +606,8 @@ def export_inference_safetensors(
     meta = {"flux_unit": "nJy", "preset": preset}
     if seed is not None:
         meta["seed"] = str(seed)
+    if manifest_sha256:
+        meta["manifest_sha256"] = manifest_sha256
     tmp = dst.with_name(f"{dst.name}.tmp")
     try:
         save_file(tensors, str(tmp), metadata=meta)
@@ -887,7 +899,10 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
     with torch.amp.autocast(
         device_type=device.type,
         dtype=torch.bfloat16,
-        enabled=(device.type == "cuda" and bool(torch.cuda.is_bf16_supported())),
+        enabled=(
+            device.type == "cuda"
+            and bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        ),
     ):
         s_tok, _, pad_valid = student.forward_tokens(
             s_packed, spatial_mask=sp_mask, return_readouts=False
@@ -1471,15 +1486,16 @@ def _finish_sync_and_export(
     *,
     work_dir: Path,
     preset: str,
-    export: tuple[bool, int | None],
+    export: tuple[bool, int | None, str],
 ) -> str:
-    do_export, seed = export
+    do_export, seed, manifest_sha256 = export
     mile = (
         export_inference_safetensors(
             state.teacher,
             work_dir / "milestones" / f"{preset}_bf16.safetensors",
             preset=preset,
             seed=seed,
+            manifest_sha256=manifest_sha256,
         )
         if do_export
         else None
@@ -1535,7 +1551,11 @@ def train_steps(
             syncer,
             work_dir=work_dir,
             preset=preset,
-            export=(completed >= max_steps and not wall_stopped, opts.seed),
+            export=(
+                completed >= max_steps and not wall_stopped,
+                opts.seed,
+                opts.manifest_sha256,
+            ),
         )
         return {
             "preset": preset,
@@ -1562,6 +1582,9 @@ def _stage0_report_ok(out: dict[str, Any]) -> bool:
 def _resolve_shard_manifest(
     manifest: Path | None, hf_shard_repo: str | None
 ) -> Path | None:
+    if manifest is not None and hf_shard_repo:
+        msg = "Pass either --shard-manifest or --hf-shard-repo, not both."
+        raise SystemExit(msg)
     if manifest is not None or not hf_shard_repo:
         return manifest
     return Path(
@@ -1629,12 +1652,13 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             if ckpt_p.exists()
             else 0
         )
-        torch.manual_seed(args.seed + step_offset)
+        run_seed = resume_seed(args.seed, step_offset)
+        torch.manual_seed(run_seed)
         batch_iter = iter_packed_shard_batches(
             manifest_p,
             fifo_dir=args.work_dir / "fifo",
             batch_size=args.batch_size,
-            seed=args.seed + step_offset,
+            seed=run_seed,
         )
         opts = TrainOptions(
             batch_size=args.batch_size,
@@ -1650,6 +1674,7 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             band_drop_weight=args.band_drop_weight,
             init_weights=args.init_weights,
             seed=args.seed,
+            manifest_sha256=file_sha256(manifest_p),
         )
         out = train_steps(
             preset=args.preset,

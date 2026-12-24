@@ -125,6 +125,12 @@ def main(argv: list[str] | None = None) -> int:
         p.error("the following arguments are required: config")
     try:
         return _step(a.step, a.rest)
+    except PermissionError as err:
+        sys.stderr.write(
+            f"jwst-peculiar: permission denied ({err}). "
+            "Close the viewer or any app using these files and try again.\n"
+        )
+        return 1
     except KeyboardInterrupt:
         # Every step writes its outputs whole, so a rerun picks up where this left off.
         sys.stderr.write("jwst-peculiar: stopped.\n")

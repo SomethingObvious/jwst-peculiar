@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, cast
 import warnings
 
 from astropy.io import fits
-from huggingface_hub import try_to_load_from_cache
 
 from jwst_peculiar.compact import has_bands
 from jwst_peculiar.config import (
@@ -20,14 +19,13 @@ from jwst_peculiar.config import (
     tile_side,
     to_mjy_sr,
 )
-from jwst_peculiar.embed import resolve_device
+from jwst_peculiar.embed import encoder_cached, resolve_device
 
 if TYPE_CHECKING:
     from jwst_peculiar.config import Config
 
 # SMACS 0723's run folder took 307 MB for 121 Mpx, the most per pixel measured.
 DISK_PER_PIXEL = 307e6 / 121e6
-WEIGHTS = "mwalmsley/zoobot-encoder-convnext_nano"
 
 # Up to this many missing mosaics are named one by one before the rest are only
 # counted.
@@ -86,12 +84,7 @@ def _short(path: Path, hdu: int | str) -> bool:
 
 
 def _weights_cached() -> bool:
-    def have(name: str) -> bool:
-        return isinstance(try_to_load_from_cache(WEIGHTS, name), str)
-
-    return have("config.json") and (
-        have("model.safetensors") or have("pytorch_model.bin")
-    )
+    return encoder_cached("nano")
 
 
 def _local_files(cfg: Config) -> list[str]:

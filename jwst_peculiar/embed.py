@@ -30,7 +30,7 @@ BATCH = 32
 ENCODERS = {
     **{
         size: f"hf_hub:mwalmsley/zoobot-encoder-convnext_{size}"
-        for size in ("nano", "small", "base")
+        for size in STAMP_ENCODERS
     },
     "euclid-mae": "hf_hub:mwalmsley/euclid-dr1-mae",
 }
@@ -54,17 +54,22 @@ def resolve_device(spec: str) -> torch.device:
     return device
 
 
-def load_encoder(size: str, device: torch.device) -> torch.nn.Module:
-    """Return a Zoobot encoder with its classifier head removed."""
+def encoder_cached(size: str = "nano") -> bool:
+    """Return whether the Hugging Face cache already holds the encoder weights."""
     repo = ENCODERS[size].removeprefix("hf_hub:")
 
     def have(name: str) -> bool:
         return isinstance(try_to_load_from_cache(repo, name), str)
 
     # Zoobot's encoders ship pytorch_model.bin, but timm looks for safetensors first.
-    cached = have("config.json") and (
+    return have("config.json") and (
         have("model.safetensors") or have("pytorch_model.bin")
     )
+
+
+def load_encoder(size: str, device: torch.device) -> torch.nn.Module:
+    """Return a Zoobot encoder with its classifier head removed."""
+    cached = encoder_cached(size)
     # Otherwise the hub checks for a newer copy first, and without internet that
     # takes five retries per file before it falls back to the cache anyway.
     was = constants.HF_HUB_OFFLINE

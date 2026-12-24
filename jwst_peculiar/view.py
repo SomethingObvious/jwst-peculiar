@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import hashlib
 import html
 import io
 import json
@@ -24,11 +25,13 @@ import pandas as pd
 from PIL import Image
 
 from jwst_peculiar.compact import STAMPS
+from jwst_peculiar.config import REDO_MARKER
+from jwst_peculiar.rank import on_sphere
 from jwst_peculiar.server import built_viewer, serve
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     import numpy.typing as npt
 
@@ -128,6 +131,28 @@ def _entry(
 
 
 _PUBLIC_VERDICT_KEYS = ("verdict", "star", "note", "updated")
+LIST_MOVE_ARCSEC = 0.3
+
+
+@dataclass(frozen=True)
+class _BundleCatalog:
+    mosaics: dict[str, dict[str, Any]]
+    rows: dict[str, int]
+    obj_sky: dict[str, tuple[float, float]]
+    compact_sky: dict[str, dict[str, tuple[float, float]]]
+
+
+def _read_sky_table(
+    path: Path, field: str
+) -> tuple[dict[str, int], dict[str, tuple[float, float]]]:
+    df = pd.read_csv(path, usecols=["label", "ra", "dec"])
+    keys = [f"{field}:{lab}" for lab in df.label]
+    rows = {k: i for i, k in enumerate(keys)}
+    sky = {
+        k: (float(ra), float(dec))
+        for k, ra, dec in zip(keys, df.ra, df.dec, strict=True)
+    }
+    return rows, sky
 
 
 def _load_bundle_fields(
@@ -137,7 +162,7 @@ def _load_bundle_fields(
     *,
     small: npt.NDArray[np.bool_],
     listing: Path,
-) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+) -> _BundleCatalog:
     fields = sorted(set(shown.field))
     for f in fields:
         if Path(f).name != f or f in (".", ".."):
@@ -145,27 +170,87 @@ def _load_bundle_fields(
             raise SystemExit(msg)
     mosaics: dict[str, dict[str, Any]] = {}
     rows: dict[str, int] = {}
+    obj_sky: dict[str, tuple[float, float]] = {}
+    compact_sky: dict[str, dict[str, tuple[float, float]]] = {}
     for f in fields:
+        if (root / f / REDO_MARKER).exists():
+            msg = (
+                f"Field {f} has an unfinished --redo; finish cut and "
+                f"rebuild {listing.name}."
+            )
+            raise SystemExit(msg)
         meta = json.loads((root / f / "field.json").read_text("utf-8"))
         mosaics[f] = {**meta, "preview": f"mosaics/{f}.png"}
-        if not small[shown.field.to_numpy() == f].all():
-            ids = pd.read_csv(root / f / "objects.csv", usecols=["label"])
-            rows.update({f"{f}:{lab}": i for i, lab in enumerate(ids.label)})
+        in_field = shown.field.to_numpy() == f
+        if not small[in_field].all():
+            f_rows, f_sky = _read_sky_table(root / f / "objects.csv", f)
+            rows.update(f_rows)
+            obj_sky.update(f_sky)
             stamps[f] = np.load(root / f / "stamps.npy", mmap_mode="r")
-    return mosaics, rows
+        compact_csv = root / f / "compact.csv"
+        if small[in_field].any() and compact_csv.is_file():
+            _, compact_sky[f] = _read_sky_table(compact_csv, f)
+    return _BundleCatalog(mosaics, rows, obj_sky, compact_sky)
+
+
+def _check_sky_match(
+    shown: pd.DataFrame,
+    small: npt.NDArray[np.bool_],
+    *,
+    cat: _BundleCatalog,
+    listing: Path,
+) -> None:
+    keys: list[str] = []
+    list_ra: list[float] = []
+    list_dec: list[float] = []
+    cat_ra: list[float] = []
+    cat_dec: list[float] = []
+    for k, f, ra, dec, is_small in zip(
+        shown.id, shown.field, shown.ra, shown.dec, small, strict=True
+    ):
+        if is_small:
+            if f not in cat.compact_sky:
+                continue
+            pos = cat.compact_sky[f].get(k)
+        else:
+            pos = cat.obj_sky.get(k)
+        if pos is None:
+            msg = (
+                f"{listing.name} is older than the cut ({k} is missing); "
+                "rebuild this list."
+            )
+            raise SystemExit(msg)
+        keys.append(k)
+        list_ra.append(float(ra))
+        list_dec.append(float(dec))
+        cat_ra.append(pos[0])
+        cat_dec.append(pos[1])
+    if not keys:
+        return
+    sep = np.linalg.norm(
+        on_sphere(list_ra, list_dec) - on_sphere(cat_ra, cat_dec), axis=1
+    )
+    moved = np.flatnonzero(~np.isfinite(sep) | (sep > LIST_MOVE_ARCSEC))
+    if len(moved):
+        bad = keys[int(moved[0])]
+        msg = (
+            f"{listing.name} is older than the cut ({bad} moved over "
+            f'{LIST_MOVE_ARCSEC:.1f}"); rebuild this list.'
+        )
+        raise SystemExit(msg)
 
 
 def _validate_bundle_tiles(
     shown: pd.DataFrame,
     tile: pd.Series[Any],
     *,
-    rows: dict[str, int],
+    cat: _BundleCatalog,
     n_compact: int,
     listing: Path,
 ) -> list[ObjectTile]:
     small = tile.notna().to_numpy()
     missing = [
-        k for k, s in zip(shown.id, small, strict=True) if not s and k not in rows
+        k for k, s in zip(shown.id, small, strict=True) if not s and k not in cat.rows
     ]
     if missing:
         msg = f"{listing.name} lists {missing[0]}, which isn't in fields/."
@@ -179,10 +264,50 @@ def _validate_bundle_tiles(
         ):
             msg = f"{listing.name} has an out-of-range compact tile index."
             raise SystemExit(msg)
+    _check_sky_match(shown, small, cat=cat, listing=listing)
     return [
-        ObjectTile(k, f, int(n) if s else rows[k], compact=bool(s))
+        ObjectTile(k, f, int(n) if s else cat.rows[k], compact=bool(s))
         for k, f, n, s in zip(shown.id, shown.field, tile, small, strict=True)
     ]
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _field_cat_stamps(
+    root: Path, fields: Iterable[str]
+) -> dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None]]:
+    return {
+        f: (_stat_sig(root / f / "objects.csv"), _stat_sig(root / f / "compact.csv"))
+        for f in fields
+    }
+
+
+def _run_meta(
+    cfg: Config, listing: Path, tiles: list[ObjectTile], *, writable: bool
+) -> tuple[str, dict[str, Any]]:
+    run_id = f"{cfg.name} {listing.stem}"
+    st = listing.stat()
+    rev_h = hashlib.sha256(
+        f"{listing.resolve()}\0{st.st_mtime_ns}\0{len(tiles)}".encode()
+    )
+    for t in tiles:
+        rev_h.update(f"\0{t.key}".encode())
+    rev = rev_h.hexdigest()[:12]
+    meta: dict[str, Any] = {
+        "id": run_id,
+        "name": run_id,
+        "rev": rev,
+        "created": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
+    }
+    if writable:
+        meta["scope"] = hashlib.sha256(str(cfg.out.resolve()).encode()).hexdigest()[:8]
+    return rev, meta
 
 
 class ObjectBundle:
@@ -192,6 +317,8 @@ class ObjectBundle:
         """Read the list and every field it draws on."""
         self.run_dir = cfg.out
         self.root = cfg.out / "fields"
+        self._listing = listing
+        self._listing_stamp = _stat_sig(listing)
         shown = pd.read_csv(listing, dtype={"id": str, "field": str})
         for col in ("id", "field", "ra", "dec", "half"):
             if col not in shown or shown[col].isna().any():
@@ -203,22 +330,25 @@ class ObjectBundle:
             np.load(cfg.out / STAMPS, mmap_mode="r") if small.any() else None
         )
         self._stamps: dict[str, Any] = {}
+        self._cat_stamps = _field_cat_stamps(self.root, sorted(set(shown.field)))
         try:
-            mosaics, rows = _load_bundle_fields(
+            cat = _load_bundle_fields(
                 self.root, shown, self._stamps, small=small, listing=listing
             )
             n_compact = len(self._compact) if self._compact is not None else 0
             self.tiles = _validate_bundle_tiles(
                 shown,
                 tile,
-                rows=rows,
+                cat=cat,
                 n_compact=n_compact,
                 listing=listing,
             )
         except BaseException:
             self.close()
             raise
+        mosaics = cat.mosaics
         self.tile_keys = frozenset(t.key for t in self.tiles)
+        self._field_by_key = {t.key: t.field for t in self.tiles}
         entries = [
             _entry(
                 _rank(shown.iloc[i], i + 1),
@@ -228,20 +358,42 @@ class ObjectBundle:
             )
             for i in range(len(shown))
         ]
-        run_id = f"{cfg.name} {listing.stem}"
+        self.rev, run_meta = _run_meta(cfg, listing, self.tiles, writable=writable)
         self.index: dict[str, Any] = {
             "version": 1,
             "writable": writable,
-            "run": {
-                "id": run_id,
-                "name": run_id,
-                "created": datetime.fromtimestamp(
-                    listing.stat().st_mtime, UTC
-                ).isoformat(),
-            },
+            "run": run_meta,
             "mosaics": mosaics,
             "tiles": entries,
         }
+
+    def stale_reason(self, key: str) -> str | None:
+        """Return a conflict message if `key`'s field or list changed since load."""
+        field = self._field_by_key.get(key)
+        if field is None:
+            return None
+        want = self._cat_stamps.get(field)
+        now = (
+            _stat_sig(self.root / field / "objects.csv"),
+            _stat_sig(self.root / field / "compact.csv"),
+        )
+        reason: str | None = None
+        if (self.root / field / REDO_MARKER).exists():
+            reason = (
+                f"Field {field} has an unfinished --redo; "
+                "rebuild this list, restart view, and reload to save verdicts"
+            )
+        elif now != want:
+            reason = (
+                f"Field {field} changed on disk since this viewer opened; "
+                "rebuild this list, restart view, and reload to save verdicts"
+            )
+        elif want == (None, None) and _stat_sig(self._listing) != self._listing_stamp:
+            reason = (
+                f"{self._listing.name} changed on disk since this viewer opened; "
+                "restart view and reload to save verdicts"
+            )
+        return reason
 
     def close(self) -> None:
         """Close any memory-mapped stamp arrays opened for this list."""
@@ -305,6 +457,15 @@ def export(bundle: ObjectBundle, out_dir: Path, app_dir: Path | None = None) -> 
             "written. Pick a new folder."
         )
         raise SystemExit(msg)
+    # Read verdicts before removing the old export so a corrupt CSV does not leave
+    # an incomplete site behind.
+    all_v = read_verdicts(bundle.run_dir)
+    scoped_v = {
+        k: {f: v[f] for f in _PUBLIC_VERDICT_KEYS if f in v}
+        for k, v in all_v.items()
+        if k in bundle.tile_keys
+    }
+    verdicts_bytes = json.dumps(scoped_v, allow_nan=False).encode()
     # Remove only the folders an export writes so a CNAME or similar file stays.
     for ours in (run_out, out_dir / "assets"):
         if ours.exists():
@@ -312,16 +473,11 @@ def export(bundle: ObjectBundle, out_dir: Path, app_dir: Path | None = None) -> 
     if app_dir is not None:
         shutil.copytree(app_dir, out_dir, dirs_exist_ok=True)
     bundle.index["writable"] = False
+    bundle.index["run"].pop("scope", None)
     n = 0
     for path in bundle.paths():
         if path == "verdicts.json":
-            all_v = read_verdicts(bundle.run_dir)
-            scoped = {
-                k: {f: v[f] for f in _PUBLIC_VERDICT_KEYS if f in v}
-                for k, v in all_v.items()
-                if k in bundle.tile_keys
-            }
-            data = json.dumps(scoped, allow_nan=False).encode()
+            data = verdicts_bytes
         else:
             data, _ = bundle.read(path)
         dest = run_out / path
@@ -417,19 +573,33 @@ def _head_tags(url: str, name: str, ld: dict[str, Any]) -> str:
 
 
 def _social_card(bundle: ObjectBundle, path: Path) -> None:
-    """Save a 1200-by-630 crop of the top object's field preview, centred on it."""
+    """Save a 1200x630 crop of the top object's preview, or its tile if blank."""
     if not bundle.index["tiles"]:
         return
     top = bundle.index["tiles"][0]
     preview, _ = bundle.read(f"mosaics/{top['mosaic']}.png")
     with Image.open(io.BytesIO(preview)) as src:
         im = src.convert("RGB")
-        box = _card_box(
-            np.asarray(im.convert("L")) > 0,
-            top,
-            bundle.index["mosaics"][top["mosaic"]]["shape"][0],
-        )
-        card = im.crop(box).resize((1200, 630), Image.Resampling.LANCZOS)
+        lit = np.asarray(im.convert("L")) > 0
+        if np.any(lit):
+            box = _card_box(
+                lit,
+                top,
+                bundle.index["mosaics"][top["mosaic"]]["shape"][0],
+            )
+            card = im.crop(box).resize((1200, 630), Image.Resampling.LANCZOS)
+        else:
+            tile_bytes, _ = bundle.read("tiles/000000.png")
+            with Image.open(io.BytesIO(tile_bytes)) as t_src:
+                tile_im = t_src.convert("RGB")
+                scale = min(1200 / max(tile_im.width, 1), 630 / max(tile_im.height, 1))
+                w = max(1, round(tile_im.width * scale))
+                h = max(1, round(tile_im.height * scale))
+                card = Image.new("RGB", (1200, 630), (12, 13, 16))
+                card.paste(
+                    tile_im.resize((w, h), Image.Resampling.LANCZOS),
+                    ((1200 - w) // 2, (630 - h) // 2),
+                )
     card.save(path, optimize=True)
 
 

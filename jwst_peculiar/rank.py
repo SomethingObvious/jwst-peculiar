@@ -410,6 +410,12 @@ def write_sample(
         for place, i in enumerate(order, start=1)
         if place > SAMPLE_FROM and obj.t.id.iloc[i] not in judged
     ]
+    if not pool:
+        msg = (
+            f"No unjudged systems remain past place {SAMPLE_FROM} "
+            f"(found {len(order)} ranked)."
+        )
+        raise SystemExit(msg)
     rng = np.random.default_rng(len(judged))
     picks = sorted(rng.choice(len(pool), min(n, len(pool)), replace=False))
     places = [pool[k][0] for k in picks]

@@ -31,7 +31,7 @@ dependencies = [
   "pandas",
   "PyYAML",
   "pyvo",  # queries Gaia over TAP for bright stars in each field
-  "photutils<4",  # detects and measures sources, and 4.0 removes progress_bar
+  "photutils>=3,<4",  # detects and measures sources; 3.0 added n_levels and 4.0 removes progress_bar
   "scikit-image",  # needed for deblending by photutils versions before 3.1 on Python 3.11
   "requests",
   "scikit-learn",

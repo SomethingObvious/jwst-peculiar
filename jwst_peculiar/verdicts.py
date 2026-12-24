@@ -88,12 +88,25 @@ def _locked(run_dir: Path) -> Generator[None]:
     # Two viewers on one run each read, change, and write the whole file.
     lock = run_dir / "verdicts.csv.lock"
     fd = _take(lock)
+    own_ino: tuple[int, int] | None = None
+    if os.name != "nt":
+        with suppress(OSError):
+            st = os.fstat(fd)
+            own_ino = (st.st_dev, st.st_ino)
     try:
         yield
     finally:
+        should_unlink = True
+        if own_ino is not None:
+            try:
+                cur = lock.stat()
+                should_unlink = (cur.st_dev, cur.st_ino) == own_ino
+            except OSError:
+                should_unlink = False
         os.close(fd)
-        with suppress(PermissionError):
-            lock.unlink(missing_ok=True)
+        if should_unlink:
+            with suppress(PermissionError):
+                lock.unlink(missing_ok=True)
 
 
 def read_verdicts(run_dir: Path) -> dict[str, dict[str, Any]]:
@@ -101,18 +114,26 @@ def read_verdicts(run_dir: Path) -> dict[str, dict[str, Any]]:
     path = Path(run_dir) / "verdicts.csv"
     if not path.is_file():
         return {}
-    # A spreadsheet saving CSV as UTF-8 puts a byte order mark before the header.
-    with path.open(newline="", encoding="utf-8-sig") as f:
-        return {
-            _csv_unescape(row["key"]): {
-                **{k: v for k, v in row.items() if k not in _FIELDS and k},
-                "verdict": row["verdict"] or None,
-                "star": row["star"] == "1",
-                "note": _csv_unescape(row["note"]),
-                "updated": row["updated"],
-            }
-            for row in csv.DictReader(f)
-        }
+    # A spreadsheet saving CSV as UTF-8 puts a byte order mark before the header,
+    # and Windows can briefly refuse reads while another viewer replaces the file.
+    for attempt in range(_REPLACE_TRIES):
+        try:
+            with path.open(newline="", encoding="utf-8-sig") as f:
+                return {
+                    _csv_unescape(row["key"]): {
+                        **{k: v for k, v in row.items() if k not in _FIELDS and k},
+                        "verdict": row["verdict"] or None,
+                        "star": (row["star"] or "").strip().lower() in {"1", "true"},
+                        "note": _csv_unescape(row["note"]),
+                        "updated": row["updated"],
+                    }
+                    for row in csv.DictReader(f)
+                }
+        except PermissionError:
+            if attempt == _REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.02)
+    return {}
 
 
 def save_verdict(

@@ -57,7 +57,9 @@ def _hardware_summary() -> dict[str, Any]:
         props = torch.cuda.get_device_properties(0)
         info["gpu_name"] = props.name
         info["vram_gb"] = round(props.total_memory / (1024**3), 2)
-        info["bf16_supported"] = bool(torch.cuda.is_bf16_supported())
+        info["bf16_supported"] = bool(
+            torch.cuda.is_bf16_supported(including_emulation=False)
+        )
     return info
 
 
@@ -233,10 +235,21 @@ def _load_queue(cfg: AutopilotConfig) -> dict[str, Any]:
 
 
 def _job_eligible(
-    job: dict[str, Any], *, completed: dict[str, Any], hw: dict[str, Any]
+    job: dict[str, Any],
+    *,
+    completed: dict[str, Any],
+    hw: dict[str, Any],
+    current_sha: str = "",
 ) -> bool:
     job_id = str(job.get("id", ""))
-    done = job_id in completed and not bool(job.get("force", False))
+    rec = completed.get(job_id)
+    is_gate = "stage0" in [str(x) for x in job.get("cmd", [])]
+    same_sha = (
+        not is_gate
+        or not current_sha
+        or (isinstance(rec, dict) and str(rec.get("git_sha", "")) == current_sha)
+    )
+    done = rec is not None and same_sha and not bool(job.get("force", False))
     if not job_id or done:
         return False
     has_cuda = bool(hw.get("cuda_available", False))
@@ -313,6 +326,13 @@ def _execute_one_job(
     return _JobOutcome(rc=rc, sha=sha, run_name=run_name, log_text=log_text)
 
 
+def _try_head_sha(repo_dir: Path) -> str:
+    try:
+        return _git_output(repo_dir, ["rev-parse", "--short", "HEAD"])
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
 def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     """Execute queued jobs, upload logs to HF, and retry automatically on git fixes."""
     if not os.environ.get(SESSION_START_ENV, "").strip():
@@ -323,10 +343,11 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     retries = 0
     while True:
         queue = _load_queue(cfg)
+        cur_sha = _try_head_sha(cfg.repo_dir)
         pending = [
             j
             for j in queue.get("jobs", [])
-            if _job_eligible(j, completed=completed, hw=hw)
+            if _job_eligible(j, completed=completed, hw=hw, current_sha=cur_sha)
         ]
         if not pending:
             _publish_status(

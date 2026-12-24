@@ -6,6 +6,10 @@ export interface RunInfo {
    * This is what verdicts are filed under when `--name` gave the list a name for show.
    */
   id?: string;
+  /** Short revision digest that changes whenever the listing changes. */
+  rev?: string;
+  /** Local run-folder digest that keeps pending saves separate across same-name runs. */
+  scope?: string;
   created: string;
 }
 

@@ -96,31 +96,39 @@
     return probe?.live ? undefined : 'pointer off plate';
   });
 
-  const sedX = (um: number) => 8 + (Math.log(um / 0.7) / Math.log(4.84 / 0.7)) * 294;
   const sed = $derived.by(() => {
-    if (!tile.sed?.length) {
+    const valid = (tile.sed ?? []).filter(([um]) => um > 0);
+    if (!valid.length) {
       return null;
     }
-    const errs = tile.sed
+    const minUm = Math.min(0.7, ...valid.map(([u]) => u));
+    const maxUm = Math.max(4.84, ...valid.map(([u]) => u));
+    const logSpan = Math.log(maxUm / minUm) || 1;
+    const sedX = (um: number) => 8 + (Math.log(um / minUm) / logSpan) * 294;
+    const errs = valid
       .map(([, , e]) => e)
       .filter((e) => e > 0)
       .sort((a, b) => a - b);
     const typErr = errs[Math.floor(errs.length / 2)] ?? 0;
     const cap = typErr > 0 ? 2 * typErr : Infinity;
-    const hi = Math.max(0, ...tile.sed.map(([, f, e]) => f + Math.min(e, cap)));
-    const lo = Math.min(0, ...tile.sed.map(([, f, e]) => f - Math.min(e, cap)));
+    const hi = Math.max(0, ...valid.map(([, f, e]) => f + Math.min(e, cap)));
+    const lo = Math.min(0, ...valid.map(([, f, e]) => f - Math.min(e, cap)));
     const y = (v: number) => 104 - ((v - lo) / (hi - lo || 1)) * 98;
     const clampY = (v: number) => Math.max(2, Math.min(106, y(v)));
-    const pts = tile.sed.map(([um, f, e]) => ({
+    const pts = valid.map(([um, f, e]) => ({
       x: sedX(um),
       y: clampY(f),
       top: clampY(f + e),
       end: clampY(f - e),
       label: `${um.toFixed(2)} µm: ${f.toPrecision(3)} ± ${e.toPrecision(3)}`,
     }));
+    const ticks = [0.5, 1, 2, 4, 8, 15, 25]
+      .filter((u) => u >= minUm && u <= maxUm)
+      .map((u) => ({ um: u, x: Math.max(22, Math.min(288, sedX(u))) }));
     return {
       zero: clampY(0),
       pts,
+      ticks,
       summary: `Flux by wavelength: ${pts.map((p) => p.label).join('; ')}`,
     };
   });
@@ -373,7 +381,7 @@
         {#each Object.entries(tile.axes).sort((a, b) => b[1] - a[1]) as [name, v] (name)}
           <dt>{name.replace(/_/gu, ' ')}</dt>
           <dd class="num axis">
-            {v.toFixed(1)}<i style:width="{Math.min(100, v * 10)}%"></i>
+            {v.toFixed(1)}<i style:width="{Math.max(0, Math.min(100, v * 10))}%"></i>
           </dd>
         {/each}
       </dl>
@@ -401,11 +409,15 @@
             <circle cx={p.x} cy={p.y} r="2.5" />
           </g>
         {/each}
-        {#each [1, 2, 4] as um (um)}<text x={sedX(um)} y="118">{um} µm</text>{/each}
+        {#each sed.ticks as t (t.um)}<text x={t.x} y="118">{t.um} µm</text>{/each}
       </svg>
       <p class="quiet">
-        This is flux density at the centre in a matched 0.165&Prime; beam, so it shows
-        the shape of the SED and not the total flux.
+        {#if tile.panels}
+          This is flux density at the centre in a matched 0.18&Prime; beam, so it shows
+          the shape of the SED and not the total flux.
+        {:else}
+          Flux density by wavelength from this list&rsquo;s SED column.
+        {/if}
       </p>
     </section>
   {/if}

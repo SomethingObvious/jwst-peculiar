@@ -12,11 +12,13 @@ export class TileCache {
   private keep = new Set<number>();
   private turn = 0;
   private readonly base: string;
+  private readonly rev: string | undefined;
   private readonly capacity: number;
 
-  constructor(base: string, capacity = 30) {
+  constructor(base: string, capacity = 30, rev?: string) {
     this.base = base;
     this.capacity = capacity;
+    this.rev = rev;
   }
 
   peek(index: number): TileData | undefined {
@@ -46,7 +48,7 @@ export class TileCache {
         this.running.delete(index);
       }
     };
-    const p = loadTile(this.base, index, stop.signal).then(
+    const p = loadTile(this.base, index, stop.signal, this.rev).then(
       (data) => {
         finish();
         if (stop.signal.aborted) {

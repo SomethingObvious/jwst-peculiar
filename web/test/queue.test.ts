@@ -3,6 +3,7 @@ import { readImport, Verdicts } from '../src/lib/verdicts.svelte';
 import type { Bundle } from '../src/lib/types';
 
 const PENDING = 'jwst-peculiar:pending:r';
+const PENDING_PREFIX = 'jwst-peculiar:pending:r:';
 const LOCAL = 'jwst-peculiar:verdicts:r';
 
 function bundle(writable: boolean): Bundle {
@@ -25,8 +26,13 @@ beforeEach(() => {
   stored = new Map();
   posted = [];
   vi.stubGlobal('localStorage', {
+    get length() {
+      return stored.size;
+    },
+    key: (i: number) => [...stored.keys()][i] ?? null,
     getItem: (k: string) => stored.get(k) ?? null,
     setItem: (k: string, v: string) => stored.set(k, v),
+    removeItem: (k: string) => stored.delete(k),
   });
   vi.stubGlobal('addEventListener', () => undefined);
   vi.stubGlobal('fetch', (url: string, init?: { body: string }) => {
@@ -45,8 +51,17 @@ afterEach(() => {
 });
 
 const ok = () => new Response(JSON.stringify({ saved: '2026-11-13T00:00:00Z' }));
-const pendingKeys = () =>
-  (JSON.parse(stored.get(PENDING) ?? '[]') as { key: string }[]).map((p) => p.key);
+const pendingKeys = () => {
+  const keys: string[] = [];
+  for (const [k, v] of stored) {
+    if (k.startsWith(PENDING_PREFIX)) {
+      keys.push((JSON.parse(v) as { key: string }).key);
+    } else if (k === PENDING) {
+      keys.push(...(JSON.parse(v) as { key: string }[]).map((p) => p.key));
+    }
+  }
+  return keys;
+};
 
 describe('the save queue', () => {
   it('drops a refused save and sends the ones behind it', async () => {
@@ -140,6 +155,91 @@ describe('the save queue', () => {
       expect(v.state).toEqual({ kind: 'rejected', key: 'a.png', error: 'bad note' });
     });
     expect(v.get('a.png')).toMatchObject({ verdict: 'interesting', note: '' });
+  });
+
+  it('keeps an edit queued when the server returns 409 for a stale list rev', async () => {
+    vi.useFakeTimers();
+    answer = () =>
+      new Response(JSON.stringify({ error: 'stale list' }), { status: 409 });
+    const b = bundle(true);
+    b.run.rev = 'abc123';
+    const v = new Verdicts(b, '');
+    v.update('a.png', { verdict: 'interesting' });
+    await vi.waitFor(() => {
+      expect(v.state).toMatchObject({
+        kind: 'retrying',
+        pending: 1,
+        error: 'stale list',
+      });
+    });
+    expect(pendingKeys()).toEqual(['a.png']);
+  });
+
+  it('merges cross-tab edits to the same tile without losing notes', async () => {
+    vi.useFakeTimers();
+    const bodies: Record<string, unknown>[] = [];
+    let fail = true;
+    vi.stubGlobal('fetch', (url: string, init?: { body: string }) => {
+      if (url.includes('verdicts.json')) {
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }
+      const parsed = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;
+      bodies.push(parsed);
+      return Promise.resolve(fail ? new Response('locked', { status: 500 }) : ok());
+    });
+    const tabA = new Verdicts(bundle(true), '');
+    const tabB = new Verdicts(bundle(true), '');
+    tabA.update('a.png', { verdict: 'interesting' });
+    tabB.update('a.png', { note: 'merger?' });
+    await vi.waitFor(() => {
+      expect(tabA.state.kind).toBe('retrying');
+      expect(tabB.state.kind).toBe('retrying');
+    });
+    fail = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(tabA.state.kind).toBe('saved');
+      expect(tabB.state.kind).toBe('saved');
+    });
+    const lastSaved = bodies[bodies.length - 1];
+    expect(lastSaved).toMatchObject({
+      key: 'a.png',
+      verdict: 'interesting',
+      note: 'merger?',
+    });
+    expect(pendingKeys()).toEqual([]);
+  });
+
+  it('drops cleared verdicts on focus refresh and reports orphaned pending keys', async () => {
+    let serverRows: Record<string, unknown> = {
+      'a.png': {
+        verdict: 'interesting',
+        star: false,
+        note: '',
+        updated: '2026-01-01T00:00:00Z',
+      },
+    };
+    vi.stubGlobal('fetch', (url: string) => {
+      if (url.includes('verdicts.json')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(serverRows), { status: 200 }),
+        );
+      }
+      return Promise.resolve(ok());
+    });
+    stored.set(
+      `${PENDING_PREFIX}${encodeURIComponent('gone.png')}`,
+      JSON.stringify({ key: 'gone.png', verdict: 'known' }),
+    );
+    const v = new Verdicts(bundle(true), '');
+    await v.load();
+    expect(v.state).toMatchObject({ kind: 'orphaned', count: 1, summary: 'gone.png' });
+    // Orphaned edit must stay preserved in localStorage (never silently deleted).
+    expect(pendingKeys()).toEqual(['gone.png']);
+    expect(v.get('a.png')?.verdict).toBe('interesting');
+    serverRows = {};
+    await v.refreshFromServer();
+    expect(v.get('a.png')).toBeUndefined();
   });
 });
 

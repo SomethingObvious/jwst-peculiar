@@ -225,7 +225,8 @@ def _autocast(dev: torch.device) -> torch.amp.autocast:
     return torch.amp.autocast(
         device_type=dev.type,
         dtype=torch.bfloat16,
-        enabled=dev.type == "cuda" and bool(torch.cuda.is_bf16_supported()),
+        enabled=dev.type == "cuda"
+        and bool(torch.cuda.is_bf16_supported(including_emulation=False)),
     )
 
 
@@ -701,7 +702,7 @@ def _parse_e2_args(argv: list[str] | None) -> argparse.Namespace:
 
 def _load_or_pretrain_omni(
     args: argparse.Namespace, records: list[SpecRecord], dev: torch.device
-) -> tuple[OmniSpectraEncoder, float]:
+) -> tuple[OmniSpectraEncoder, float | None]:
     if args.omni_init is None:
         return pretrain_omnispectra(
             records,
@@ -728,7 +729,7 @@ def _load_or_pretrain_omni(
             )
             raise ValueError(msg)
     omni.load_state_dict(raw.get("omni", raw) if isinstance(raw, dict) else raw)
-    return omni, 0.0
+    return omni, None
 
 
 def _align_and_build_gallery(

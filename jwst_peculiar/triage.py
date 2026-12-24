@@ -44,6 +44,9 @@ GPD_SHAPE_MIN = -0.20
 GPD_SHAPE_MAX = 0.50
 # A small isotropic ridge keeps the DPP kernel full-rank even when k > embedding dim.
 DPP_REG = 1e-3
+DPP_POOL_MIN = 5000
+DPP_POOL_MULT = 10
+DPP_FINITE_CHUNK = 4096
 DEFAULT_COHORT = 200
 DEFAULT_K = 15
 DEFAULT_ALPHA = 10.0
@@ -345,6 +348,51 @@ def _adaptive_group_cap(groups: Ints, take: int) -> int:
     return max(int(np.ceil(0.25 * take)), int(np.ceil(1.5 * take / n_groups)))
 
 
+def _finite_emb_rows(emb: npt.NDArray[np.floating[Any]], rows: Ints) -> Ints:
+    """Filter candidate row indices to those with all-finite embeddings in chunks."""
+    if len(rows) == 0:
+        return rows
+    keep: list[Ints] = []
+    for start in range(0, len(rows), DPP_FINITE_CHUNK):
+        blk_idx = rows[start : start + DPP_FINITE_CHUNK]
+        blk = emb[blk_idx]
+        ok = np.isfinite(blk) if blk.ndim == 1 else np.isfinite(blk).all(axis=1)
+        keep.append(blk_idx[ok])
+    return np.concatenate(keep) if keep else np.empty(0, dtype=np.intp)
+
+
+def _top_positions(scores: Floats, limit: int) -> Ints:
+    if len(scores) <= limit:
+        return np.arange(len(scores), dtype=np.intp)
+    return np.sort(np.argpartition(scores, len(scores) - limit)[-limit:])
+
+
+def _shortlist_positions(scores: Floats, groups: Ints | None, pool_limit: int) -> Ints:
+    """Return sorted relative indices of up to ~pool_limit high-scoring candidates."""
+    n = len(scores)
+    if n <= pool_limit:
+        return np.arange(n, dtype=np.intp)
+    if groups is None:
+        return _top_positions(scores, pool_limit)
+    uniq = np.unique(groups)
+    n_groups = len(uniq)
+    if n_groups <= 1 or n_groups > pool_limit:
+        return _top_positions(scores, pool_limit)
+    per_group = max(1, math.ceil(pool_limit / n_groups))
+    parts: list[Ints] = []
+    for gid in uniq:
+        pos = np.flatnonzero(groups == gid)
+        parts.append(pos[_top_positions(scores[pos], per_group)])
+    picked = np.sort(np.concatenate(parts))
+    if len(picked) < pool_limit:
+        used = np.zeros(n, dtype=np.bool_)
+        used[picked] = True
+        rem = np.flatnonzero(~used)
+        extra = rem[_top_positions(scores[rem], pool_limit - len(picked))]
+        picked = np.sort(np.concatenate([picked, extra]))
+    return picked
+
+
 def greedy_dpp(
     scores: npt.NDArray[np.floating[Any]],
     emb: npt.NDArray[np.floating[Any]],
@@ -355,18 +403,31 @@ def greedy_dpp(
 ) -> list[int]:
     """Select `k` high-scoring diverse indices via float64 greedy MAP DPP."""
     s = np.asarray(scores, dtype=float)
-    e_arr = _as_2d(emb)
-    idx = np.flatnonzero(np.isfinite(s) & np.isfinite(e_arr).all(axis=1))
-    take = min(max(0, k), len(idx))
+    if len(emb) != len(s) or (group_ids is not None and len(group_ids) != len(s)):
+        msg = "scores, emb, and group_ids must have the same length."
+        raise ValueError(msg)
+    take = min(max(0, k), len(s))
     if take == 0:
         return []
-    norm = _log1p_norm(s[idx])
+    # Compute quality weights and adaptive group caps on all finite rows, then
+    # shortlist per group before allocating float64 embeddings for large surveys.
+    idx = _finite_emb_rows(emb, np.flatnonzero(np.isfinite(s)))
+    take = min(take, len(idx))
+    if take == 0:
+        return []
     theta = float(np.clip(quality_weight, DPP_MIN_WEIGHT, DPP_MAX_WEIGHT))
-    beta = theta / (1.0 - theta)
-    q = np.exp(np.minimum(0.5 * beta * norm, 50.0))
+    q = np.exp(np.minimum(0.5 * (theta / (1.0 - theta)) * _log1p_norm(s[idx]), 50.0))
     g_sub = np.asarray(group_ids, dtype=np.intp)[idx] if group_ids is not None else None
     cap = _adaptive_group_cap(g_sub, take) if g_sub is not None else 0
-    picked = _dpp_select(q, _unit_rows(e_arr[idx]), take, groups=g_sub, group_cap=cap)
+    pool_limit = max(DPP_POOL_MIN, DPP_POOL_MULT * take)
+    if len(idx) > pool_limit:
+        sel = _shortlist_positions(s[idx], g_sub, pool_limit)
+        idx, q = idx[sel], q[sel]
+        if g_sub is not None:
+            g_sub = g_sub[sel]
+    picked = _dpp_select(
+        q, _unit_rows(_as_2d(emb[idx])), take, groups=g_sub, group_cap=cap
+    )
     return [int(idx[i]) for i in picked]
 
 

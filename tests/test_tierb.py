@@ -17,6 +17,7 @@ import zlib
 
 from astropy.io import fits
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import pytest
 from scipy.ndimage import gaussian_filter
@@ -676,6 +677,7 @@ def test_ensemble_ranks_consensus_and_flags_seed_splits() -> None:
 
 
 def test_laptop_worker_guards(tmp_path: Path) -> None:
+
     from safetensors.torch import save_file
 
     from jwst_peculiar.tierb import laptop_worker as lw_mod
@@ -684,7 +686,11 @@ def test_laptop_worker_guards(tmp_path: Path) -> None:
         tmp_path / f
         for f in ("b0.safetensors", "b1.pt", "b0_copy.safetensors", "b_same.pt")
     )
-    save_file({"w": torch.zeros(1)}, str(b0), metadata={"seed": "1"})
+    save_file(
+        {"w": torch.zeros(1)},
+        str(b0),
+        metadata={"seed": "1", "flux_unit": "nJy"},
+    )
     torch.save({"seed": 2, "step": 1, "student": {"w": torch.ones(1)}}, b1)
     b0_copy.write_bytes(b0.read_bytes())
     torch.save({"seed": 1, "step": 2, "student": {"w": torch.full((1,), 2.0)}}, b_same)
@@ -1362,7 +1368,7 @@ def test_shard_batches_interleave_shards(
 ) -> None:
     # A buffer smaller than one shard means that only open lanes can mix the shards.
     monkeypatch.setattr(harvest_mod, "SHUFFLE_BUFFER_SAMPLES", 1)
-    urls = vars(harvest_mod)["_write_tar_shards"](
+    urls = harvest_mod.write_tar_shards(
         [(f"s{i:02d}", _packed_sample(i, size=8)) for i in range(64)],
         out_dir=tmp_path / "train",
         prefix="mix",
@@ -1627,7 +1633,7 @@ def test_rebin_spectrum_keeps_ivar_and_red_lines() -> None:
 
 def test_gold_recuts_share_their_parent_field(tmp_path: Path) -> None:
     names = ["cosmos_east_00001", "cosmos_east_gold_00000", "gold_coast_00002"]
-    urls = vars(harvest_mod)["_write_tar_shards"](
+    urls = harvest_mod.write_tar_shards(
         [(n, _packed_sample(i, size=64, name=n)) for i, n in enumerate(names)],
         out_dir=tmp_path,
         prefix="gold",
@@ -1714,8 +1720,21 @@ def test_point_source_score_ignores_distant_neighbours() -> None:
     assert np.allclose(neighbour[compact], sky[compact], rtol=1e-3)
     assert np.all(centre[compact] > 5.0 * sky[compact])
     assert np.all(offset[compact] > 5.0 * sky[compact])
-    # Arcs can sit far from the lens, so this score still covers the whole stamp.
-    assert neighbour[1] > 50.0 * sky[1]
+    # A distant round neighbour must not trigger s_arc, while a distant arc does.
+    assert neighbour[1] < 2.0 * max(float(sky[1]), 1.0)
+    arc_samp = _core_sample(0.005)
+    y, x = np.mgrid[:64, :64]
+    arc = np.sum(
+        [
+            np.exp(-0.5 * ((y - (31.5 + dy)) ** 2 + (x - 55.5) ** 2) / 1.0**2)
+            for dy in np.linspace(-6.0, 6.0, 13)
+        ],
+        axis=0,
+    )
+    arc_samp["flux"][0] += torch.from_numpy(arc.astype(np.float32))
+    arc_sc = score(arc_samp)
+    assert np.allclose(arc_sc[compact], sky[compact], rtol=1e-3)
+    assert arc_sc[1] > 50.0 * sky[1]
 
 
 def test_tension_colours_ignore_brightness() -> None:
@@ -1729,9 +1748,14 @@ def test_tension_colours_ignore_brightness() -> None:
 
 
 def test_band_photometry_matches_beams() -> None:
+    from jwst_peculiar.tierb.harmonize import effective_mosaic_fwhm_arcsec
+
     sample = _core_sample(0.005)
     rad2 = np.sum((np.mgrid[:64, :64] - 31.5) ** 2, axis=0)
-    fwhm = np.exp(sample["m_opt"].numpy()[:, 2])
+    fwhm = [
+        effective_mosaic_fwhm_arcsec(BAND_REGISTRY[b], px) / 0.03
+        for b, px in (("f115w", 0.02), ("f444w", 0.04))
+    ]
     stars = [np.exp(-4.0 * math.log(2.0) * rad2 / w**2) / w**2 for w in fwhm]
     sample["flux"] = torch.from_numpy(np.stack(stars).astype(np.float32))
     phot = vars(stage_e34)["_band_photometry"](sample)
@@ -1739,28 +1763,52 @@ def test_band_photometry_matches_beams() -> None:
     assert blue == pytest.approx(red, rel=0.02)
 
 
-def test_band_photometry_drizzle_error_tracks_scatter() -> None:
-    # Correlated drizzle noise inflates wide F770W errors above white-noise sqrt(w).
+def _drizzle_phot_row(
+    case: tuple[str, float, float, float, float | None],
+    rng: np.random.Generator,
+) -> np.ndarray[Any, Any]:
+    band, src_px, dst_px, sig_px, store_px = case
+    side = max(144, math.ceil(64 * dst_px / src_px) + 16)
+    mos = rng.normal(0.0, 1.0, (side, side))
+    mos = gaussian_filter(mos, sig_px) if sig_px > 0.0 else mos
+    cf, cw, _ = resample_affine_area(
+        (mos / mos.std()).astype(np.float32),
+        np.ones((side, side), dtype=np.float32),
+        ResampleSpec(src_pix_arcsec=src_px, dst_pix_arcsec=dst_px, dst_size=64),
+    )
+    sample: dict[str, torch.Tensor] = {
+        "flux": torch.from_numpy(cf[None]),
+        "wht": torch.from_numpy(cw[None]),
+        "m_opt": torch.from_numpy(
+            band_optical_meta(
+                band, pix_arcsec=dst_px, sigma_med=1.0, is_wide=dst_px >= 0.08
+            )[None]
+        ),
+        "stream_id": torch.tensor([2 if dst_px >= 0.08 else 0]),
+    }
+    if store_px is not None:
+        sample["src_pix_arcsec"] = torch.tensor([store_px], dtype=torch.float32)
+    phot = vars(stage_e34)["_band_photometry"](sample)
+    return np.asarray(phot[np.isfinite(phot[:, 0])][0], dtype=np.float32)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("f770w", 0.04, 0.09, 0.78, None),
+        ("f770w", 0.08, 0.09, 0.6, 0.08),
+        ("f150w", 0.04, 0.03, 0.35, 0.04),
+    ],
+)
+def test_band_photometry_drizzle_error_tracks_scatter(
+    case: tuple[str, float, float, float, float | None],
+) -> None:
+    # Correlated drizzle + shared-pixel resampling errors track empirical scatter.
     rng = np.random.default_rng(5)
-    meta_w = band_optical_meta("f770w", pix_arcsec=0.09, sigma_med=1.0, is_wide=True)
-    spec = ResampleSpec(src_pix_arcsec=0.04, dst_pix_arcsec=0.09, dst_size=64)
-    wht_m = np.ones((144, 144), dtype=np.float32)
-    rows = []
-    for _ in range(40):
-        # 0.04 arcsec mosaic with 0.11 arcsec correlation (sigma ~ 1.2 mosaic px).
-        mos = gaussian_filter(rng.normal(0.0, 1.0, (144, 144)), 1.2)
-        cf, cw, _ = resample_affine_area(
-            (mos / mos.std()).astype(np.float32), wht_m, spec
-        )
-        sample = {
-            "flux": torch.from_numpy(cf[None]),
-            "wht": torch.from_numpy(cw[None]),
-            "m_opt": torch.from_numpy(meta_w[None]),
-            "stream_id": torch.tensor([2]),
-        }
-        rows.append(vars(stage_e34)["_band_photometry"](sample)[-1])
-    arr = np.asarray(rows, dtype=np.float64)
-    assert 0.5 < float(np.std(arr[:, 0])) / float(np.median(arr[:, 1])) < 2.0
+    arr = np.asarray(
+        [_drizzle_phot_row(case, rng) for _ in range(60)], dtype=np.float64
+    )
+    assert 0.65 < float(np.std(arr[:, 0])) / float(np.median(arr[:, 1])) < 1.45
 
 
 def test_brown_dwarf_template_keeps_the_j_band_peak() -> None:
@@ -1936,7 +1984,7 @@ def test_autopilot_git_ref_handles_annotated_tag_and_fetch_error(
 
 
 def test_training_loader_blocks_blind_cones(tmp_path: Path) -> None:
-    urls = vars(harvest_mod)["_write_tar_shards"](
+    urls = harvest_mod.write_tar_shards(
         [("blind_0", _packed_sample(0, size=8, ra=150.12, dec=2.25))],
         out_dir=tmp_path / "b",
         prefix="leak",
@@ -2138,7 +2186,7 @@ def _write_mini_blind_run(tmp_path: Path) -> tuple[Path, Path]:
         (ids[0], pack(ids[0], ra=150.0, dec=2.0, bands=_bands("core0", "wide0"))),
         (ids[1], pack(ids[1], ra=150.01, dec=2.0, bands=_bands("core1", "zero"))),
     ]
-    urls = vars(harvest_mod)["_write_tar_shards"](
+    urls = harvest_mod.write_tar_shards(
         records, out_dir=tmp_path, prefix="cosmos_blind", samples_per_shard=8
     )
     return tmp_path, write_shard_manifest(
@@ -2542,7 +2590,7 @@ def test_gold_stamp_whitened_by_parent_field(
         urls: list[str] = []
         for shard in shards:
             stem, cuts = stamps[shard]
-            urls += vars(harvest_mod)["_write_tar_shards"](
+            urls += harvest_mod.write_tar_shards(
                 [_mk(f"{stem}_{i:05d}", c) for i, c in enumerate(cuts)],
                 out_dir=root,
                 prefix=shard,
@@ -2654,7 +2702,7 @@ def test_stage_e2_blind_lockout_and_missing_omni_init(tmp_path: Path) -> None:
         grade=3,
         spec_id="blind_spec",
     )
-    urls = vars(harvest_mod)["_write_tar_shards"](
+    urls = harvest_mod.write_tar_shards(
         [("s0", buf.getvalue())], out_dir=tmp_path, prefix="sp", samples_per_shard=1
     )
     man = write_shard_manifest(tmp_path, {"train": urls, "val": []})
@@ -3064,13 +3112,13 @@ def test_wave_m11_sae_eval_sky_alpha_and_harvest(
 
     # M3 + LOW #2: relative out_dir works; samples_per_shard < 1 raises ValueError.
     monkeypatch.chdir(tmp_path)
-    uris = vars(harvest_mod)["_write_tar_shards"](
+    uris = harvest_mod.write_tar_shards(
         [("a", b"123")], out_dir=Path("rel_shards"), prefix="p", samples_per_shard=1
     )
     assert len(uris) == 1
     assert uris[0].startswith("file://")
     with pytest.raises(ValueError, match="at least 1"):
-        vars(harvest_mod)["_write_tar_shards"](
+        harvest_mod.write_tar_shards(
             [("a", b"123")], out_dir=Path("rel_shards"), prefix="p", samples_per_shard=0
         )
 
@@ -3287,3 +3335,828 @@ def test_wave_m13_geometric_cell_edge_buffer_excludes_opposite_border() -> None:
         val_fraction=0.1,
     )
     assert edge_split.tolist() == ["boundary_exclude"]
+
+
+def test_wave_m15_minerva_local_harvest_and_bunit(tmp_path: Path) -> None:
+    """Verify MINERVA v8 discovery, blind_all, and missing BUNIT fallback."""
+    from jwst_peculiar.tierb import harvest
+
+    mos_dir = tmp_path / "minerva_uds"
+    mos_dir.mkdir()
+    for band in ("f090w", "f444w"):
+        sci, wht = _write_synth_fits_pair(tmp_path, band, ra0=34.4, dec0=-5.2)
+        sci.replace(
+            mos_dir / f"uds-grizli-v8.0-minerva-v2.3-40mas-{band}-clear_drc_sci.fits"
+        )
+        wht.replace(
+            mos_dir / f"uds-grizli-v8.0-minerva-v2.3-40mas-{band}-clear_drc_wht.fits"
+        )
+    pairs = harvest.discover_local_band_pairs(mos_dir)
+    assert set(pairs) == {"f090w", "f444w"}
+
+    coords_csv = tmp_path / "coords.csv"
+    coords_csv.write_text(
+        "RA,DEC\n34.4000,-5.2000\n34.4001,-5.2001\n34.4002,-5.2000\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "blind_out"
+    rc = harvest.main([
+        "--local-dir",
+        str(mos_dir),
+        "--local-field",
+        "minerva_uds",
+        "--coords",
+        str(coords_csv),
+        "--blind-all",
+        "--max-sources-per-field",
+        "0",
+        "--out-dir",
+        str(out_dir),
+    ])
+    assert rc == 0
+    assert (
+        json.loads((out_dir / "blind_manifest.json").read_text(encoding="utf-8"))["val"]
+        == []
+    )
+    import tarfile
+
+    with tarfile.open(out_dir / "blind" / "minerva_uds_blind_0000.tar", "r") as tf:
+        raw_npz = tf.extractfile(tf.getmembers()[0])
+        assert raw_npz is not None
+        assert np.allclose(
+            harvest.unpack_sample_dict(raw_npz.read(), d4_k=0)[
+                "src_pix_arcsec"
+            ].numpy(),
+            0.03,
+            atol=1e-4,
+        )
+
+    # Missing BUNIT must emit the DJA 10 nJy fallback warning instead of silent MJy/sr.
+    nob_s, nob_w = pairs["f090w"]
+    with fits.open(nob_s, mode="update") as hdul:
+        h_any: Any = hdul
+        h_any[0].header.pop("BUNIT", None)
+    with pytest.warns(UserWarning, match="unusable BUNIT"):
+        vars(harvest)["_load_fits_pair"](nob_s, nob_w)
+
+
+def test_wave_m15_upfront_backbone_guard_and_fp32_head(tmp_path: Path) -> None:
+    """Verify upfront backbone guard, FP32 head under autocast, and export metadata."""
+    import sys
+
+    from safetensors.torch import save_file
+
+    from jwst_peculiar.tierb import cloud, laptop_worker, residuals
+    from jwst_peculiar.tierb.backbone import read_safetensors_metadata
+
+    bad_bb = tmp_path / "legacy_bb.safetensors"
+    save_file({"w": torch.zeros(2)}, str(bad_bb), metadata={"flux_unit": "MJy/sr"})
+    with pytest.raises(RuntimeError, match="flux_unit"):
+        vars(laptop_worker)["_check_backbones"]([str(bad_bb)], "vit_l_plus_36")
+
+    # PyTorch CPU oneDNN bf16 ConvTranspose2d hits 0xc000001d on some Windows CPUs.
+    unet_cfg = (
+        residuals.ResidualUNetConfig(base_ch=8, ch_mults=(1,), blocks_per_stage=1)
+        if sys.platform == "win32"
+        else residuals.RESIDUAL_PRESETS["tiny"]
+    )
+    net = residuals.HeteroscedasticResidualUNet(unet_cfg)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        mu, lv = net(
+            torch.zeros((1, 4, 32, 32), dtype=torch.float32),
+            torch.zeros((1, 6), dtype=torch.float32),
+        )
+    assert mu.dtype == torch.float32
+    assert lv.dtype == torch.float32
+
+    assert cloud.resume_seed(42, 1) != cloud.resume_seed(43, 0)
+    exported = cloud.export_inference_safetensors(
+        JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"]),
+        tmp_path / "m.safetensors",
+        preset="tiny",
+        seed=42,
+        manifest_sha256="deadbeef",
+    )
+    assert read_safetensors_metadata(exported)["manifest_sha256"] == "deadbeef"
+
+
+def test_wave_m15_dpp_and_strict_blind(tmp_path: Path) -> None:
+    """Verify large-pool DPP group diversity and strict_blind provenance."""
+
+    from safetensors.torch import save_file
+
+    from jwst_peculiar.tierb import laptop_worker, stage_e34
+    from jwst_peculiar.triage import greedy_dpp
+
+    rng = np.random.default_rng(7)
+    scores = np.concatenate([np.linspace(10.0, 20.0, 5190), np.full(10, 5.0)])
+    groups = np.concatenate([np.zeros(5190, dtype=np.intp), np.ones(10, dtype=np.intp)])
+    emb = rng.normal(size=(5200, 8)).astype(np.float32)
+    picks = greedy_dpp(scores, emb, k=40, group_ids=groups)
+    assert len(picks) == 40
+    assert any(p >= 5190 for p in picks)
+    with pytest.raises(ValueError, match="same length"):
+        greedy_dpp(scores, emb[:-1], k=5)
+
+    arch = stage_e34.ExtractedArchive(
+        sample_ids=["a"],
+        field_names=["f"],
+        ra_deg=np.array([34.4]),
+        dec_deg=np.array([-5.2]),
+        z_cls=np.zeros((1, 4), dtype=np.float32),
+        z_spec=np.zeros((1, 0), dtype=np.float32),
+        u_obs=np.zeros((1, 5), dtype=np.float64),
+        e3c_scores=np.zeros((1, 4), dtype=np.float32),
+        phot_vec=np.zeros((1, 4), dtype=np.float32),
+    )
+    with pytest.raises(RuntimeError, match="strict_blind=True"):
+        vars(laptop_worker)["_filter_ref_blind_overlap"](
+            arch, arch, seed=0, strict_blind=True
+        )
+    ref_m = tmp_path / "ref.json"
+    ref_m.write_text("{}", encoding="utf-8")
+    bb_p = tmp_path / "b.safetensors"
+    save_file(
+        {"w": torch.zeros(1)},
+        str(bb_p),
+        metadata={"flux_unit": "nJy", "manifest_sha256": "deadbeef"},
+    )
+    prov = json.loads(
+        vars(laptop_worker)["_ensemble_provenance"](
+            vars(laptop_worker)["_RunCtx"](
+                spec={
+                    "preset": "tiny",
+                    "strict_blind": True,
+                    "backbones": [str(bb_p), str(bb_p)],
+                    "unets": [str(bb_p)],
+                    "ref": str(ref_m),
+                    "blind": str(ref_m),
+                },
+                work=tmp_path,
+                out=tmp_path,
+                dev=torch.device("cpu"),
+            ),
+            0,
+        )
+    )
+    assert prov["ref_disjoint_status"] == "ref_disjoint"
+    assert prov["strict_blind"] is True
+    assert prov["backbone_train_manifest_sha256s"] == ["deadbeef", "deadbeef"]
+
+
+def test_wave_m15_harvest_and_midpc_guards(tmp_path: Path) -> None:
+    """Verify duplicate band error, .csv.gz coords, and 1-D MidPC scoring."""
+    import gzip
+
+    from jwst_peculiar.tierb import harvest, manifold
+
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    # Narrowband pairings whose primary filter is outside BAND_REGISTRY must be ignored.
+    (dup_dir / "uds-v8.0-f444w-f470n_drc_sci.fits").write_bytes(b"")
+    (dup_dir / "uds-v8.0-f444w-f470n_drc_wht.fits").write_bytes(b"")
+    assert harvest.discover_local_band_pairs(dup_dir) == {}
+    for tag in ("v7.4", "v7.10"):
+        (dup_dir / f"uds-{tag}-f444w_drc_sci.fits").write_bytes(b"")
+        (dup_dir / f"uds-{tag}-f444w_drc_wht.fits").write_bytes(b"")
+    with pytest.raises(ValueError, match="Duplicate 'f444w'"):
+        harvest.discover_local_band_pairs(dup_dir)
+    gz_csv = tmp_path / "coords.csv.gz"
+    with gzip.open(gz_csv, "wt", encoding="utf-8") as fh:
+        fh.write("ra,dec\n34.4,-5.2\n")
+    ra_gz, dec_gz = vars(harvest)["_load_local_coords"](
+        gz_csv, {}, max_sources=0, seed=0
+    )
+    assert ra_gz.tolist() == [34.4]
+    assert dec_gz.tolist() == [-5.2]
+    rng = np.random.default_rng(7)
+    mpc = manifold.MidPCResidualModel(pc_lo=1, pc_hi=3).fit(rng.normal(size=(12, 6)))
+    assert mpc.score(rng.normal(size=(6,))).shape == (1,)
+
+
+def test_wave_m16_src_pix_noise_and_omni_init(tmp_path: Path) -> None:
+    """Verify native mosaic src_pix_arcsec noise scaling and omni_init None loss."""
+    from types import SimpleNamespace
+
+    from jwst_peculiar.tierb import harmonize, harvest, spectral, stage_e2, stage_e34
+
+    flux = np.zeros((1, 64, 64), dtype=np.float32)
+    flux[0, 30:34, 30:34] = 5.0
+    wht = np.full((1, 64, 64), 4.0, dtype=np.float32)
+    meta = harmonize.band_optical_meta(
+        "f770w", pix_arcsec=0.09, sigma_med=0.5, is_wide=True
+    )
+    base_sample = {
+        "flux": torch.from_numpy(flux),
+        "wht": torch.from_numpy(wht),
+        "m_opt": torch.from_numpy(meta[None, :]),
+        "stream_id": torch.tensor([2], dtype=torch.long),
+        "band_slot": torch.tensor([0], dtype=torch.long),
+    }
+    err_legacy = float(vars(stage_e34)["_band_photometry"](base_sample)[-1, 1])
+    err_minerva = float(
+        vars(stage_e34)["_band_photometry"]({
+            **base_sample,
+            "src_pix_arcsec": torch.tensor([0.08], dtype=torch.float32),
+        })[-1, 1]
+    )
+    # Noise scales give 1.369048, and the wider 0.08" PSF kernel multiplies by 0.9487.
+    assert np.isclose(err_legacy / err_minerva, 1.298765, rtol=1e-3)
+    assert np.isclose(harmonize.drizzle_noise_scale(0.05, 0.04, pixfrac=0.8), 1.5)
+    assert harmonize.drizzle_noise_scale(0.031, 0.04) > 1.2
+    assert harmonize.shared_pixel_scale(1.0) == 1.0
+    assert np.isclose(
+        harmonize.shared_pixel_scale(0.03 / float(np.float32(0.02))), 1.2, rtol=1e-6
+    )
+
+    # Round-trip src_pix_arcsec through _serialize_sample_npz and unpack_sample_dict.
+    raw = vars(harvest)["_serialize_sample_npz"](
+        "s0",
+        ra=1.0,
+        dec=2.0,
+        bands=[
+            {
+                "stream_id": 2,
+                "band_slot": 0,
+                "m_opt": meta,
+                "packed": np.frombuffer(
+                    harmonize.pack_sanitized_pair(flux[0], wht[0]), dtype=np.uint8
+                ),
+                "src_pix_arcsec": 0.08,
+            }
+        ],
+    )
+    unpacked = harvest.unpack_sample_dict(raw, d4_k=0)
+    assert np.isclose(float(unpacked["src_pix_arcsec"][0]), 0.08)
+
+    # --omni-init returns None pretrain_loss instead of misleading 0.0.
+    omni = spectral.OmniSpectraEncoder(spectral.SPECTRAL_PRESETS["tiny"])
+    ckpt = tmp_path / "omni.pt"
+    torch.save({"spectral_preset": "tiny", "omni": omni.state_dict()}, ckpt)
+    _, pre_loss = vars(stage_e2)["_load_or_pretrain_omni"](
+        SimpleNamespace(omni_init=ckpt, spectral_preset="tiny"),
+        [],
+        torch.device("cpu"),
+    )
+    assert pre_loss is None
+
+
+def test_wave_m19_effective_fwhm() -> None:
+    """Verify H1 drizzle-broadened mosaic PSF matches COSMOS-Web and stays in-beam."""
+    from jwst_peculiar.tierb import harmonize, stage_e34
+
+    eff = harmonize.effective_mosaic_fwhm_arcsec
+    assert eff(harmonize.BAND_REGISTRY["f115w"], 0.03) == pytest.approx(
+        0.0558, abs=1e-3
+    )
+    assert eff(harmonize.BAND_REGISTRY["f444w"], 0.03) == pytest.approx(
+        0.1564, abs=1e-3
+    )
+    # Broadest core (F480M at 0.04") and wide (F770W at 0.08") stay inside their beams.
+    assert eff(harmonize.BAND_REGISTRY["f480m"], 0.04) / 0.03 < stage_e34.MORPH_FWHM_PX
+    assert eff(harmonize.BAND_REGISTRY["f770w"], 0.08) / 0.09 < stage_e34.WIDE_BEAM_PX
+
+
+def test_wave_m19_heii_lya_guard() -> None:
+    """Verify H2 rejects low-z H-alpha and line-free dropouts while keeping He II."""
+    from jwst_peculiar.tierb import harmonize, spectral
+
+    bands = ("f090w", "f115w", "f150w", "f162m", "f182m", "f200w", "f277w", "f444w")
+    lam = np.array([harmonize.BAND_REGISTRY[b].lam_um for b in bands])
+    dlam = np.array([harmonize.BAND_REGISTRY[b].dlam_um for b in bands])
+    fluxes = np.array([
+        [25.0, 26.0, 27.0, 55.0, 28.0, 28.0, 29.0, 30.0],  # z=1.5 H-alpha + blue cont
+        [0.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0],  # z=8 line-free Ly-a dropout
+        [0.0, 0.0, 12.0, 12.0, 55.0, 12.0, 11.0, 10.0],  # z=10 Pop III He II 1640
+    ])
+    bf = spectral.analytical_sed_bayes_factors(
+        fluxes, np.ones_like(fluxes), lam_um=lam, dlam_um=dlam
+    )
+    assert float(bf["pop3_heii"][0]) < 0.0
+    assert float(bf["pop3_heii"][1]) < 0.0
+    assert float(bf["pop3_heii"][2]) > 5.0
+
+
+def test_wave_m19_flag_artifact_and_blind_cap(tmp_path: Path) -> None:
+    """Verify M1 --blind-all default cap and M4 flag_artifact screening."""
+    from jwst_peculiar.tierb import harvest
+
+    parsed = vars(harvest)["_parse_harvest_args"]([
+        "--local-dir",
+        str(tmp_path),
+        "--blind-all",
+    ])
+    assert parsed.max_sources_per_field == 0
+
+    csv_p = tmp_path / "cat.csv"
+    csv_p.write_text(
+        "ra,dec,flag_artifact\n34.4,-5.2,0\n34.5,-5.2,1\n34.6,-5.2,0\n",
+        encoding="utf-8",
+    )
+    ra_c, dec_c = vars(harvest)["_load_local_coords"](csv_p, {}, max_sources=0, seed=0)
+    assert ra_c.tolist() == [34.4, 34.6]
+    assert dec_c.tolist() == [-5.2, -5.2]
+    fits_p = tmp_path / "cat.fits"
+    fits.BinTableHDU.from_columns([
+        fits.Column(name="ra", format="D", array=np.array([34.4, 34.5])),
+        fits.Column(name="dec", format="D", array=np.array([-5.2, -5.2])),
+        fits.Column(name="flag_artifact", format="K", array=np.array([0, 1])),
+    ]).writeto(fits_p)
+    ra_f, _ = vars(harvest)["_read_phot_catalog"](fits_p, max_sources=0, seed=0)
+    assert ra_f.tolist() == [34.4]
+
+
+def test_wave_m19_blind_guard_and_manifest_merge(tmp_path: Path) -> None:
+    """Verify H3 blind manifest training refusal and M2 multi-field merge."""
+    from jwst_peculiar.tierb import harvest
+
+    out_dir = tmp_path / "merged_out"
+    for field_idx, field_name in enumerate(("minerva_uds", "minerva_egs")):
+        fdir = tmp_path / field_name
+        fdir.mkdir()
+        for band in ("f090w", "f444w"):
+            s_p, w_p = _write_synth_fits_pair(
+                tmp_path, band, ra0=34.4 + field_idx, dec0=-5.2
+            )
+            s_p.replace(fdir / f"{field_name}-{band}_drc_sci.fits")
+            w_p.replace(fdir / f"{field_name}-{band}_drc_wht.fits")
+        c_p = fdir / "coords.csv"
+        ra0 = 34.4 + field_idx
+        c_p.write_text(
+            f"ra,dec,flag_artifact\n{ra0},-5.2,0\n{ra0 + 0.01},-5.2,1\n",
+            encoding="utf-8",
+        )
+        assert (
+            harvest.main([
+                "--local-dir",
+                str(fdir),
+                "--local-field",
+                field_name,
+                "--coords",
+                str(c_p),
+                "--blind-all",
+                "--out-dir",
+                str(out_dir),
+            ])
+            == 0
+        )
+    man_p = out_dir / "blind_manifest.json"
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    assert man["blind"] is True
+    assert len(man["train"]) == 2
+    assert any("minerva_uds_blind_" in u for u in man["train"])
+    assert any("minerva_egs_blind_" in u for u in man["train"])
+    with pytest.raises(RuntimeError, match="blind manifest"):
+        next(
+            harvest.iter_packed_shard_batches(
+                man_p, fifo_dir=tmp_path / "fifo", batch_size=1
+            )
+        )
+    # Legacy blind manifest without "blind": true must still be refused by filename.
+    leg_p = out_dir / "legacy_blind.json"
+    leg_p.write_text(json.dumps({"train": man["train"], "val": []}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="blind manifest"):
+        next(
+            harvest.iter_packed_shard_batches(
+                leg_p, fifo_dir=tmp_path / "fifo2", batch_size=1
+            )
+        )
+
+
+def test_wave_m19_manifest_merge_preserves_digests_and_rejects_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify remote shard_sha256 entries survive merge and corrupt JSON fails."""
+    from jwst_peculiar.tierb import harvest
+
+    bad_m = tmp_path / "bad.json"
+    bad_m.write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON object"):
+        vars(harvest)["_load_existing_manifest"](bad_m)
+
+    seed_m = tmp_path / "rem_m.json"
+    seed_m.write_text(
+        json.dumps({
+            "train": ["https://x/other_train_0000.tar"],
+            "val": [],
+            "shard_sha256": {"other_train_0000.tar": "abc123"},
+        }),
+        encoding="utf-8",
+    )
+    base, digs = vars(harvest)["_load_existing_manifest"](seed_m)
+    merged = vars(harvest)["_merge_field_shards"](
+        base, field_name="f2", new_shards={"train": [], "val": []}, is_blind=False
+    )
+    out_m = harvest.write_shard_manifest(
+        tmp_path, merged, filename="rem_out.json", digests=digs
+    )
+    assert (
+        json.loads(out_m.read_text(encoding="utf-8"))["shard_sha256"][
+            "other_train_0000.tar"
+        ]
+        == "abc123"
+    )
+    # Empty DJA --blind rerun must still raise SystemExit even with prior blind shards.
+    empty_dir = tmp_path / "empty_blind_out"
+    harvest.write_shard_manifest(
+        empty_dir,
+        {"train": ["file:///prior_blind_0000.tar"], "val": []},
+        filename="blind_manifest.json",
+        blind=True,
+    )
+
+    def _fake_index() -> dict[str, harvest.DjaFieldAssets]:
+        return {"f0": harvest.DjaFieldAssets(field="f0", bands={}, phot_url=None)}
+
+    def _fake_field(*_a: object, **_k: object) -> dict[str, list[str]]:
+        return {"train": [], "val": []}
+
+    monkeypatch.setattr(harvest, "fetch_dja_v7_index", _fake_index)
+    monkeypatch.setattr(harvest, "harvest_dja_field", _fake_field)
+    with pytest.raises(SystemExit, match="No blind-cone shards"):
+        harvest.main([
+            "--fields",
+            "f0",
+            "--blind",
+            "--out-dir",
+            str(empty_dir),
+        ])
+
+
+def test_wave_m19_arc_mask_and_chunked_cohort() -> None:
+    """Verify M5 round-neighbour arc masking and M7 chunked cohort OOD parity."""
+    from jwst_peculiar.tierb import manifold, stage_e34
+
+    y, x = np.mgrid[:64, :64]
+    star = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 1.2**2)
+    gal = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 2.0**2)
+    arc = np.sum(
+        [
+            15.0 * np.exp(-0.5 * ((y - (32.0 + dy)) ** 2 + (x - 54.0) ** 2) / 1.0**2)
+            for dy in np.linspace(-6.0, 6.0, 13)
+        ],
+        axis=0,
+    )
+    base_meta = {
+        "wht": torch.ones((1, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [[0.0, 0.0, math.log(2.5), 0.0, 0.0, 0.0]], dtype=torch.float32
+        ),
+    }
+    for round_src in (star, gal):
+        assert (
+            float(
+                vars(stage_e34)["_quick_e3c_max_scores"]({
+                    **base_meta,
+                    "flux": torch.from_numpy(round_src[None].astype(np.float32)),
+                })[1]
+            )
+            < 4.0
+        )
+    assert (
+        float(
+            vars(stage_e34)["_quick_e3c_max_scores"]({
+                **base_meta,
+                "flux": torch.from_numpy(arc[None].astype(np.float32)),
+            })[1]
+        )
+        > 50.0
+    )
+
+    rng = np.random.default_rng(77)
+    ref_m = manifold.ReferenceMetadata(
+        ra_deg=rng.uniform(10.0, 20.0, 80),
+        dec_deg=rng.uniform(-5.0, 5.0, 80),
+        field_ids=np.arange(80, dtype=np.intp) % 4,
+        program_masks=np.array(
+            [np.uint64(1 << (i % 3)) for i in range(80)], dtype=np.uint64
+        ),
+        u_obs=rng.normal(size=(80, 4)),
+    )
+    q_m = manifold.ReferenceMetadata(
+        ra_deg=rng.uniform(40.0, 50.0, 11),
+        dec_deg=rng.uniform(-5.0, 5.0, 11),
+        field_ids=np.full(11, 99, dtype=np.intp),
+        program_masks=np.full(11, np.uint64(1 << 4), dtype=np.uint64),
+        u_obs=rng.normal(size=(11, 4)),
+    )
+    z_q = rng.normal(size=(11, 8)).astype(np.float32)
+    idx = manifold.DeconfoundedReferenceIndex(
+        rng.normal(size=(80, 8)).astype(np.float32), ref_m
+    )
+    assert np.allclose(
+        idx.query_cohort_ood(z_q, q_m, cohort=30, k=5, chunk_size=100),
+        idx.query_cohort_ood(z_q, q_m, cohort=30, k=5, chunk_size=3),
+        equal_nan=True,
+    )
+
+
+def _brute_cohort_pool(
+    idx: DeconfoundedReferenceIndex,
+    q_geom: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], int, np.uint64],
+    *,
+    cohort: int,
+    cap: int,
+) -> list[int]:
+    uq_row, xyz_row, q_field, q_prog = q_geom
+    dists = np.linalg.norm(idx.u_std - uq_row[None, :], axis=1)
+    clean = (
+        (np.linalg.norm(idx.xyz_ref - xyz_row[None, :], axis=1) > idx.cone_chord)
+        & (idx.field_ids != q_field)
+        & ((idx.program_masks & q_prog) == np.uint64(0))
+    )
+    counts: dict[int, int] = {}
+    want: list[int] = []
+    for g in np.lexsort((np.arange(len(dists)), dists)).tolist():
+        if not clean[g]:
+            continue
+        pm = int(idx.program_masks[g])
+        if counts.get(pm, 0) < cap:
+            counts[pm] = counts.get(pm, 0) + 1
+            want.append(g)
+            if len(want) == cohort:
+                break
+    return want
+
+
+def test_wave_m21_per_prog_cohort_search() -> None:
+    """Verify H2 per-programme cohort search matches exact brute-force selection."""
+    from jwst_peculiar.tierb import manifold
+
+    rng = np.random.default_rng(21)
+    # 50 tight in-cone rows in prog 1 force _expand_prog; 55 distant in-cone + 5 clean
+    # rows in multi-bit prog 3 hit the cutoff skip and bitwise mask exclusion.
+    ref_m = manifold.ReferenceMetadata(
+        ra_deg=np.concatenate([
+            np.full(50, 50.0),
+            rng.uniform(10.0, 20.0, 290),
+            np.full(55, 50.0),
+            rng.uniform(10.0, 20.0, 5),
+        ]),
+        dec_deg=np.concatenate([
+            np.full(50, 0.0),
+            rng.uniform(-5.0, 5.0, 290),
+            np.full(55, 0.0),
+            rng.uniform(-5.0, 5.0, 5),
+        ]),
+        field_ids=np.arange(400, dtype=np.intp),
+        program_masks=np.array(
+            [np.uint64(1)] * 300
+            + [np.uint64(2)] * 20
+            + [np.uint64(4)] * 20
+            + [np.uint64(3)] * 60,
+            dtype=np.uint64,
+        ),
+        u_obs=np.vstack([
+            rng.normal(0.0, 0.001, (50, 4)),
+            rng.normal(0.3, 0.05, (250, 4)),
+            rng.normal(0.5, 0.05, (40, 4)),
+            rng.normal(10.0, 0.01, (60, 4)),
+        ]),
+    )
+    q_m = manifold.ReferenceMetadata(
+        ra_deg=np.array([50.0, 51.0]),
+        dec_deg=np.array([0.0, 0.0]),
+        field_ids=np.array([999, 305], dtype=np.intp),
+        program_masks=np.array([np.uint64(8), np.uint64(1)], dtype=np.uint64),
+        u_obs=np.zeros((2, 4)),
+    )
+    idx = manifold.DeconfoundedReferenceIndex(
+        rng.normal(size=(400, 8)).astype(np.float32), ref_m
+    )
+    xyz_q, q_f, q_p, uq_s, batches = vars(manifold.DeconfoundedReferenceIndex)[
+        "_batch_prog_neighbors"
+    ](idx, q_m, cap=20, sl=slice(0, 2))
+    for qi in range(2):
+        geom = (uq_s[qi], xyz_q[qi], int(q_f[qi]), q_p[qi])
+        got_pool = vars(manifold.DeconfoundedReferenceIndex)["_merge_prog_pool"](
+            idx, qi, batches, geom, cohort=40
+        )
+        assert sorted(got_pool.tolist()) == sorted(
+            _brute_cohort_pool(idx, geom, cohort=40, cap=20)
+        )
+    scores = idx.query_cohort_ood(
+        rng.normal(size=(2, 8)).astype(np.float32), q_m, cohort=40, k=5
+    )
+    assert np.isfinite(scores).all()
+
+
+def test_wave_m21_guards_and_seed_resume(tmp_path: Path) -> None:
+    """Verify M4 manifest conflict, M5 autopilot gate SHA, and M1 seed resume."""
+    from jwst_peculiar.tierb import autopilot, cloud, laptop_worker, stage_e34
+
+    with pytest.raises(SystemExit, match="not both"):
+        vars(cloud)["_resolve_shard_manifest"](tmp_path / "m.json", "u/r")
+
+    gate_job = {"id": "stage0_smoke", "cmd": ["python", "-m", "cloud", "stage0"]}
+    done = {"stage0_smoke": {"git_sha": "aaaa111"}}
+    hw = {"cuda_available": False, "vram_gb": 0.0}
+    assert not vars(autopilot)["_job_eligible"](
+        gate_job, completed=done, hw=hw, current_sha="aaaa111"
+    )
+    assert vars(autopilot)["_job_eligible"](
+        gate_job, completed=done, hw=hw, current_sha="bbbb222"
+    )
+
+    seed_dir = tmp_path / "score_s0"
+    seed_dir.mkdir()
+    prov = {"backbone_sha256": "bb0", "strict_blind": False, "ref_overlap_dropped": 0}
+    (seed_dir / "blind_discovery_report.json").write_text(
+        json.dumps(prov), encoding="utf-8"
+    )
+    np.savez(
+        seed_dir / "blind_scores.npz",
+        sample_id=np.array(["s0", "s1"]),
+        components=np.ones((2, 7)),
+        rho_art=np.zeros(2),
+        quarantine=np.zeros(2, dtype=bool),
+        cache_version=np.int64(stage_e34.CACHE_VERSION),
+    )
+    got = vars(laptop_worker)["_try_resume_seed_scores"](
+        seed_dir, want_prov=prov, ids=["s0", "s1"]
+    )
+    assert got is not None
+    assert got["components"].shape == (2, 7)
+    assert (
+        vars(laptop_worker)["_try_resume_seed_scores"](
+            seed_dir, want_prov={**prov, "backbone_sha256": "other"}, ids=["s0", "s1"]
+        )
+        is None
+    )
+    # Truncate a real compressed archive to exercise BadZipFile / EOF / zlib handling.
+    np.savez_compressed(
+        seed_dir / "blind_scores.npz",
+        sample_id=np.array(["s0", "s1"]),
+        components=np.ones((2, 7)),
+    )
+    raw_npz = (seed_dir / "blind_scores.npz").read_bytes()
+    (seed_dir / "blind_scores.npz").write_bytes(raw_npz[: len(raw_npz) // 2])
+    assert (
+        vars(laptop_worker)["_try_resume_seed_scores"](
+            seed_dir, want_prov=prov, ids=["s0", "s1"]
+        )
+        is None
+    )
+
+    kept_ref, dropped = vars(stage_e34)["_filter_ref_overlap"](
+        _blind_archive(3, seed=0), _blind_archive(1, seed=1)
+    )
+    assert dropped == 2
+    assert kept_ref.sample_ids == ["b2"]
+
+
+def test_wave_m21_ensemble_view_run_and_nan_redshifts(tmp_path: Path) -> None:
+    """Verify M5 view_run ensemble listing and L2 NaN redshift filtering."""
+    from jwst_peculiar.tierb import view_run
+
+    np.savez(
+        tmp_path / "ensemble_scores.npz",
+        sample_id=np.array(["f_0", "f_1"]),
+        field=np.array(["f", "f"]),
+        ra_deg=np.array([150.0, 150.1]),
+        dec_deg=np.array([2.0, 2.1]),
+        combined=np.array([8.5, 3.2]),
+        rank=np.array([1, 2]),
+        rho_art=np.array([0.05, 0.80]),
+        quarantine=np.array([False, True]),
+        z=np.ones((2, 7, 2), dtype=np.float32),
+    )
+    (tmp_path / "ensemble_queue.csv").write_text(
+        "index,lane,score,rank,sample_id,ra,dec\n0,explore,8.5,1,f_0,150.0,2.0\n",
+        encoding="utf-8",
+    )
+    df = vars(view_run)["_listing"](tmp_path)
+    assert df["id"].tolist() == ["f_0"]
+    assert df["score"].tolist() == [8.5]
+    assert "ensemble combined score" in str(df["description"].iloc[0])
+
+    z_csv = tmp_path / "z.csv"
+    z_csv.write_text("ra,dec,z_phot\n,2.0,5.0\n150.0,2.0,6.2\n", encoding="utf-8")
+    zs = vars(view_run)["_redshifts"](df, z_csv)
+    assert zs.tolist() == pytest.approx([6.2])
+
+
+def test_wave_m22_band_tie_and_verdict_sky_rerun(tmp_path: Path) -> None:
+    """Verify F2550W/F2550WR tie-break and verdict sky persistence across reruns."""
+    from jwst_peculiar.tierb import harvest, view_run
+
+    lam_2550 = math.log(25.365 / 2.0)
+    slots = harvest.BAND_SLOT_MAP
+    sample = {
+        "m_opt": torch.tensor([[lam_2550, 0, 0, 0, 0, 0], [lam_2550, 0, 0, 0, 0, 0]]),
+        "stream_id": torch.tensor([0, 0]),
+        "band_slot": torch.tensor([slots["f2550w"], slots["f2550wr"]]),
+    }
+    rows = vars(view_run)["_band_rows"](sample)
+    assert rows == {"f2550w": 0, "f2550wr": 1}
+
+    # Verdicted a_0 drops out in run 2, then returns at the same position in run 3.
+    (tmp_path / "verdicts.csv").write_text(
+        "key,verdict,star,note,updated\na_0,interesting,0,,2026-01-01T00:00:00Z\n",
+        encoding="utf-8",
+    )
+    pd.DataFrame([{"id": "a_0", "ra": 150.0, "dec": 2.0}]).to_csv(
+        tmp_path / "rank.csv", index=False
+    )
+    run2 = pd.DataFrame([{"id": "a_1", "ra": 150.1, "dec": 2.1}])
+    kept = vars(view_run)["_check_verdicts"](tmp_path, run2)
+    assert kept == {"a_0": (150.0, 2.0)}
+    (tmp_path / "verdict_sky.json").write_text(
+        json.dumps({"a_0": [150.0, 2.0]}), encoding="utf-8"
+    )
+    run2.to_csv(tmp_path / "rank.csv", index=False)
+    run3_same = pd.DataFrame([{"id": "a_0", "ra": 150.0, "dec": 2.0}])
+    assert vars(view_run)["_check_verdicts"](tmp_path, run3_same) == {
+        "a_0": (150.0, 2.0)
+    }
+    run3_moved = pd.DataFrame([{"id": "a_0", "ra": 150.01, "dec": 2.0}])
+    with pytest.raises(SystemExit, match="would shift"):
+        vars(view_run)["_check_verdicts"](tmp_path, run3_moved)
+    (tmp_path / "verdict_sky.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(SystemExit, match="Cannot read"):
+        vars(view_run)["_load_verdict_sky"](tmp_path)
+
+
+def _setup_m22_view_dir(tmp_path: Path) -> tuple[Path, Path]:
+    from PIL import Image
+
+    fld = tmp_path / "fields" / "f1"
+    fld.mkdir(parents=True)
+    wcs = {
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": 32.0,
+        "CRPIX2": 32.0,
+        "CRVAL1": 150.0,
+        "CRVAL2": 2.0,
+        "CD1_1": -1e-5,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": 1e-5,
+    }
+    (fld / "field.json").write_text(
+        json.dumps({
+            "shape": [64, 64],
+            "filters": [],
+            "pixel_scale_arcsec": 0.03,
+            "wcs": wcs,
+        }),
+        encoding="utf-8",
+    )
+    Image.new("RGB", (64, 64), (0, 0, 0)).save(fld / "field.png")
+    pd.DataFrame([{"label": 0, "ra": 150.0, "dec": 2.0}]).to_csv(
+        fld / "compact.csv", index=False
+    )
+    np.save(
+        tmp_path / "compact_stamps.npy", np.full((1, 16, 16, 3), 200, dtype=np.uint8)
+    )
+    listing = tmp_path / "rank.csv"
+    pd.DataFrame([
+        {
+            "id": "f1:0",
+            "field": "f1",
+            "ra": 150.0,
+            "dec": 2.0,
+            "half": 1.0,
+            "x0": 0,
+            "y0": 0,
+            "size": 16,
+            "tile": 0,
+        }
+    ]).to_csv(listing, index=False)
+    return fld, listing
+
+
+def test_wave_m22_bundle_stale_reason_and_blank_social_card(tmp_path: Path) -> None:
+    """Verify stale field detection on save and blank-preview social card fallback."""
+    from contextlib import closing
+
+    from PIL import Image
+
+    from jwst_peculiar import view as view_mod
+    from jwst_peculiar.config import REDO_MARKER, Config
+    from jwst_peculiar.view import ObjectBundle
+
+    fld, listing = _setup_m22_view_dir(tmp_path)
+    cfg = Config(name="demo", out=tmp_path, pattern="{field}_{band}.fits")
+    with closing(ObjectBundle(cfg, listing, writable=True)) as bundle:
+        assert bundle.stale_reason("f1:0") is None
+        card = tmp_path / "social.png"
+        vars(view_mod)["_social_card"](bundle, card)
+        with Image.open(card) as im:
+            assert im.size == (1200, 630)
+            assert int(np.asarray(im).max()) > 100
+        (fld / REDO_MARKER).touch()
+        assert "restart view" in (bundle.stale_reason("f1:0") or "")
+        (fld / REDO_MARKER).unlink()
+        (fld / "compact.csv").write_text(
+            "label,ra,dec\n0,150.0,2.0\n#chg\n", encoding="utf-8"
+        )
+        assert bundle.stale_reason("f1:0") is not None
+    # Tier B folder (no per-field catalogues) detects listing edits on disk.
+    (fld / "compact.csv").unlink()
+    with closing(ObjectBundle(cfg, listing, writable=True)) as bundle2:
+        assert bundle2.stale_reason("f1:0") is None
+        listing.write_text(listing.read_text("utf-8") + "\n", encoding="utf-8")
+        assert bundle2.stale_reason("f1:0") is not None

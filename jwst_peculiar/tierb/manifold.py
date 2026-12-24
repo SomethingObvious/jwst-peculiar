@@ -462,73 +462,77 @@ class DeconfoundedReferenceIndex:
             mad > SCALE_ZERO_TOL, mad, np.where(std > SCALE_ZERO_TOL, std, 1.0)
         )
         self.u_std = (u_clean - self.u_med[None, :]) / self.u_scale[None, :]
-        self.u_tree = cKDTree(self.u_std)
+        self._prog_trees = [
+            (
+                p_mask,
+                rows := np.flatnonzero(self.program_masks == p_mask).astype(np.intp),
+                cKDTree(self.u_std[rows]),
+            )
+            for p_mask in self._unique_progs
+        ]
 
-    def _candidate_excluded(
-        self,
-        cand: Ints,
-        *,
-        xyz_q: Floats,
-        field_id: int,
-        program_mask: np.uint64,
-    ) -> Bools:
+    def _prog_excluded(self, cand: Ints, *, xyz_q: Floats, field_id: int) -> Bools:
         same_field = self.field_ids[cand] == field_id
-        same_prog = (self.program_masks[cand] & program_mask) != np.uint64(0)
         cone = (
             np.linalg.norm(self.xyz_ref[cand] - xyz_q[None, :], axis=1)
             <= self.cone_chord
         )
-        return np.asarray(same_field | same_prog | cone, dtype=bool)
+        return np.asarray(same_field | cone, dtype=bool)
 
-    def _cap_pool_per_program(self, pool: Ints, *, cohort: int) -> Ints:
-        """Limit each programme to half the cohort so LOO keeps cross-survey rows."""
-        cap = max(cohort // 2, 1)
-        counts: dict[int, int] = {}
-        kept: list[int] = []
-        for idx in pool.tolist():
-            pid = int(self.program_masks[idx])
-            n_p = counts.get(pid, 0)
-            if n_p < cap:
-                counts[pid] = n_p + 1
-                kept.append(idx)
-                if len(kept) >= cohort:
-                    break
-        return np.asarray(kept, dtype=np.intp)
-
-    def _gather_pool(
+    def _expand_prog(
         self,
-        init_cand: Ints,
-        uq_row: Floats,
-        query_info: tuple[Floats, int, np.uint64],
+        prog_idx: int,
+        start_ask: int,
+        query_info: tuple[Floats, Floats, int],
         *,
-        cohort: int,
-    ) -> Ints:
-        xyz_q, field_id, prog_mask = query_info
-        n_ref = len(self.z_ref)
-        ask = len(init_cand)
-        cand = init_cand
+        cap: int,
+        cutoff: float,
+    ) -> tuple[Floats, Ints]:
+        _, p_rows, p_tree = self._prog_trees[prog_idx]
+        ask = start_ask
         while True:
-            excl = self._candidate_excluded(
-                cand, xyz_q=xyz_q, field_id=field_id, program_mask=prog_mask
+            ask = min(len(p_rows), max(ask * 2, cap + 32))
+            raw_d, raw_l = p_tree.query(query_info[0], k=ask)
+            dists = np.atleast_1d(np.asarray(raw_d, dtype=np.float64))
+            loc = np.atleast_1d(np.asarray(raw_l, dtype=np.intp))
+            cand = p_rows[loc]
+            keep = ~self._prog_excluded(
+                cand, xyz_q=query_info[1], field_id=query_info[2]
             )
-            pool = self._cap_pool_per_program(cand[~excl], cohort=cohort)
-            if len(pool) >= cohort or ask >= n_ref:
-                return pool
-            ask = min(n_ref, max(ask * 2, cohort))
-            _, raw = self.u_tree.query(uq_row, k=ask)
-            cand = np.atleast_1d(np.asarray(raw, dtype=np.intp))
+            if (
+                int(np.count_nonzero(keep)) >= cap
+                or ask >= len(p_rows)
+                or float(dists[-1]) > cutoff
+            ):
+                return dists[keep][:cap], cand[keep][:cap]
 
-    def _batch_u_neighbors(
-        self, q_meta: ReferenceMetadata, init_ask: int
-    ) -> tuple[Floats, Ints, npt.NDArray[np.uint64], Floats, Ints]:
-        xyz_q = sky_xyz(q_meta.ra_deg, q_meta.dec_deg)
-        q_fields = np.asarray(q_meta.field_ids, dtype=np.intp)
-        q_progs = np.asarray(q_meta.program_masks, dtype=np.uint64)
-        uq_clean, _ = _sanitize_covariates(q_meta.u_obs, self.u_med)
+    def _batch_prog_neighbors(
+        self, q_meta: ReferenceMetadata, *, cap: int, sl: slice
+    ) -> tuple[
+        Floats,
+        Ints,
+        npt.NDArray[np.uint64],
+        Floats,
+        list[tuple[int, Floats, Ints]],
+    ]:
+        xyz_q = sky_xyz(q_meta.ra_deg[sl], q_meta.dec_deg[sl])
+        q_fields = np.asarray(q_meta.field_ids[sl], dtype=np.intp)
+        q_progs = np.asarray(q_meta.program_masks[sl], dtype=np.uint64)
+        uq_clean, _ = _sanitize_covariates(q_meta.u_obs[sl], self.u_med)
         uq_std = (uq_clean - self.u_med[None, :]) / self.u_scale[None, :]
-        _, raw_nbrs = self.u_tree.query(uq_std, k=init_ask, workers=-1)
-        nbrs = np.asarray(raw_nbrs, dtype=np.intp).reshape(len(uq_std), -1)
-        return xyz_q, q_fields, q_progs, uq_std, nbrs
+        n_q = len(uq_std)
+        batches: list[tuple[int, Floats, Ints]] = []
+        for prog_idx, (p_mask, p_rows, p_tree) in enumerate(self._prog_trees):
+            if not np.any((q_progs & p_mask) == np.uint64(0)):
+                continue
+            k_p = min(len(p_rows), cap + 32)
+            raw_d, raw_l = p_tree.query(uq_std, k=k_p, workers=-1)
+            batches.append((
+                prog_idx,
+                np.asarray(raw_d, dtype=np.float64).reshape(n_q, k_p),
+                np.asarray(raw_l, dtype=np.intp).reshape(n_q, k_p),
+            ))
+        return xyz_q, q_fields, q_progs, uq_std, batches
 
     def _loo_cohort_score(self, pool: Ints, d_query: float, take: int) -> float:
         """Return the cohort-calibrated LOO z-score, or NaN when calibration fails.
@@ -585,6 +589,112 @@ class DeconfoundedReferenceIndex:
         # excludes every pair and cannot calibrate a cohort baseline.
         return bool(functools.reduce(operator.and_, elig.tolist()) == 0)
 
+    def _cutoff_distance(self, d_parts: list[Floats], *, cohort: int) -> float:
+        if not d_parts:
+            return math.inf
+        all_d = np.concatenate(d_parts)
+        if len(all_d) < cohort:
+            return math.inf
+        return float(np.partition(all_d, cohort - 1)[cohort - 1])
+
+    def _expand_pending(
+        self,
+        d_parts: list[Floats],
+        g_parts: list[Ints],
+        pending: list[tuple[int, int, float, int]],
+        *,
+        q_geom: tuple[Floats, Floats, int],
+        cohort: int,
+    ) -> None:
+        cap = max(cohort // 2, 1)
+        cutoff = self._cutoff_distance(d_parts, cohort=cohort)
+        for slot, prog_idx, last_d, start_ask in pending:
+            if last_d > cutoff:
+                continue
+            d_parts[slot], g_parts[slot] = self._expand_prog(
+                prog_idx,
+                start_ask,
+                q_geom,
+                cap=cap,
+                cutoff=cutoff,
+            )
+            cutoff = self._cutoff_distance(d_parts, cohort=cohort)
+
+    def _merge_prog_pool(
+        self,
+        i: int,
+        batches: list[tuple[int, Floats, Ints]],
+        query_info: tuple[Floats, Floats, int, np.uint64],
+        *,
+        cohort: int,
+    ) -> Ints:
+        cap = max(cohort // 2, 1)
+        d_parts: list[Floats] = []
+        g_parts: list[Ints] = []
+        pending: list[tuple[int, int, float, int]] = []
+        for prog_idx, d_mat, l_mat in batches:
+            p_mask, p_rows, _ = self._prog_trees[prog_idx]
+            if (p_mask & query_info[3]) != np.uint64(0):
+                continue
+            cand = p_rows[l_mat[i]]
+            keep = ~self._prog_excluded(
+                cand, xyz_q=query_info[1], field_id=query_info[2]
+            )
+            d_parts.append(d_mat[i][keep][:cap])
+            g_parts.append(cand[keep][:cap])
+            if len(g_parts[-1]) < cap and len(l_mat[i]) < len(p_rows):
+                pending.append((
+                    len(d_parts) - 1,
+                    prog_idx,
+                    float(d_mat[i][-1]),
+                    len(l_mat[i]),
+                ))
+        if pending:
+            self._expand_pending(
+                d_parts,
+                g_parts,
+                pending,
+                q_geom=(query_info[0], query_info[1], query_info[2]),
+                cohort=cohort,
+            )
+        all_g = np.concatenate(g_parts) if g_parts else np.zeros(0, dtype=np.intp)
+        if len(all_g) <= cohort:
+            return all_g
+        return np.asarray(
+            all_g[np.lexsort((all_g, np.concatenate(d_parts)))[:cohort]], dtype=np.intp
+        )
+
+    def _score_cohort_chunk(
+        self,
+        zq_chunk: Float32s,
+        q_meta: ReferenceMetadata,
+        sl: slice,
+        *,
+        params: tuple[int, int],
+    ) -> Floats:
+        cohort, k = params
+        xyz_q, q_fields, q_progs, uq_std, batches = self._batch_prog_neighbors(
+            q_meta, cap=max(cohort // 2, 1), sl=sl
+        )
+        chunk_out = np.full(len(zq_chunk), np.nan, dtype=np.float64)
+        for i in range(len(zq_chunk)):
+            if not self._has_cross_program_pairs(q_progs[i]):
+                continue
+            pool = self._merge_prog_pool(
+                i,
+                batches,
+                (uq_std[i], xyz_q[i], int(q_fields[i]), q_progs[i]),
+                cohort=cohort,
+            )
+            if len(pool) == 0:
+                continue
+            dists = 1.0 - (self.z_ref[pool] @ zq_chunk[i])
+            take = min(k, len(dists))
+            chunk_out[i] = self._loo_cohort_score(
+                pool, float(np.mean(np.partition(dists, take - 1)[:take])), take
+            )
+        return chunk_out
+
     def query_cohort_ood(
         self,
         z_query: npt.NDArray[np.floating[Any]],
@@ -592,6 +702,7 @@ class DeconfoundedReferenceIndex:
         *,
         cohort: int = 200,
         k: int = 15,
+        chunk_size: int = DEFAULT_COV_CHUNK,
     ) -> Floats:
         """Compute LOO-calibrated cross-program, sky-excluded cohort OOD z-scores."""
         zq = np.asarray(z_query, dtype=np.float32)
@@ -600,27 +711,17 @@ class DeconfoundedReferenceIndex:
             return np.zeros(0, dtype=np.float64)
         if len(self.z_ref) == 0:
             return np.full(len(zq), np.nan, dtype=np.float64)
-        zq = zq / np.maximum(np.linalg.norm(zq, axis=1, keepdims=True), ENERGY_ZERO_TOL)
-        init_ask = min(len(self.z_ref), max(cohort * 3, k * 4, 1))
-        xyz_q, q_fields, q_progs, uq_std, nbrs = self._batch_u_neighbors(
-            q_meta, init_ask
+        zq = np.asarray(
+            zq / np.maximum(np.linalg.norm(zq, axis=1, keepdims=True), ENERGY_ZERO_TOL),
+            dtype=np.float32,
         )
         out = np.full(len(zq), np.nan, dtype=np.float64)
-        for i in range(len(zq)):
-            if not self._has_cross_program_pairs(q_progs[i]):
-                continue
-            pool = self._gather_pool(
-                nbrs[i],
-                uq_std[i],
-                (xyz_q[i], int(q_fields[i]), q_progs[i]),
-                cohort=cohort,
+        step = max(1, chunk_size)
+        for start in range(0, len(zq), step):
+            stop = min(start + step, len(zq))
+            out[start:stop] = self._score_cohort_chunk(
+                zq[start:stop], q_meta, slice(start, stop), params=(cohort, k)
             )
-            if len(pool) == 0:
-                continue
-            dists = 1.0 - (self.z_ref[pool] @ zq[i])
-            take = min(k, len(dists))
-            d_query = float(np.mean(np.partition(dists, take - 1)[:take]))
-            out[i] = self._loo_cohort_score(pool, d_query, take)
         return out
 
 
@@ -679,18 +780,19 @@ class MidPCResidualModel:
         if self.mu is None or self.vecs is None or self.lam is None:
             msg = "MidPCResidualModel must be fitted before calling score()."
             raise RuntimeError(msg)
-        xq = np.asarray(z_query, dtype=np.float64)
-        if self.vecs.shape[1] == 0 or len(xq) == 0:
-            return np.zeros(len(xq), dtype=np.float64)
-        proj = (xq - self.mu[None, :]) @ self.vecs
-        return np.asarray(
-            np.sqrt(
-                np.mean(
-                    (proj**2) / np.maximum(self.lam[None, :], ENERGY_ZERO_TOL), axis=1
-                )
-            ),
-            dtype=np.float64,
-        )
+        arr = np.asarray(z_query)
+        zq = arr[None, :] if (arr.ndim == 1 and arr.size > 0) else arr
+        n_q = len(zq)
+        if self.vecs.shape[1] == 0 or n_q == 0:
+            return np.zeros(n_q, dtype=np.float64)
+        inv_lam = 1.0 / np.maximum(self.lam, ENERGY_ZERO_TOL)
+        out = np.empty(n_q, dtype=np.float64)
+        for start in range(0, n_q, self.chunk_size):
+            end = min(start + self.chunk_size, n_q)
+            blk = np.asarray(zq[start:end], dtype=np.float64) - self.mu[None, :]
+            proj = blk @ self.vecs
+            out[start:end] = np.sqrt(np.mean((proj**2) * inv_lam[None, :], axis=1))
+        return out
 
 
 def shrinkage_mid_pc_residual(

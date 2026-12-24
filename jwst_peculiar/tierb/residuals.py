@@ -313,7 +313,9 @@ class HeteroscedasticResidualUNet(nn.Module):
                     u, size=skip.shape[-2:], mode="bilinear", align_corners=False
                 )
             h = dec(u + skip, meta)
-        out = self.head(h)
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            bias = None if self.head.bias is None else self.head.bias.float()
+            out = F.conv2d(h.float(), self.head.weight.float(), bias)
         # -16.0 lowers the epistemic noise floor to ~0.0033 nJy for ultra-deep bands.
         return out[:, 0], out[:, 1].clamp(-16.0, 12.0)
 
@@ -696,7 +698,7 @@ def _band_whitened_maps(
     *,
     rk: Floats,
     fwhm_px: float,
-) -> tuple[Floats, Floats, Floats, npt.NDArray[np.bool_], float]:
+) -> tuple[Floats, Floats, Floats, Floats, npt.NDArray[np.bool_], float]:
     rk64 = np.ascontiguousarray(rk, dtype=np.float64)
     fwhm_q = round(fwhm_px, 4)
     rk_key = (rk64.tobytes(), (rk64.shape[0], rk64.shape[1]), fwhm_q)
@@ -720,6 +722,11 @@ def _band_whitened_maps(
     return (
         s_pt,
         np.where(pt_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
+        np.where(
+            pt_ok,
+            np.maximum((np.min(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
+            0.0,
+        ),
         _satterthwaite_chi2_z(z_clean, valid_band, rk64),
         full_ok,
         unit,
@@ -765,18 +772,22 @@ def whitened_localization_maps(
     fwhm_arr = np.asarray(ctx.fwhm_px, dtype=np.float64)
     s_pt = np.zeros_like(z_res)
     s_arc = np.zeros_like(z_res)
+    s_arc_iso = np.zeros_like(z_res)
     z_chi2 = np.zeros_like(z_res)
     gain = np.zeros_like(z_res)
     for b in range(z_res.shape[0]):
-        rk = rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr
-        s_pt[b], s_arc[b], z_chi2[b], full_ok, unit = _band_whitened_maps(
-            z_res[b], valid[b], rk=rk, fwhm_px=float(fwhm_arr[b])
+        s_pt[b], s_arc[b], s_arc_iso[b], z_chi2[b], full_ok, unit = _band_whitened_maps(
+            z_res[b],
+            valid[b],
+            rk=rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr,
+            fwhm_px=float(fwhm_arr[b]),
         )
         # Skip border and hole-adjacent pixels whose clipped PSF would fake a trough.
         gain[b] = np.where(full_ok, unit / sig[b], 0.0)
     return {
         "s_pt": s_pt.astype(np.float32),
         "s_arc": s_arc.astype(np.float32),
+        "s_arc_iso": s_arc_iso.astype(np.float32),
         "z_chi2": z_chi2.astype(np.float32),
         "s_chrom": chromatic_excess(s_pt, gain, np.log(fwhm_arr)).astype(np.float32),
         "z_res": z_res.astype(np.float32),

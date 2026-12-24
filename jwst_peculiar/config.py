@@ -38,6 +38,7 @@ TILE_MARK = "~"
 # This marker is written in place of a tile's outputs when the tile has no
 # sources off a mosaic's edge.
 EMPTY = "empty"
+REDO_MARKER = ".redo"
 OVERLAP = 12.0
 # This is the box size in which cut measures the sky background.
 MESH = 64
@@ -358,15 +359,28 @@ class Config:
     def cut_fields(self) -> list[str]:
         """Return the fields to read, the configured ones or every one cut."""
         root = self.out / "fields"
-        found = sorted(f.name for f in root.iterdir()) if root.is_dir() else []
+        found = (
+            sorted(f.name for f in root.iterdir() if f.is_dir())
+            if root.is_dir()
+            else []
+        )
         names = found
         if self.fields:
             # A configured mosaic cut into tiles is read as its tiles.
             names = []
             for f in self.fields:
                 names += [n for n in found if n != f and split_tile(n)[0] == f] or [f]
-        names = [n for n in names if not (root / n / EMPTY).is_file()]
-        uncut = [n for n in names if not (root / n / "stamps.npy").is_file()]
+        names = [
+            n
+            for n in names
+            if not (root / n / EMPTY).is_file() or (root / n / REDO_MARKER).exists()
+        ]
+        uncut = [
+            n
+            for n in names
+            if not (root / n / "stamps.npy").is_file()
+            or (root / n / REDO_MARKER).exists()
+        ]
         if not names or uncut:
             what = ", ".join(uncut[:3]) if uncut else "Nothing"
             msg = (
@@ -464,7 +478,7 @@ def written(path: Path) -> Generator[Path]:
 def _check_keys(path: Path, raw: dict[str, Any]) -> None:
     _unknown(path, raw, set(Config.__dataclass_fields__), what="key")
     for key in ("name", "out", "pattern"):
-        if key not in raw:
+        if key not in raw or raw[key] is None:
             msg = f"{path} has no {key!r}, which every config needs."
             raise SystemExit(msg)
 
@@ -646,6 +660,7 @@ def read_config(path: Path) -> Config:
         msg = f"{path} should be a list of keys like name: and pattern:, not {raw!r}."
         raise SystemExit(msg)
     _check_keys(path, raw)
+    raw = {k: v for k, v in raw.items() if v is not None}
     cfg = Config(**_resolve(path, raw))
     _check_bands(path, cfg)
     return cfg

@@ -21,7 +21,7 @@ from jwst_peculiar.config import written
 from jwst_peculiar.cut import asinh_to_uint8
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
-from jwst_peculiar.tierb.harvest import unpack_sample_dict
+from jwst_peculiar.tierb.harvest import BAND_SLOT_MAP, unpack_sample_dict
 from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
 from jwst_peculiar.tierb.stage_e34 import (
     NUM_CORE_STREAMS,
@@ -48,10 +48,16 @@ MATCH_ARCSEC = 0.3
 MIN_PEAK_SNR = 10.0
 SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
 LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
+SPEC_SLOT_BY_POS = np.array([BAND_SLOT_MAP[s.name] for s in SPECS], dtype=np.int64)
 LANES = {
     "explore": "a diverse pick on the combined score",
     "exploit": "the next highest embedding score",
     "disagree": "the next highest tension score",
+}
+ENSEMBLE_LANES = {
+    "explore": "a diverse pick on the ensemble combined score",
+    "exploit": "the next highest ensemble combined score",
+    "disagree": "the next highest cross-seed and U-Net disagreement",
 }
 SED_NAMES = {
     "lrd": "a little red dot",
@@ -63,11 +69,23 @@ SED_NAMES = {
 
 
 def _band_rows(sample: Sample) -> dict[str, int]:
-    """Return each filter's row by wavelength, preferring the 0.03-arcsec cut."""
+    """Return each filter's row by wavelength, using band_slot to break ties."""
     lam = 2.0 * np.exp(sample["m_opt"].numpy()[:, 0].astype(np.float64))
+    slots = sample["band_slot"].numpy() if "band_slot" in sample else None
     rows: dict[int, int] = {}
     for i in np.argsort(-sample["stream_id"].numpy(), kind="stable").tolist():
-        rows[int(np.argmin(np.abs(LAMS - lam[i])))] = i
+        diffs = np.abs(LAMS - lam[i])
+        best = float(np.min(diffs))
+        tied = np.flatnonzero(np.isclose(diffs, best, rtol=0.0, atol=1e-6))
+        pick = int(tied[0])
+        if len(tied) > 1 and slots is not None:
+            want = int(slots[i])
+            matched = [
+                int(k) for k in tied.tolist() if int(SPEC_SLOT_BY_POS[k]) == want
+            ]
+            if matched:
+                pick = matched[0]
+        rows[pick] = i
     return {SPECS[k].name: i for k, i in sorted(rows.items())}
 
 
@@ -153,6 +171,7 @@ def _row_entry(
     *,
     report: dict[str, Any],
     phot: dict[str, Floats],
+    lanes: dict[str, str] = LANES,
 ) -> dict[str, Any]:
     ax1, ax2, ax3, ax4 = (float(v) for v in r["axes"])
     points, text = _sed(phot.get(str(r["sample_id"])))
@@ -160,7 +179,7 @@ def _row_entry(
     if "lane" in r:
         n_clean = max(int(report["n_blind"]) - int(report.get("quarantined", 0)), 1)
         why = (
-            f"This is {LANES[str(r['lane'])]}, and number {int(r['combined_rank']):,} "
+            f"This is {lanes[str(r['lane'])]}, and number {int(r['combined_rank']):,} "
             f"of {n_clean:,} by combined score."
         )
     if report.get("ax3_gallery", "none") != "none":
@@ -185,22 +204,90 @@ def _row_entry(
     }
 
 
+def _load_band_phot_map(npz_path: Path) -> dict[str, Floats]:
+    if not npz_path.is_file():
+        return {}
+    with np.load(npz_path, allow_pickle=False) as z:
+        if "band_phot" not in z.files:
+            return {}
+        return dict(
+            zip(
+                [str(v) for v in z["sample_id"].tolist()],
+                z["band_phot"],
+                strict=True,
+            )
+        )
+
+
+def _ensemble_row(
+    n: int, i: int, lane: str, *, ens: dict[str, Any], phot: dict[str, Floats]
+) -> dict[str, Any]:
+    z_m = ens["z_mean"]
+    axes = [
+        float(max(z_m[0, i], z_m[1, i])),
+        float(z_m[3, i]),
+        float(z_m[4, i]),
+        float(max(z_m[5, i], z_m[6, i])),
+    ]
+    return _row_entry(
+        n,
+        {
+            "sample_id": ens["ids"][i],
+            "field": ens["fields"][i],
+            "ra_deg": float(ens["ra"][i]),
+            "dec_deg": float(ens["dec"][i]),
+            "combined": float(ens["comb"][i]),
+            "combined_rank": int(ens["ranks"][i]),
+            "axes": axes,
+            "ax_patch": float(z_m[2, i]),
+            "rho_art": float(ens["rho"][i]),
+            "quarantine": bool(ens["quar"][i]),
+            "lane": lane,
+        },
+        report=ens["report"],
+        phot=phot,
+        lanes=ENSEMBLE_LANES,
+    )
+
+
+def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
+    q = pd.read_csv(work_dir / "ensemble_queue.csv")
+    with np.load(work_dir / "ensemble_scores.npz", allow_pickle=False) as z:
+        quar = z["quarantine"].astype(np.bool_)
+        ids = [str(v) for v in z["sample_id"].tolist()]
+        ens: dict[str, Any] = {
+            "ids": ids,
+            "fields": [str(v) for v in z["field"].tolist()],
+            "ra": z["ra_deg"].astype(np.float64),
+            "dec": z["dec_deg"].astype(np.float64),
+            "comb": z["combined"].astype(np.float64),
+            "ranks": z["rank"].astype(np.int64),
+            "rho": z["rho_art"].astype(np.float64),
+            "quar": quar,
+            "z_mean": z["z"].mean(axis=0).astype(np.float64),
+            "report": {
+                "n_blind": len(ids),
+                "quarantined": int(np.sum(quar)),
+                "ax3_gallery": "none",
+            },
+        }
+    phot = _load_band_phot_map(work_dir / "score_s0" / "blind_scores.npz")
+    pairs = zip(q["index"].tolist(), q["lane"].tolist(), strict=True)
+    return pd.DataFrame([
+        _ensemble_row(n, int(idx), str(lane), ens=ens, phot=phot)
+        for n, (idx, lane) in enumerate(pairs)
+    ])
+
+
 def _listing(work_dir: Path) -> pd.DataFrame:
+    if (work_dir / "ensemble_scores.npz").is_file() and (
+        work_dir / "ensemble_queue.csv"
+    ).is_file():
+        return _ensemble_listing(work_dir)
     report = json.loads(
         (work_dir / "blind_discovery_report.json").read_text(encoding="utf-8")
     )
-    with np.load(work_dir / "blind_scores.npz", allow_pickle=False) as z:
-        phot: dict[str, Floats] = (
-            dict(
-                zip(
-                    [str(v) for v in z["sample_id"].tolist()],
-                    z["band_phot"],
-                    strict=True,
-                )
-            )
-            if "band_phot" in z.files
-            else {}
-        )
+    phot = _load_band_phot_map(work_dir / "blind_scores.npz")
     listed = [*report.get("top200_shortlist", []), *report.get("flagged_objects", [])]
     return pd.DataFrame([
         _row_entry(n, r, report=report, phot=phot) for n, r in enumerate(listed)
@@ -261,10 +348,16 @@ def _samples(
 
 def _redshifts(t: pd.DataFrame, path: Path) -> npt.NDArray[np.float64]:
     cat = pd.read_csv(path)
-    sky = SkyCoord(cat["ra"].to_numpy(), cat["dec"].to_numpy(), unit="deg")
+    ra_c = pd.to_numeric(cat["ra"], errors="coerce").to_numpy(dtype=np.float64)
+    dec_c = pd.to_numeric(cat["dec"], errors="coerce").to_numpy(dtype=np.float64)
+    z_c = pd.to_numeric(cat["z_phot"], errors="coerce").to_numpy(dtype=np.float64)
+    ok = np.isfinite(ra_c) & np.isfinite(dec_c) & np.isfinite(z_c)
+    if not np.any(ok):
+        return np.full(len(t), np.nan, dtype=np.float64)
+    sky = SkyCoord(ra_c[ok], dec_c[ok], unit="deg")
     here = SkyCoord(t["ra"].to_numpy(), t["dec"].to_numpy(), unit="deg")
     near, sep, _ = here.match_to_catalog_sky(sky)
-    z = cat["z_phot"].to_numpy(dtype=np.float64)[near]
+    z = z_c[ok][near]
     sep_as = np.asarray(sep.arcsec, dtype=np.float64)
     return np.asarray(
         np.where((sep_as < MATCH_ARCSEC) & (z > 0.0), z, np.nan), dtype=np.float64
@@ -313,34 +406,67 @@ def _sky_map(df: pd.DataFrame) -> dict[str, tuple[float, float]]:
     }
 
 
-def _check_verdicts(out: Path, t: pd.DataFrame) -> None:
+VERDICT_SKY_FILE = "verdict_sky.json"
+
+
+def _load_verdict_sky(out: Path) -> dict[str, tuple[float, float]]:
+    path = out / VERDICT_SKY_FILE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        msg = (
+            f"Cannot read {path}: {exc}. Move verdicts.csv and {VERDICT_SKY_FILE} "
+            "aside or use a new folder."
+        )
+        raise SystemExit(msg) from None
+    if not isinstance(raw, dict):
+        msg = f"Invalid {path}: expected a JSON object."
+        raise SystemExit(msg)
+    out_sky: dict[str, tuple[float, float]] = {}
+    for k, v in raw.items():
+        if isinstance(v, list):
+            try:
+                ra_v, dec_v = v
+                ra, dec = float(ra_v), float(dec_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(ra) and math.isfinite(dec):
+                out_sky[str(k)] = (ra, dec)
+    return out_sky
+
+
+def _check_verdicts(out: Path, t: pd.DataFrame) -> dict[str, tuple[float, float]]:
     """Refuse a rerun if any saved verdict would attach to a different sky object."""
     if not (out / "verdicts.csv").is_file():
-        return
+        return {}
     keys = set(read_verdicts(out))
     if not keys:
-        return
+        return {}
     old_csv = out / "rank.csv"
-    if not old_csv.is_file():
+    old_sky = _load_verdict_sky(out)
+    if old_csv.is_file():
+        old_sky.update(_sky_map(pd.read_csv(old_csv, usecols=["id", "ra", "dec"])))
+    elif not old_sky:
         msg = (
             f"{out} has {len(keys)} verdict(s) but no earlier rank.csv to check them "
             "against. Move verdicts.csv aside or use a new folder."
         )
         raise SystemExit(msg)
-    old_sky = _sky_map(pd.read_csv(old_csv, usecols=["id", "ra", "dec"]))
     new_sky = _sky_map(t)
     hit = sorted(keys & set(new_sky))
-    if not hit:
-        return
-    bad = [k for k in hit if k not in old_sky]
-    bad.extend(_moved_ids([k for k in hit if k in old_sky], old_sky, new_sky))
-    if bad:
-        sample = ", ".join(bad[:5])
-        msg = (
-            f"Rerunning into {out} would shift {len(bad)} verdicted object(s) "
-            f"({sample}). Move verdicts.csv aside or use a new folder."
-        )
-        raise SystemExit(msg)
+    if hit:
+        bad = [k for k in hit if k not in old_sky]
+        bad.extend(_moved_ids([k for k in hit if k in old_sky], old_sky, new_sky))
+        if bad:
+            sample = ", ".join(bad[:5])
+            msg = (
+                f"Rerunning into {out} would shift {len(bad)} verdicted object(s) "
+                f"({sample}). Move verdicts.csv aside or use a new folder."
+            )
+            raise SystemExit(msg)
+    return {k: old_sky[k] for k in keys if k in old_sky}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -364,7 +490,16 @@ def main(argv: list[str] | None = None) -> int:
     ids = [str(v) for v in t["id"].tolist()]
     got = _samples(a.blind_manifest, _sky_map(t), a.work_dir / "fifo_view")
     side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
+    # Re-check verdicts right before writing outputs so saves made during the shard
+    # stream are also checked and preserved across dropped-out reruns.
+    kept_sky = _check_verdicts(a.out, t)
     a.out.mkdir(parents=True, exist_ok=True)
+    if kept_sky:
+        with written(a.out / VERDICT_SKY_FILE) as tmp:
+            tmp.write_text(
+                json.dumps({k: [v[0], v[1]] for k, v in sorted(kept_sky.items())}),
+                encoding="utf-8",
+            )
     with written(a.out / "view.yaml") as tmp:
         tmp.write_text(
             f"name: {json.dumps(a.out.resolve().name)}\nout: .\n"

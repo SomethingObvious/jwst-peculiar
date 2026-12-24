@@ -30,6 +30,8 @@ NIRSPEC_RED_EDGE_UM = 5.25
 # This value sets the ~9.485 / 9.59 guard.
 OIII_MAX_REDSHIFT = NIRSPEC_RED_EDGE_UM / OIII_5007_REST_UM - 1.0
 HEII_1640_REST_UM = 0.1640
+HEII_Z_MIN = 5.0
+HEII_Z_MAX = 15.0
 LYA_1216_REST_UM = 0.1216
 BALMER_BREAK_REST_UM = 0.3646
 BD_TROUGH_CENTERS_UM = (1.40, 1.68, 1.90, 2.30, 2.70, 3.30)
@@ -512,6 +514,56 @@ def _break_templates(
     return np.vstack(rows) if rows else np.empty((0, len(lam)), dtype=np.float64)
 
 
+def _heii_mask_pairs(lam: Floats, dlam: Floats) -> list[tuple[Floats, Floats]]:
+    z_filters = (lam / HEII_1640_REST_UM) - 1.0
+    z_all = np.concatenate([
+        np.linspace(HEII_Z_MIN, HEII_Z_MAX, 50),
+        z_filters[(z_filters >= HEII_Z_MIN) & (z_filters <= HEII_Z_MAX)],
+    ])
+    dlam_safe = np.maximum(dlam, 1e-4)
+    pairs: list[tuple[Floats, Floats]] = []
+    seen: set[tuple[bytes, bytes]] = set()
+    for zf in z_all.tolist():
+        blue = lam < LYA_1216_REST_UM * (1.0 + zf)
+        # Require a band blueward of Ly-alpha so low-z H-alpha cannot mimic He II.
+        if not bool(np.any(blue)) or not bool(np.any(~blue)):
+            continue
+        hit = (np.abs(lam - HEII_1640_REST_UM * (1.0 + zf)) <= 0.55 * dlam).astype(
+            np.float64
+        )
+        key = (hit.tobytes(), blue.tobytes())
+        if float(np.sum(hit)) >= 1.0 and key not in seen:
+            seen.add(key)
+            raw_l = hit / dlam_safe
+            pairs.append((
+                np.where(blue, 1e-3, 1.0),
+                raw_l / max(float(np.max(raw_l)), MIN_CHI2_DENOM),
+            ))
+    return pairs
+
+
+def _heii_coupled_templates(
+    lam: Floats, dlam: Floats, null_cont: Floats
+) -> tuple[Floats, Floats, Floats]:
+    """Pair He II 1640 line masks with Lyman-alpha-absorbed continua at z >= 5."""
+    pairs = _heii_mask_pairs(lam, dlam)
+    if not pairs:
+        empty = np.empty((0, len(lam)), dtype=np.float64)
+        return empty, empty, empty
+    cont_rows = np.vstack([null_cont * cm[None, :] for cm, _ in pairs])
+    line_rows = np.vstack([
+        np.broadcast_to(lt[None, :], (len(null_cont), len(lam))) for _, lt in pairs
+    ])
+    # Deduplicate the broken continua without a line so line-free dropouts cannot win.
+    uniq_masks = list({cm.tobytes(): cm for cm, _ in pairs}.values())
+    heii_null = np.vstack([null_cont * cm[None, :] for cm in uniq_masks])
+    return (
+        np.asarray(cont_rows, dtype=np.float64),
+        np.asarray(line_rows, dtype=np.float64),
+        np.asarray(heii_null, dtype=np.float64),
+    )
+
+
 def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
     oiii_masks = _line_masks_for_rest(
         lam,
@@ -519,22 +571,18 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         lam_rest_um=OIII_5007_REST_UM,
         z_grid=np.linspace(2.0, OIII_MAX_REDSHIFT, 40),
     )
-    heii_masks = _line_masks_for_rest(
-        lam,
-        dlam,
-        lam_rest_um=HEII_1640_REST_UM,
-        z_grid=np.linspace(5.0, 15.0, 50),
-    )
     log_r = np.log(lam / 2.0)
+    null_cont = np.vstack(
+        [np.power(lam / 2.0, b) for b in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)]
+        + [
+            np.exp(b * log_r + g * log_r**2)
+            for b in (-0.5, 0.5, 1.2)
+            for g in (-0.8, -0.3, 0.3, 0.8)
+        ]
+    )
+    heii_cont, heii_line, heii_null = _heii_coupled_templates(lam, dlam, null_cont)
     return {
-        "null": np.vstack(
-            [np.power(lam / 2.0, b) for b in (-1.5, -0.5, 0.0, 0.5, 1.2, 2.0)]
-            + [
-                np.exp(b * log_r + g * log_r**2)
-                for b in (-0.5, 0.5, 1.2)
-                for g in (-0.8, -0.3, 0.3, 0.8)
-            ]
-        ),
+        "null": null_cont,
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff, heating)
             for t_eff in BD_TEFF_GRID_K
@@ -562,7 +610,9 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
             _line_templates_from_masks(oiii_masks, dlam),
             _oiii_halpha_comb(lam, dlam),
         ]),
-        "heii_lines": _line_templates_from_masks(heii_masks, dlam),
+        "heii_cont": heii_cont,
+        "heii_lines": heii_line,
+        "heii_null": heii_null,
     }
 
 
@@ -663,6 +713,23 @@ def _two_param_line_log_evidence(
     return _logsumexp_mean(log_z)
 
 
+def _paired_two_param_log_evidence(
+    ctx: _SedChunkContext,
+    cont_pairs: Floats,
+    line_pairs: Floats,
+) -> Floats:
+    if len(cont_pairs) == 0:
+        return np.full(len(ctx.y2), -np.inf, dtype=np.float64)
+    wf = ctx.ivar * ctx.safe_f
+    a_tt = ctx.ivar @ (cont_pairs**2).T
+    b_ll = ctx.ivar @ (line_pairs**2).T
+    c_tl = ctx.ivar @ (cont_pairs * line_pairs).T
+    r_t = wf @ cont_pairs.T
+    r_l = wf @ line_pairs.T
+    chi2 = _solve_kkt_two_param(ctx.y2[:, None], (a_tt, b_ll, c_tl), (r_t, r_l))
+    return _logsumexp_mean(-0.5 * chi2 - ctx.log_n[:, None])
+
+
 def _safe_log_bf(alt: Floats, base: Floats, eligible: npt.NDArray[np.bool_]) -> Floats:
     ok = eligible & np.isfinite(alt) & np.isfinite(base)
     return np.asarray(
@@ -742,8 +809,11 @@ def _score_sed_chunk(
             has_templates=len(bank["balmer_break"]) > 0,
         ),
         "oiii": _line_log_bf(ctx, bank, "oiii_lines", z_null=z_null, eligible=eligible),
-        "pop3_heii": _line_log_bf(
-            ctx, bank, "heii_lines", z_null=z_null, eligible=eligible
+        "pop3_heii": _break_bf(
+            _paired_two_param_log_evidence(ctx, bank["heii_cont"], bank["heii_lines"]),
+            np.maximum(z_null, _one_param_log_evidence(ctx, bank["heii_null"])),
+            eligible=eligible,
+            has_templates=len(bank["heii_lines"]) > 0,
         ),
     }
 

@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, Any, cast
+import zipfile
+import zlib
 
 import numpy as np
 from safetensors.torch import load_file
@@ -102,7 +104,9 @@ def _unet_moments(
         (len(nets), x4.shape[0], *x4.shape[2:]), device=x4.device, dtype=torch.float32
     )
     lv = torch.zeros_like(mu)
-    use_bf16 = x4.device.type == "cuda" and bool(torch.cuda.is_bf16_supported())
+    use_bf16 = x4.device.type == "cuda" and bool(
+        torch.cuda.is_bf16_supported(including_emulation=False)
+    )
     for score, ctx in zip(*masks, strict=True):
         x_in = x4 * (~ctx).to(dtype=x4.dtype)
         for m, net in enumerate(nets):
@@ -294,6 +298,53 @@ def _load_unet_shards(out: Path, n: int) -> tuple[list[str], npt.NDArray[np.floa
     return ids, np.concatenate(row_parts, axis=0)
 
 
+def _filter_ref_blind_overlap(
+    ref: e34.ExtractedArchive,
+    blind: e34.ExtractedArchive,
+    *,
+    seed: int,
+    strict_blind: bool,
+) -> tuple[npt.NDArray[np.bool_], int]:
+    sep, _ = e34._nearest_sep_arcsec(
+        (blind.ra_deg, blind.dec_deg), (ref.ra_deg, ref.dec_deg)
+    )
+    keep = sep > e34.BLIND_MIN_SEP_ARCSEC
+    dropped = int(np.sum(~keep))
+    if dropped > 0 and strict_blind:
+        msg = (
+            f"seed={seed}: {dropped} reference row(s) lie within "
+            f'{e34.BLIND_MIN_SEP_ARCSEC:.0f}" of blind sky under strict_blind=True.'
+        )
+        raise RuntimeError(msg)
+    return keep, dropped
+
+
+def _try_resume_seed_scores(
+    dst: Path, *, want_prov: dict[str, Any], ids: list[str]
+) -> dict[str, np.ndarray[Any, Any]] | None:
+    scores_p = dst / "blind_scores.npz"
+    rep_p = dst / "blind_discovery_report.json"
+    if not (scores_p.is_file() and rep_p.is_file()):
+        return None
+    try:
+        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+        if any(rep.get(key) != want for key, want in want_prov.items()):
+            return None
+        with np.load(scores_p, allow_pickle=False) as z:
+            ok = (
+                "cache_version" in z.files
+                and int(np.asarray(z["cache_version"]).item()) == e34.CACHE_VERSION
+                and [str(v) for v in z["sample_id"].tolist()] == ids
+            )
+            return (
+                {k: np.array(z[k]) for k in ("components", "rho_art", "quarantine")}
+                if ok
+                else None
+            )
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile, zlib.error):
+        return None
+
+
 def _score_one_seed(
     ctx: _RunCtx,
     seed: int,
@@ -305,40 +356,55 @@ def _score_one_seed(
     if blind.sample_ids != ids:
         msg = "U-Net and backbone rows differ."
         raise ValueError(msg)
-    sep, _ = e34._nearest_sep_arcsec(
-        (blind.ra_deg, blind.dec_deg), (ref.ra_deg, ref.dec_deg)
+    keep, dropped = _filter_ref_blind_overlap(
+        ref, blind, seed=seed, strict_blind=bool(ctx.spec.get("strict_blind", False))
     )
-    keep = sep > e34.BLIND_MIN_SEP_ARCSEC
-    dropped = int(np.sum(~keep))
     if dropped > 0:
         sys.stderr.write(
             f"[laptop_worker] seed={seed}: dropped {dropped} reference row(s) "
             f'within {e34.BLIND_MIN_SEP_ARCSEC:.0f}" of blind sky.\n'
         )
-    ref = e34.ExtractedArchive(
-        sample_ids=list(compress(ref.sample_ids, keep)),
-        field_names=list(compress(ref.field_names, keep)),
-        **{k: v[keep] for k, v in e34._archive_arrays(ref).items()},
-    )
-    blind = replace(blind, e3c_scores=unet_e3c)
     dst = ctx.work / f"score_s{seed}"
-    e34.run_engine4_and_blind(
-        ref,
+    seed_prov: dict[str, Any] = {
+        "git_sha": e34._git_sha(),
+        "backbone_sha256": e34._file_sha256(Path(ctx.spec["backbones"][seed])),
+        "unet_sha256s": [e34._file_sha256(Path(p)) for p in ctx.spec["unets"]],
+        "ref_manifest_sha256": e34._file_sha256(Path(ctx.spec["ref"])),
+        "blind_manifest_sha256": e34._file_sha256(Path(ctx.spec["blind"])),
+        "strict_blind": bool(ctx.spec.get("strict_blind", False)),
+        "max_ref": int(ctx.spec.get("max_ref", 0)),
+        "ref_overlap_dropped": dropped,
+    }
+    saved = _try_resume_seed_scores(dst, want_prov=seed_prov, ids=ids)
+    if saved is None:
+        ref = e34.ExtractedArchive(
+            sample_ids=list(compress(ref.sample_ids, keep)),
+            field_names=list(compress(ref.field_names, keep)),
+            **{k: v[keep] for k, v in e34._archive_arrays(ref).items()},
+        )
+        blind = replace(blind, e3c_scores=unet_e3c)
+        e34.run_engine4_and_blind(
+            ref,
+            blind,
+            nirspec_gallery_path=None,
+            work_dir=dst,
+            seed=42 + seed,
+            provenance=seed_prov,
+        )
+        with np.load(dst / "blind_scores.npz", allow_pickle=False) as z:
+            saved = {k: np.array(z[k]) for k in ("components", "rho_art", "quarantine")}
+    # Drop multi-GB per-seed intermediate arrays before the second seed loads.
+    slim_blind = replace(
         blind,
-        nirspec_gallery_path=None,
-        work_dir=dst,
-        seed=42 + seed,
-        provenance={
-            "git_sha": e34._git_sha(),
-            "backbone_sha256": e34._file_sha256(Path(ctx.spec["backbones"][seed])),
-            "unet_sha256s": [e34._file_sha256(Path(p)) for p in ctx.spec["unets"]],
-            "ref_manifest_sha256": e34._file_sha256(Path(ctx.spec["ref"])),
-            "blind_manifest_sha256": e34._file_sha256(Path(ctx.spec["blind"])),
-        },
+        z_layers=None,
+        z_band=None,
+        z_patch=None,
+        patch_peak=None,
+        achrom_morph=None,
+        spike=None,
+        band_phot=None,
     )
-    with np.load(dst / "blind_scores.npz", allow_pickle=False) as z:
-        saved = {k: np.array(z[k]) for k in ("components", "rho_art", "quarantine")}
-    return blind, saved, dropped
+    return slim_blind, saved, dropped
 
 
 def _unit_rows_f32(x: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -377,6 +443,35 @@ def _write_ensemble_outputs(
         ).to_csv(q_tmp, index=False)
 
 
+def _backbone_train_manifest_sha256(path: Path) -> str:
+    if path.suffix == ".safetensors":
+        return read_safetensors_metadata(path).get("manifest_sha256", "").strip()
+    return ""
+
+
+def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
+    return json.dumps(
+        {
+            "git_sha": e34._git_sha(),
+            "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
+            "strict_blind": bool(ctx.spec.get("strict_blind", False)),
+            "ref_disjoint_status": (
+                "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
+            ),
+            "backbone_sha256s": [
+                e34._file_sha256(Path(p)) for p in ctx.spec["backbones"]
+            ],
+            "backbone_train_manifest_sha256s": [
+                _backbone_train_manifest_sha256(Path(p)) for p in ctx.spec["backbones"]
+            ],
+            "unet_sha256s": [e34._file_sha256(Path(p)) for p in ctx.spec["unets"]],
+            "ref_manifest_sha256": e34._file_sha256(Path(ctx.spec["ref"])),
+            "blind_manifest_sha256": e34._file_sha256(Path(ctx.spec["blind"])),
+        },
+        sort_keys=True,
+    )
+
+
 def _score_pass(ctx: _RunCtx, n: int) -> None:
     ids, unet = _load_unet_shards(ctx.out, n)
     scored = [
@@ -410,8 +505,36 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
         "quarantine": flags.all(axis=0),
         "quarantine_seeds": flags,
         "ref_overlap_dropped": np.array([s[2] for s in scored], dtype=np.int64),
+        "provenance_json": np.array(
+            _ensemble_provenance(ctx, sum(s[2] for s in scored)), dtype=np.str_
+        ),
     }
     _write_ensemble_outputs(ctx.work, blinds, payload=payload, fids=fids)
+
+
+def _check_backbones(backbones: list[str], preset: str) -> None:
+    for p_str in backbones:
+        path = Path(p_str)
+        if path.suffix == ".safetensors":
+            meta = read_safetensors_metadata(path)
+            unit = meta.get("flux_unit")
+            if unit != "nJy":
+                msg = f"{path} has flux_unit={unit!r}; expected 'nJy'."
+                raise RuntimeError(msg)
+            got_p = meta.get("preset")
+            if got_p and got_p != preset:
+                msg = (
+                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
+                )
+                raise ValueError(msg)
+        elif path.suffix in {".pt", ".pth"}:
+            raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            got_p = raw.get("preset") if isinstance(raw, dict) else None
+            if got_p and str(got_p) != preset:
+                msg = (
+                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
+                )
+                raise ValueError(msg)
 
 
 def _check_unet_units(unets: list[str]) -> None:
@@ -470,6 +593,7 @@ def _validate_spec(spec: dict[str, Any]) -> None:
     if len({e34._file_sha256(Path(p)) for p in backbones}) != NUM_BACKBONES:
         msg = "ensemble.json backbones must have two distinct checkpoint weights."
         raise ValueError(msg)
+    _check_backbones(backbones, str(spec.get("preset", "vit_l_plus_36")))
     _check_distinct_seeds(backbones, kind="backbones")
     unets = list(spec.get("unets", []))
     if not unets:
@@ -530,12 +654,17 @@ def main(argv: list[str] | None = None) -> int:
     ctx = _RunCtx(spec, work, _unet_cache_dir(work, spec), dev)
     stage = str(args.pass_name)
     if stage == STEP_BACKBONE:
+        strict_blind = bool(spec.get("strict_blind", False))
         for seed in range(NUM_BACKBONES):
-            blind = _archives(ctx, seed)[1]
+            ref, blind = _archives(ctx, seed)
             if len(blind.sample_ids) != n:
                 got_n = len(blind.sample_ids)
                 msg = f"The blind manifest holds {got_n} objects, not {n}."
                 raise ValueError(msg)
+            if strict_blind:
+                _filter_ref_blind_overlap(ref, blind, seed=seed, strict_blind=True)
+            # Release multi-GB per-seed archives before loading the second seed.
+            del ref, blind
     elif stage == STEP_RESIDUALS:
         _unet_pass(ctx)
     elif stage == STEP_TRIAGE:

@@ -45,6 +45,8 @@ TRAIN_VAL_BUFFER_ARCSEC = 10.0
 AUTOCORR_HALF = 4
 MIN_SKY_PIX = 32
 QUARTILE_DEPTH_RATIO = 4.0
+# Grizli / DJA JWST drizzle pixfrac default (STScI pipeline default is 1.0).
+DRIZZLE_PIXFRAC = 0.8
 FP24_MASK = np.uint32(0xFFFFFF00)
 BF16_MASK = np.uint32(0xFFFF0000)
 
@@ -258,6 +260,51 @@ def _choose_sub_n(ratio: float, rot_deg: float) -> int:
     ):
         return max(2, 2 * round(ratio))
     return max(2, math.ceil(ratio * 2.0))
+
+
+def shared_pixel_scale(ratio: float) -> float:
+    """Return beam-error inflation from output pixels sharing source pixels."""
+    if not math.isfinite(ratio) or ratio <= 0.0 or abs(ratio - 1.0) < INT_SLICE_TOL:
+        return 1.0
+    n = _choose_sub_n(round(ratio, 6), 0.0)
+    own = 1.0 / n + 2.0 / (n * n) * sum(
+        (n - k) * max(0.0, 1.0 - k * ratio / n) for k in range(1, n)
+    )
+    return max(1.0 / (ratio * own), 1.0)
+
+
+def drizzle_noise_scale(
+    native_pix_arcsec: float,
+    src_pix_arcsec: float,
+    *,
+    pixfrac: float = DRIZZLE_PIXFRAC,
+) -> float:
+    """Return the Fruchter & Hook (2002) correlated drizzle noise factor."""
+    if (
+        not math.isfinite(native_pix_arcsec)
+        or not math.isfinite(src_pix_arcsec)
+        or native_pix_arcsec <= 0.0
+        or src_pix_arcsec <= 0.0
+    ):
+        return 1.0
+    r = pixfrac * native_pix_arcsec / src_pix_arcsec
+    if r <= 1.0:
+        return 1.0 / (1.0 - r / 3.0)
+    return r / (1.0 - 1.0 / (3.0 * r))
+
+
+def effective_mosaic_fwhm_arcsec(
+    spec: BandSpec,
+    src_pix_arcsec: float,
+    *,
+    pixfrac: float = DRIZZLE_PIXFRAC,
+) -> float:
+    """Return the drizzle-broadened mosaic PSF FWHM in arcsec."""
+    if not math.isfinite(src_pix_arcsec) or src_pix_arcsec <= 0.0:
+        return spec.fwhm_nom_arcsec
+    return math.hypot(
+        spec.fwhm_nom_arcsec, pixfrac * spec.native_pix_arcsec, src_pix_arcsec
+    )
 
 
 def _exact_multiplicity_var(keys: Ints, safe_var_flat: Floats, w_cell: float) -> Floats:
@@ -515,9 +562,15 @@ def _apply_wht_calibration_chunked(
     wht_diag: npt.NDArray[np.floating[Any]],
     inner_edges: Floats | None,
     lut: Floats,
+    *,
+    inplace: bool = False,
 ) -> Float32s:
     h, w = wht_diag.shape
-    out = np.zeros((h, w), dtype=np.float32)
+    out: Float32s = (
+        wht_diag
+        if inplace and wht_diag.dtype == np.float32 and wht_diag.flags.writeable
+        else np.zeros((h, w), dtype=np.float32)
+    )
     for y0 in range(0, h, _CALIB_ROW_CHUNK):
         y1 = min(h, y0 + _CALIB_ROW_CHUNK)
         wb = np.asarray(wht_diag[y0:y1], dtype=np.float64)
@@ -530,7 +583,8 @@ def _apply_wht_calibration_chunked(
     return out
 
 
-def _identity_autocorr() -> Float32s:
+def identity_autocorr() -> Float32s:
+    """Return the 9x9 identity sky autocorrelation kernel."""
     eye = np.zeros((2 * AUTOCORR_HALF + 1, 2 * AUTOCORR_HALF + 1), dtype=np.float32)
     eye[AUTOCORR_HALF, AUTOCORR_HALF] = 1.0
     return eye
@@ -551,7 +605,7 @@ def _measure_crop_autocorr(
     if source_mask is not None:
         sky_c &= ~np.asarray(source_mask[sy, sx], dtype=bool)
     if int(sky_c.sum()) < MIN_SKY_PIX:
-        return _identity_autocorr()
+        return identity_autocorr()
     a_c = _alpha_for_block(w_c, calib[0], calib[1])
     z_c = np.where(sky_c, f_c * np.sqrt(np.maximum(w_c, 0.0)) / a_c, 0.0)
     return _empirical_autocorr_9x9(z_c, sky_c)
@@ -562,6 +616,7 @@ def calibrate_sky_noise(
     wht_diag: npt.NDArray[np.floating[Any]],
     *,
     source_mask: Bools | None = None,
+    inplace: bool = False,
 ) -> tuple[Float32s, float, Float32s]:
     """Calibrate sky-only W_cal via standardised blank-sky MAD and measure 9x9 R_k."""
     stride = max(1, math.ceil(math.sqrt(img.size / _CALIB_MAX_SAMPLE_PIX)))
@@ -573,23 +628,27 @@ def calibrate_sky_noise(
     if int(sky_sub.sum()) < MIN_SKY_PIX:
         return (
             _apply_wht_calibration_chunked(
-                wht_diag, None, np.array([1.0], dtype=np.float64)
+                wht_diag,
+                None,
+                np.array([1.0], dtype=np.float64),
+                inplace=inplace,
             ),
             1.0,
-            _identity_autocorr(),
+            identity_autocorr(),
         )
     z_sub = np.where(sky_sub, f_sub * np.sqrt(np.maximum(w_sub, 0.0)), 0.0)
     inner_edges, lut, alpha = _quartile_alpha_params(z_sub, w_sub, sky_sub)
+    autocorr = _measure_crop_autocorr(
+        img,
+        wht_diag,
+        source_mask=source_mask,
+        bounds=_autocorr_crop_bounds((img.shape[0], img.shape[1]), sky_sub, stride),
+        calib=(inner_edges, lut),
+    )
     return (
-        _apply_wht_calibration_chunked(wht_diag, inner_edges, lut),
+        _apply_wht_calibration_chunked(wht_diag, inner_edges, lut, inplace=inplace),
         alpha,
-        _measure_crop_autocorr(
-            img,
-            wht_diag,
-            source_mask=source_mask,
-            bounds=_autocorr_crop_bounds((img.shape[0], img.shape[1]), sky_sub, stride),
-            calib=(inner_edges, lut),
-        ),
+        autocorr,
     )
 
 

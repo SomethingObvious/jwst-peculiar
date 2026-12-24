@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
 from typing_extensions import override
@@ -30,6 +30,10 @@ _MIME: dict[str, str] = {
     ".woff2": "font/woff2",
 }
 logger = logging.getLogger(__name__)
+
+
+class _ConflictError(Exception):
+    """Raised when a stale tab requests or posts against an older list revision."""
 
 
 def built_viewer() -> Path:
@@ -128,8 +132,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         return (
             self.headers.get("Host") not in here
             or (origin is not None and origin.removeprefix("http://") not in here)
-            # A cross-site GET carries no Origin, but a current browser marks it here.
-            or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            # A cross-site or cross-port localhost GET carries no Origin, so only
+            # direct navigation or same-origin requests are accepted.
+            or self.headers.get("Sec-Fetch-Site") not in {None, "none", "same-origin"}
         )
 
     def _read(self, path: str) -> tuple[bytes, str, bool]:
@@ -159,7 +164,19 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if self._from_elsewhere():
             self._error(HTTPStatus.FORBIDDEN, "This viewer only answers its own page")
             return
-        path = unquote(urlsplit(self.path).path).lstrip("/") or "index.html"
+        parts = urlsplit(self.path)
+        path = unquote(parts.path).lstrip("/") or "index.html"
+        rev_vals = parse_qs(parts.query).get("v")
+        if (
+            rev_vals
+            and (
+                path == "run/verdicts.json"
+                or path.startswith(("run/tiles/", "run/mosaics/"))
+            )
+            and rev_vals[0] != self.bundle.rev
+        ):
+            self._error(HTTPStatus.CONFLICT, "This tab loaded an older list; reload it")
+            return
         try:
             body, ctype, cache = self._read(path)
         except FileNotFoundError:
@@ -186,6 +203,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
         try:
             saved = self._save_posted_verdict()
+        except _ConflictError as exc:
+            self._error(HTTPStatus.CONFLICT, str(exc))
         except TimeoutError as exc:
             # A stalled body returns 408 so the client retries instead of reverting.
             self._error(HTTPStatus.REQUEST_TIMEOUT, str(exc))
@@ -206,6 +225,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             msg = "Expected a JSON object"
             raise TypeError(msg)
+        if "rev" in body and str(body["rev"]) != self.bundle.rev:
+            msg = "This tab loaded an older list; reload to save verdicts"
+            raise _ConflictError(msg)
         key = str(body["key"])
         if key not in self.bundle.tile_keys:
             msg = f"{key} isn't in this list"
@@ -220,4 +242,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             raise TypeError(msg)
         note = str(body["note"] or "") if "note" in body else KEEP
         with self.lock:
+            stale = self.bundle.stale_reason(key)
+            if stale is not None:
+                raise _ConflictError(stale)
             return save_verdict(self.bundle.run_dir, key, verdict, star=star, note=note)

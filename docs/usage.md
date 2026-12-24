@@ -41,7 +41,7 @@ jwst-peculiar discover survey.yaml -n 500            score multi-axis EVT anomal
 jwst-peculiar like survey.yaml 150.1192,2.2058       find the objects most like these
 jwst-peculiar view survey.yaml --list sample.csv     open a list in the viewer
 jwst-peculiar label survey.yaml                      fit the classifier to verdicts
-jwst-peculiar compact survey.yaml -n 500             build the compact list (add --lanes or --xd)
+jwst-peculiar compact survey.yaml -n 500             build the compact list (add --reference, --lanes, or --xd)
 jwst-peculiar view survey.yaml --export site/        export a list (and its verdicts/notes) as a static site
 ```
 
@@ -70,7 +70,7 @@ Until a run fits its own classifier, `rank` uses the config's `label_model`, whi
 - `uncovered` and `edge`: uncovered sky inside a compact-band aperture, or within 1" in any compact band.
 - `line`: a thin straight line passing through the source, such as a trail, stripe, or spike.
 - `one_band`: seen in one band only, or a one-band peak. A faint red candidate that is brightest in F444W and at 2 sigma in F277W counts as seen in both.
-- `sharp`: more flux inside 0.1" than a star has by more than the 0.015 margin that fainter stars run sharper than the limit (a cosmic ray or hot pixel), or over 60% or under 15% of its 0.1" flux inside 0.05" in both long-wave bands (a long-wave hot pixel or a mover's dots).
+- `sharp`: more flux inside 0.1" than a star has by more than 3 sigma (with 0.015 added in quadrature for fainter-star scatter, so about 0.045 for a bright source: a cosmic ray or hot pixel), or over 60% or under 15% of its 0.1" flux inside 0.05" in both long-wave bands (a long-wave hot pixel or a mover's dots).
 - `one_pair`: seen in only one of NIRCam's two exposure pairs.
 - `dark_middle`: a band under S/N 1 situated between two bands at S/N 3.
 - `listed_star` and `gaia`: a known star, or a Gaia star's spikes or halo.
@@ -81,7 +81,7 @@ Until a run fits its own classifier, `rank` uses the config's `label_model`, whi
 
 Neither `one_band` nor `pixel` flags a point source that looks like a cold brown dwarf, because a brown dwarf near 400 K shows up in F444W alone. That means S/N 8 in F444W and under 2 sigma in F115W and F150W, with 31% to 41% of its 0.1" flux inside 0.05" and 50% to 80% of its 0.25" flux inside 0.1", where no segment 0.15" to 1.5" away contributes more than 4 times its own 0.1" flux divided by distance squared in arcsec.
 
-With `artefacts:` set, two fine-tuned Zoobot models also drop artefacts that the tests miss. `compact` scores four times as many candidates as `-n`, each drawn both as the contact sheets show it and by signal to noise, and lists the first `-n` that the models keep, with each candidate's artefact probability in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with them, 4 to 41 of the top 100 were artefacts, mostly faint stars.
+With `artefacts:` set, two fine-tuned Zoobot models also drop artefacts that the tests miss. `compact` scores candidates in batches until `-n` survive (or the pool ends), each drawn both as the contact sheets show it and by signal to noise, with each candidate's artefact probability in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with the earlier artefact pair (before version 0.20 widened the compact list and retrained the models; see [results.md](results.md)), 4 to 41 of the top 100 were artefacts, mostly faint stars.
 
 ## Settings
 

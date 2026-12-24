@@ -1,166 +1,37 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { VERDICTS, type Bundle, type Verdict, type VerdictRecord } from './types';
+import type { Bundle, VerdictRecord } from './types';
+import {
+  readImport,
+  removeKey,
+  responseReason,
+  verdictsToCsv,
+  writeJson,
+  type Change,
+  type Pending,
+} from './verdicts_io';
+import {
+  EMPTY,
+  formatOrphanNotice,
+  loadStoredPending,
+  mergeSlotForWrite,
+  postVerdict,
+  readLocalVerdicts,
+  readOwnSlot,
+  resolveDoneState,
+  resolvePendingStorageKey,
+  resolveSlotForSend,
+  shouldClearSlot,
+  toVerdictRecord,
+  writeLocalVerdicts,
+  type Incoming,
+  type OwnSlot,
+  type SaveState,
+  type WrittenSlot,
+} from './verdicts_sync';
 
-export type SaveState =
-  | { kind: 'idle' }
-  | { kind: 'saving'; pending: number }
-  | { kind: 'saved'; at: string }
-  | { kind: 'retrying'; pending: number; inSeconds: number; error: string }
-  | { kind: 'rejected'; key: string; error: string }
-  | { kind: 'local'; count: number };
-
-/** This reads what the server said went wrong from its JSON error or plain text. */
-async function reason(res: Response): Promise<string> {
-  const text = await res.text().catch(() => '');
-  try {
-    const { error } = JSON.parse(text) as { error?: unknown };
-    if (typeof error === 'string') {
-      return error;
-    }
-  } catch {
-    // The body is not JSON, so the text is the reason.
-  }
-  return text.trim().slice(0, 200) || `the server answered ${String(res.status)}`;
-}
-
-type Pending = Change & { key: string };
-
-const FORMULA_SAFE = /^'*[=+\-@\t\r]/u;
-const FORMULA_QUOTED = /^'+[=+\-@\t\r]/u;
-const csvSafe = (s: string) => (FORMULA_SAFE.test(s) ? `'${s}` : s);
-const csvUnescape = (s: string) => (FORMULA_QUOTED.test(s) ? s.slice(1) : s);
-
-function readJson(key: string): unknown {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeJson(key: string, value: unknown): boolean {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch {
-    return false;
-  }
-}
+export { readImport, type SaveState };
 
 const now = () => new Date().toISOString();
-const EMPTY: VerdictRecord = { verdict: null, star: false, note: '', updated: '' };
-const isVerdict = (x: unknown): x is Verdict => VERDICTS.some((d) => d.id === x);
-
-/** This is a record as it arrives from a file or the server, before it is checked. */
-type Incoming = Partial<Omit<VerdictRecord, 'verdict'>> & { verdict?: string | null };
-
-function parseCsv(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charAt(i);
-    if (quoted) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i++;
-      } else if (ch === '"') {
-        quoted = false;
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"') {
-      quoted = true;
-    } else if (ch === ',') {
-      row.push(cell);
-      cell = '';
-    } else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text[i + 1] === '\n') {
-        i++;
-      }
-      rows.push([...row, cell]);
-      row = [];
-      cell = '';
-    } else {
-      cell += ch;
-    }
-  }
-  return [...rows, [...row, cell]];
-}
-
-type Change = Partial<Pick<VerdictRecord, 'verdict' | 'star' | 'note'>>;
-
-/**
- * This returns only the fields that a record really has, so a file without a column
- * leaves it alone.
- */
-function changeOf(r: Record<string, unknown>): Change {
-  const out: Change = {};
-  if (r['verdict'] === null || r['verdict'] === '') {
-    out.verdict = null;
-  } else if (isVerdict(r['verdict'])) {
-    out.verdict = r['verdict'];
-  }
-  const star = r['star'];
-  if (star !== undefined) {
-    // verdicts.csv writes 1/0, Export writes true/false, and a spreadsheet may
-    // save TRUE.
-    out.star =
-      star === true ||
-      star === 1 ||
-      (typeof star === 'string' && /^(?:true|1)$/iu.test(star.trim()));
-  }
-  if (typeof r['note'] === 'string') {
-    out.note = r['note'];
-  }
-  return out;
-}
-
-/** This returns the rows of a CSV from Export by key. */
-function csvRecords(text: string): [string, Record<string, string>][] {
-  const rows = parseCsv(text);
-  const head = rows.shift() ?? [];
-  const k = head.indexOf('key');
-  const fields = ['verdict', 'star', 'note'].filter((f) => head.includes(f));
-  if (k < 0 || !fields.length) {
-    throw new Error(
-      `The file needs a key column and one of verdict, star, and note. Its header is ${head.join(', ').slice(0, 80)}`,
-    );
-  }
-  return rows.flatMap((r): [string, Record<string, string>][] => {
-    const rawKey = r[k];
-    if (!rawKey) {
-      return [];
-    }
-    const vals = fields.map((f): [string, string] => {
-      const raw = r[head.indexOf(f)] ?? '';
-      return [f, f === 'note' ? csvUnescape(raw) : raw];
-    });
-    return [[csvUnescape(rawKey), Object.fromEntries(vals)]];
-  });
-}
-
-/**
- * This reads what a CSV from Export or a verdicts.json changes for the tiles that
- * `known` holds. Records for any other tile are counted and left out.
- */
-export function readImport(
-  text: string,
-  known: ReadonlySet<string>,
-): { changes: [string, Change][]; skipped: number } {
-  const trimmed = text.trim();
-  const records: [string, unknown][] = trimmed.startsWith('{')
-    ? Object.entries(JSON.parse(trimmed) as Record<string, unknown>)
-    : csvRecords(trimmed);
-  const changes = records.flatMap(([key, r]): [string, Change][] =>
-    known.has(key) && typeof r === 'object' && r !== null
-      ? [[key, changeOf(r as Record<string, unknown>)]]
-      : [],
-  );
-  return { changes, skipped: records.length - changes.length };
-}
 
 /**
  * Verdicts holds every verdict. With a writable run each change is posted to the
@@ -174,16 +45,24 @@ export class Verdicts {
 
   private readonly writable: boolean;
   private readonly base: string;
+  private readonly rev: string | undefined;
   private readonly localKey: string;
-  private readonly pendingKey: string;
+  private readonly legacyPendingKey: string;
+  private readonly pendingPrefix: string;
   private readonly known: Set<string>;
+  private readonly coords: Map<string, [number, number]>;
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This map is only read on unload, never by the UI.
   private queue = new Map<string, Pending>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Tracks the last value written by this tab for each slot.
+  private writtenSlots = new Map<string, WrittenSlot>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Maps each tile key to its active localStorage key (secondary when orphaned).
+  private slotKeys = new Map<string, string>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This holds snapshots before optimistic edits for rollback on server refusal.
   private confirmed = new Map<string, VerdictRecord | undefined>();
-  // These are saves that another run of the same name left under the same key, kept
-  // so they survive.
-  private foreign: Pending[] = [];
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Tracks local edit epochs so in-flight refreshes never clobber fresh edits.
+  private touchedAt = new Map<string, number>();
+  private editEpoch = 0;
+  private orphanNotice: { count: number; summary: string } | null = null;
   private flushing = false;
   private backoff = 1;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -192,28 +71,105 @@ export class Verdicts {
   constructor(bundle: Bundle, base: string) {
     this.writable = bundle.writable;
     this.base = base;
+    this.rev = bundle.run.rev;
     const id = bundle.run.id ?? bundle.run.name;
+    const scopeId = bundle.run.scope ? `${id}:${bundle.run.scope}` : id;
     this.localKey = `jwst-peculiar:verdicts:${id}`;
-    this.pendingKey = `jwst-peculiar:pending:${id}`;
+    this.legacyPendingKey = `jwst-peculiar:pending:${id}`;
+    this.pendingPrefix = `jwst-peculiar:pending:${scopeId}:`;
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- A run's tiles never change.
     this.known = new Set(bundle.tiles.map((t) => t.key));
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- A run's tile positions never change.
+    this.coords = new Map(bundle.tiles.map((t) => [t.key, [t.ra, t.dec]]));
+  }
+
+  private resolveStorageKey(key: string): string {
+    return resolvePendingStorageKey(
+      this.pendingPrefix,
+      key,
+      this.slotKeys,
+      this.coords,
+    );
+  }
+
+  private verdictsUrl(): string {
+    return `${this.base}verdicts.json${this.rev ? `?v=${encodeURIComponent(this.rev)}` : ''}`;
+  }
+
+  private applyServerSnapshot(
+    all: Record<string, Incoming>,
+    sinceEpoch?: number,
+  ): void {
+    const keep = (k: string) =>
+      this.queue.has(k) ||
+      (sinceEpoch !== undefined && (this.touchedAt.get(k) ?? 0) > sinceEpoch);
+    for (const [k, v] of Object.entries(all)) {
+      if (!keep(k)) {
+        this.map.set(k, toVerdictRecord(v));
+      }
+    }
+    if (sinceEpoch !== undefined) {
+      for (const k of [...this.map.keys()]) {
+        if (!(k in all) && !keep(k)) {
+          this.map.delete(k);
+        }
+      }
+    }
+  }
+
+  async refreshFromServer(): Promise<void> {
+    if (!this.writable) {
+      return;
+    }
+    const startEpoch = this.editEpoch;
+    try {
+      const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
+      if (res.ok) {
+        this.applyServerSnapshot(
+          (await res.json()) as Record<string, Incoming>,
+          startEpoch,
+        );
+      }
+    } catch {
+      // Transient refresh failures are harmless; the next focus retries.
+    }
+  }
+
+  private recoverPending(): string[] {
+    const { recovered, persisted, orphaned } = loadStoredPending(
+      this.pendingPrefix,
+      this.legacyPendingKey,
+      this.coords,
+      (k, p) => {
+        const sk = this.resolveStorageKey(k);
+        return this.persistItem(k, sk, readOwnSlot(sk, this.coords), p, p).ok;
+      },
+    );
+    for (const entry of persisted) {
+      if (!this.slotKeys.has(entry.item.key)) {
+        this.slotKeys.set(entry.item.key, entry.storageKey);
+      }
+      if (!this.writtenSlots.has(entry.item.key)) {
+        this.writtenSlots.set(entry.item.key, { value: entry.item, stale: false });
+      }
+    }
+    for (const p of recovered) {
+      if (!this.confirmed.has(p.key)) {
+        this.confirmed.set(p.key, this.map.get(p.key));
+      }
+      this.map.set(p.key, { ...(this.map.get(p.key) ?? EMPTY), ...p, updated: now() });
+      this.queue.set(p.key, p);
+    }
+    return orphaned;
   }
 
   async load(): Promise<void> {
     try {
-      const res = await fetch(`${this.base}verdicts.json`, { cache: 'no-store' });
+      const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
       if (res.ok) {
-        const all = (await res.json()) as Record<string, Incoming>;
-        for (const [k, v] of Object.entries(all)) {
-          this.map.set(k, {
-            verdict: isVerdict(v.verdict) ? v.verdict : null,
-            star: Boolean(v.star),
-            note: v.note ?? '',
-            updated: v.updated ?? '',
-          });
-        }
+        this.applyServerSnapshot((await res.json()) as Record<string, Incoming>);
       } else if (this.writable) {
-        throw new Error(await reason(res));
+        throw new Error(await responseReason(res));
       }
     } catch (err) {
       if (this.writable) {
@@ -221,15 +177,18 @@ export class Verdicts {
       }
     }
     if (this.writable) {
-      const pending = (readJson(this.pendingKey) as Pending[] | null) ?? [];
-      this.foreign = pending.filter((p) => !this.known.has(p.key));
-      for (const p of pending.filter((x) => this.known.has(x.key))) {
-        if (!this.confirmed.has(p.key)) {
-          this.confirmed.set(p.key, this.map.get(p.key));
-        }
-        const base = this.map.get(p.key) ?? EMPTY;
-        this.map.set(p.key, { ...base, ...p, updated: now() });
-        this.queue.set(p.key, p);
+      const orphaned = this.recoverPending();
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            void this.refreshFromServer();
+          }
+        });
+      }
+      const notice = formatOrphanNotice(orphaned);
+      if (notice) {
+        this.orphanNotice = notice;
+        this.state = { kind: 'orphaned', ...notice };
       }
       if (this.queue.size) {
         void this.flush();
@@ -244,12 +203,8 @@ export class Verdicts {
     }
   }
 
-  // Each save writes every verdict this tab holds, so without taking in what another
-  // tab of the same run saved, the next save here would drop it.
   private mergeLocal() {
-    const theirs =
-      (readJson(this.localKey) as Record<string, VerdictRecord> | null) ?? {};
-    for (const [k, v] of Object.entries(theirs)) {
+    for (const [k, v] of readLocalVerdicts(this.localKey, this.coords)) {
       if ((this.map.get(k)?.updated ?? '') < v.updated) {
         this.map.set(k, v);
       }
@@ -288,36 +243,82 @@ export class Verdicts {
     if (this.writable && !this.confirmed.has(key)) {
       this.confirmed.set(key, this.map.get(key));
     }
+    this.editEpoch += 1;
+    this.touchedAt.set(key, this.editEpoch);
     this.map.set(key, next);
     if (this.writable) {
       // ponytail: edits made mid-flight re-send in-flight fields; split in-flight
       // vs queued maps if multi-tab edits on the same tile ever race sub-second.
-      this.queue.set(key, { ...this.queue.get(key), key, ...change });
+      const pos = this.coords.get(key);
+      const posFields = pos ? { ra: pos[0], dec: pos[1] } : {};
+      const sk = this.resolveStorageKey(key);
+      const written = this.writtenSlots.get(key);
+      const slot = readOwnSlot(sk, this.coords);
+      const prior =
+        written !== undefined &&
+        !written.stale &&
+        (slot.status === 'missing' || slot.status === 'ok')
+          ? undefined
+          : this.queue.get(key);
+      const delta: Pending = { key, ...posFields, ...change };
+      const item: Pending = { ...prior, ...delta };
+      const { merged } = this.persistItem(key, sk, slot, item, delta);
+      this.queue.set(key, merged);
     }
     return true;
   }
 
+  private persistItem(
+    key: string,
+    sk: string,
+    slot: OwnSlot,
+    item: Pending,
+    delta: Pending,
+  ): { ok: boolean; merged: Pending } {
+    const prev = this.writtenSlots.get(key);
+    const merged = mergeSlotForWrite(slot, prev, item, delta);
+    const ok = writeJson(sk, merged);
+    this.storageOk = ok;
+    this.slotKeys.set(key, sk);
+    if (ok) {
+      this.writtenSlots.set(key, { value: merged, stale: false });
+    } else {
+      const base = slot.status === 'ok' ? slot.item : prev?.value;
+      if (base) {
+        this.writtenSlots.set(key, { value: base, stale: true });
+      }
+    }
+    return { ok, merged };
+  }
+
   private commit() {
     if (this.writable) {
-      this.persistPending();
       void this.flush();
     } else {
-      // Another tab's save may not have reached this one as an event yet.
       this.mergeLocal();
-      this.storageOk = writeJson(this.localKey, Object.fromEntries(this.map));
+      this.storageOk = writeLocalVerdicts(this.localKey, this.map, this.coords);
     }
   }
 
-  private settle(key: string, item: Pending, refused: boolean) {
+  private settle(key: string, item: Pending, sent: Pending, refused: boolean) {
+    this.editEpoch += 1;
+    this.touchedAt.set(key, this.editEpoch);
     // Only drop it if nothing newer for this key arrived while the request was out.
     if (this.queue.get(key) !== item) {
       if (!refused) {
         const prior = this.confirmed.get(key) ?? EMPTY;
-        this.confirmed.set(key, { ...prior, ...item, updated: now() });
+        this.confirmed.set(key, { ...prior, ...sent, updated: now() });
       }
       return;
     }
+    const written = this.writtenSlots.get(key);
+    const sk = this.resolveStorageKey(key);
     this.queue.delete(key);
+    this.writtenSlots.delete(key);
+    this.slotKeys.delete(key);
+    if (shouldClearSlot(readOwnSlot(sk, this.coords), sent, written)) {
+      removeKey(sk);
+    }
     if (refused) {
       const prior = this.confirmed.get(key);
       if (prior) {
@@ -339,38 +340,53 @@ export class Verdicts {
     return this.queue.size > 0 || (!this.writable && !this.storageOk);
   }
 
-  private persistPending() {
-    this.storageOk = writeJson(this.pendingKey, [
-      ...this.foreign,
-      ...this.queue.values(),
-    ]);
-  }
-
-  private async flush(): Promise<void> {
+  private async flush(
+    initialRejected: { key: string; error: string } | null = null,
+  ): Promise<void> {
     if (this.flushing) {
       return;
     }
     this.flushing = true;
     clearTimeout(this.timer ?? undefined);
     clearInterval(this.tick ?? undefined);
-    let rejected: { key: string; error: string } | null = null;
+    let rejected: { key: string; error: string } | null = initialRejected;
+    const conflicted: string[] = [];
+    let conflictError: string | null = null;
+    const pickNext = () =>
+      [...this.queue.entries()].find(([k]) => !conflicted.includes(k));
     try {
-      let next = this.queue.entries().next();
-      while (!next.done) {
-        const [key, item] = next.value;
+      for (let cur = pickNext(); cur; cur = pickNext()) {
+        const [key, item] = cur;
+        const written = this.writtenSlots.get(key);
+        const slot = readOwnSlot(this.resolveStorageKey(key), this.coords);
+        if (written !== undefined && !written.stale && slot.status === 'missing') {
+          this.settle(key, item, item, false);
+          this.backoff = 1;
+          this.state = resolveDoneState(rejected, this.orphanNotice, now());
+          continue;
+        }
+        const toSend = resolveSlotForSend(slot, written, item);
         this.state = { kind: 'saving', pending: this.queue.size };
         // eslint-disable-next-line no-await-in-loop -- Saves go one at a time, in order.
-        const answer = await this.send(item);
+        const answer = await postVerdict(this.base, this.rev, toSend);
+        if (answer.conflict !== undefined) {
+          conflicted.push(key);
+          conflictError = answer.conflict;
+          continue;
+        }
         if (answer.refused !== undefined) {
           rejected = { key, error: answer.refused };
         }
-        this.settle(key, item, answer.refused !== undefined);
-        this.persistPending();
+        this.settle(key, item, toSend, answer.refused !== undefined);
         this.backoff = 1;
-        this.state = rejected
-          ? { kind: 'rejected', ...rejected }
-          : { kind: 'saved', at: answer.saved ?? now() };
-        next = this.queue.entries().next();
+        this.state = resolveDoneState(
+          rejected,
+          this.orphanNotice,
+          answer.saved ?? now(),
+        );
+      }
+      if (conflictError !== null) {
+        throw new Error(conflictError);
       }
     } catch (err) {
       const wait = this.backoff;
@@ -390,33 +406,11 @@ export class Verdicts {
       }, 1000);
       this.timer = setTimeout(() => {
         clearInterval(this.tick ?? undefined);
-        void this.flush();
+        void this.flush(rejected);
       }, wait * 1000);
     } finally {
       this.flushing = false;
     }
-  }
-
-  /**
-   * This throws for a failure worth retrying, and returns the reason for one that is
-   * not.
-   */
-  private async send(item: Pending): Promise<{ saved?: string; refused?: string }> {
-    const res = await fetch(`${this.base}api/verdict`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(item),
-    });
-    if (!res.ok) {
-      const why = await reason(res);
-      // Any other 4xx means the server will never take it, and retrying it would
-      // hold up every save behind it.
-      if (res.status >= 500 || res.status === 408 || res.status === 429) {
-        throw new Error(why);
-      }
-      return { refused: why };
-    }
-    return (await res.json().catch(() => ({}))) as { saved?: string };
   }
 
   retryNow() {
@@ -425,33 +419,7 @@ export class Verdicts {
   }
 
   toCsv(bundle: Bundle): string {
-    const esc = (s: string) =>
-      /[",\n\r]/u.test(s) ? `"${s.replace(/"/gu, '""')}"` : s;
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This map is a throwaway lookup for one export.
-    const byKey = new Map(bundle.tiles.map((t) => [t.key, t]));
-    const rows = ['key,rank,mosaic,ra,dec,score,verdict,star,note,updated'];
-    for (const [key, v] of this.map) {
-      const t = byKey.get(key);
-      // Another run of the same name can share the store, and its tiles are not
-      // this run's.
-      if (!t) {
-        continue;
-      }
-      const cols = [
-        csvSafe(key),
-        t.rank,
-        csvSafe(t.mosaic),
-        t.ra,
-        t.dec,
-        t.score ?? '',
-        v.verdict ?? '',
-        v.star ? 'true' : 'false',
-        csvSafe(v.note),
-        v.updated,
-      ];
-      rows.push(cols.map((x) => esc(String(x))).join(','));
-    }
-    return `${rows.join('\n')}\n`;
+    return verdictsToCsv(bundle, this.map);
   }
 
   /**
@@ -459,7 +427,7 @@ export class Verdicts {
    * out.
    */
   importText(text: string): { taken: number; skipped: number } {
-    const { changes, skipped } = readImport(text, this.known);
+    const { changes, skipped } = readImport(text, this.known, this.coords);
     const stamp = now();
     let taken = 0;
     let changed = false;

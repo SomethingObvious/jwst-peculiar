@@ -58,6 +58,7 @@ from jwst_peculiar.config import (
     HUB_REPO,
     OBJECT_TESTS,
     OBJECT_VERSION,
+    REDO_MARKER,
     Config,
     Settings,
     current,
@@ -2041,7 +2042,7 @@ def test_a_piece_inside_its_parents_stamp_is_flagged() -> None:
 
 def test_bundle_preserves_sample_ranks_and_rejects_missing_ids(tmp_path: Path) -> None:
     cfg = fake_run(tmp_path, 3)
-    sample = offsets([0.0, 100.0], [0.0, 0.0]).assign(
+    sample = offsets([0.0, 200.0], [0.0, 0.0]).assign(
         id=["a:1", "a:3"], field="a", rank=[105, 142]
     )
     sample.to_csv(tmp_path / "sample.csv", index=False)
@@ -2306,3 +2307,140 @@ def test_interrupted_redo_is_retried_cleanly(
     rows = pd.read_csv(folder / "objects.csv")
     assert len(np.load(folder / "stamps.npy")) == len(rows)
     assert "flags_version" in pd.read_csv(folder / compact.LIST).columns
+
+
+def test_wave_m14_rev_conflict_star_bool_and_same_site(
+    port: int, listed: Config
+) -> None:
+    """Verify rev 409 guards, exported true/TRUE stars, and same-site rejection."""
+    # M4: exported CSV star values 'true' and 'TRUE' must stay True on reload.
+    (listed.out / "verdicts.csv").write_text(
+        "key,verdict,star,note,updated\n"
+        "a:1,interesting,true,n1,2026-01-01T00:00:00Z\n"
+        "a:2,known,TRUE,n2,2026-01-01T00:00:00Z\n"
+        "a:3,artifact,false,n3,2026-01-01T00:00:00Z\n",
+        encoding="utf-8",
+    )
+    loaded = read_verdicts(listed.out)
+    assert loaded["a:1"]["star"] is True
+    assert loaded["a:2"]["star"] is True
+    assert loaded["a:3"]["star"] is False
+
+    # H1: stale rev query on tiles and stale rev on POST both return 409 Conflict.
+    idx = json.loads(_ask(port, "GET", "/run/index.json")[1])
+    rev = idx["run"]["rev"]
+    assert _ask(port, "GET", f"/run/tiles/000000.png?v={rev}")[0] == 200
+    assert _ask(port, "GET", "/run/tiles/000000.png?v=stale000")[0] == 409
+    assert _ask(port, "GET", f"/run/verdicts.json?v={rev}")[0] == 200
+    assert _ask(port, "GET", "/run/verdicts.json?v=stale000")[0] == 409
+    bad_post = {"key": "a:3", "verdict": "interesting", "rev": "stale000"}
+    assert _ask(port, "POST", "/run/api/verdict", body=bad_post)[0] == 409
+
+    # L2: cross-port localhost 'same-site' is refused on GET.
+    req = (
+        f"GET /run/index.json HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n"
+        "Sec-Fetch-Site: same-site\r\n\r\n"
+    )
+    assert _raw(port, req.encode()) == 403
+
+
+def test_wave_m18_stale_list_redo_marker_and_blank_yaml(tmp_path: Path) -> None:
+    """Verify view sky-mismatch check, REDO_MARKER gating, stray files, blank YAML."""
+    cfg = fake_run(tmp_path / "run", 3)
+    # L1: stray non-directory files in fields/ must not block cut_fields().
+    (cfg.out / "fields" / ".DS_Store").write_bytes(b"")
+    assert cfg.cut_fields() == ["a"]
+
+    # M2: a pending .redo marker must block downstream steps (even on empty tiles).
+    redo = cfg.out / "fields" / "a" / REDO_MARKER
+    redo.touch()
+    with pytest.raises(SystemExit, match="hasn't been cut"):
+        cfg.cut_fields()
+    empty_tile = cfg.out / "fields" / "b"
+    empty_tile.mkdir()
+    (empty_tile / EMPTY).touch()
+    (empty_tile / REDO_MARKER).touch()
+    redo.unlink()
+    with pytest.raises(SystemExit, match="hasn't been cut"):
+        cfg.cut_fields()
+    (empty_tile / REDO_MARKER).unlink()
+    assert cfg.cut_fields() == ["a"]
+
+    # M1: stale main list whose label moved >0.3" after a recut must be refused.
+    stale = offsets([0.0, 100.0], [0.0, 0.0]).assign(id=["a:1", "a:3"], field="a")
+    stale.to_csv(cfg.out / "stale.csv", index=False)
+    with pytest.raises(SystemExit, match="rebuild this list"):
+        ObjectBundle(cfg, cfg.out / "stale.csv", writable=False)
+
+    # M1 compact: when compact.csv exists, moved compact tile rows must be refused.
+    np.save(cfg.out / "compact_stamps.npy", np.zeros((1, N, N, 3), np.uint8))
+    offsets([10.0], [0.0]).assign(label=[1000001]).to_csv(
+        cfg.out / "fields" / "a" / "compact.csv", index=False
+    )
+    bad_tile = offsets([20.0], [0.0]).assign(id=["a:1000001"], field="a", tile=[0.0])
+    bad_tile.to_csv(cfg.out / "bad_tile.csv", index=False)
+    with pytest.raises(SystemExit, match="rebuild this list"):
+        ObjectBundle(cfg, cfg.out / "bad_tile.csv", writable=False)
+
+
+def test_wave_m18_blank_yaml_keys(tmp_path: Path) -> None:
+    """Verify blank optional YAML keys are dropped and blank typos still fail."""
+    yml = tmp_path / "survey.yaml"
+    yml.write_text(
+        "name: s\nout: run\npattern: '{field}_{band}.fits'\ngaia:\n", encoding="utf-8"
+    )
+    assert read_config(yml).gaia is True
+    yml.write_text(
+        "name: s\nout: run\npattern: '{field}_{band}.fits'\nartefcts:\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="artefcts"):
+        read_config(yml)
+
+
+def test_wave_m20_cli_permission_sample_guard_and_gaia_prefetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI PermissionError handling, empty --sample exit, and Gaia prefetch."""
+    from jwst_peculiar import cli, cut
+
+    def _deny(_step: str, _rest: list[str]) -> int:
+        msg = "stamps.npy locked"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(cli, "_step", _deny)
+    assert cli.main(["rank", str(tmp_path / "c.yaml")]) == 1
+    assert "Close the viewer" in capsys.readouterr().err
+
+    cfg = fake_run(tmp_path / "small", 12)
+    with pytest.raises(SystemExit, match="No unjudged systems remain past place 100"):
+        rank_main(cfg, ["--sample", "-n", "5", "--image-only"])
+
+    gaia_cfg = dataclasses.replace(
+        fake_run(tmp_path / "gaia_run", 3),
+        gaia=True,
+        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+    )
+    mosaic_p = gaia_cfg.band_path("a", gaia_cfg.ref_band())
+    mosaic_p.parent.mkdir(parents=True, exist_ok=True)
+    mosaic_p.write_bytes(b"")
+
+    def _fake_cone(*_a: object) -> str:
+        return "CIRCLE('ICRS', 0, 0, 0.1)"
+
+    def _boom(_q: str, _m: str) -> pd.DataFrame:
+        msg = "Gaia TAP down"
+        raise SystemExit(msg)
+
+    def _trunc(_q: str, _m: str) -> pd.DataFrame:
+        msg = "Gaia truncated"
+        raise vars(cut)["_GaiaTruncated"](msg)
+
+    monkeypatch.setattr(cut, "_mosaic_cone", _fake_cone)
+    monkeypatch.setattr(cut, "_query_gaia", _trunc)
+    vars(cut)["_prefetch_gaia"](gaia_cfg, [("a", False)])
+    monkeypatch.setattr(cut, "_query_gaia", _boom)
+    with pytest.raises(SystemExit, match="Gaia TAP down"):
+        vars(cut)["_prefetch_gaia"](gaia_cfg, [("a", False)])

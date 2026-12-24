@@ -1,6 +1,6 @@
 # Results
 
-Each test was scored once against goals that were set before the run. Both lists were pooled, shuffled, and labelled blind from contact sheets, using [labelling.md](labelling.md) from the eighth test onwards. Counts come from a single labeller unless a second labeller is listed.
+Each test was scored once against goals that were set before the run. Both lists were pooled, shuffled, and labelled blind from contact sheets, using [labelling.md](labelling.md) from the eighth test onwards. Counts come from a single labeller unless a second labeller is listed. These counts predate version 0.20, which widened the compact list, changed several tests, and replaced the artefact models. The current version has not been scored.
 
 ## COSMOS-Web Test Blocks
 

@@ -42,6 +42,7 @@ dependencies = [
 dev = [
   "basedpyright",
   "mypy",
+  "numpy<2.6",  # avoid 2.6.0rc1 pulled in by scipy-stubs 1.18.1.2
   "pandas-stubs",
   "pre-commit",
   "pytest",

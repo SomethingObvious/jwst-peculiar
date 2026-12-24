@@ -559,12 +559,15 @@ def _logsumexp_mean(log_z: Floats) -> Floats:
     shifted = np.where(finite[:, None], log_z - safe_max, -np.inf)
     sum_exp = np.sum(np.exp(shifted), axis=1)
     ok = finite & (sum_exp > 0.0)
-    return np.where(
-        ok,
-        np.where(ok, m_max, 0.0)
-        + np.log(np.maximum(sum_exp, 1e-300))
-        - math.log(log_z.shape[1]),
-        -np.inf,
+    return np.asarray(
+        np.where(
+            ok,
+            np.where(ok, m_max, 0.0)
+            + np.log(np.maximum(sum_exp, 1e-300))
+            - math.log(log_z.shape[1]),
+            -np.inf,
+        ),
+        dtype=np.float64,
     )
 
 
@@ -646,7 +649,10 @@ def _two_param_line_log_evidence(
 
 def _safe_log_bf(alt: Floats, base: Floats, eligible: npt.NDArray[np.bool_]) -> Floats:
     ok = eligible & np.isfinite(alt) & np.isfinite(base)
-    return np.where(ok, np.where(ok, alt, 0.0) - np.where(ok, base, 0.0), 0.0)
+    return np.asarray(
+        np.where(ok, np.where(ok, alt, 0.0) - np.where(ok, base, 0.0), 0.0),
+        dtype=np.float64,
+    )
 
 
 def _build_sed_chunk_ctx(

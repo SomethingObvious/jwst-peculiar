@@ -133,7 +133,11 @@ def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
     if missing:
         msg = f"Missing patch_ood.npy for field(s): {', '.join(missing[:3])}. {remedy}"
         raise SystemExit(msg)
-    counts = t["field"].value_counts() if "field" in t else {}
+    counts: dict[str, int] = (
+        {str(k): int(v) for k, v in t["field"].value_counts().items()}
+        if "field" in t
+        else {}
+    )
     parts: list[Floats] = []
     for field, p in zip(fields, paths, strict=True):
         arr = np.asarray(np.load(p), dtype=float).ravel()

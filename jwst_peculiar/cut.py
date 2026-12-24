@@ -611,13 +611,14 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
 def _gaia_once(url: str, q: str) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter("error", pyvo.dal.DALOverflowWarning)
-        return (
+        got: pd.DataFrame = (
             pyvo.dal
             .TAPService(url, session=PatientSession())
             .run_sync(q)
             .to_table()
             .to_pandas()
         )
+        return got
 
 
 def _query_gaia(q: str, name: str) -> pd.DataFrame:

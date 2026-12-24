@@ -121,6 +121,7 @@ from jwst_peculiar.tierb.spectral import (
 from jwst_peculiar.triage import evt_surprise, greedy_dpp, split_budget_queue
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     import urllib.request
 
@@ -1876,11 +1877,17 @@ def test_syncer_stops_after_repeated_failures_and_dominant_field_widens(
         msg = "quota_exceeded"
         raise RuntimeError(msg)
 
+    def _write_tag(data: bytes) -> Callable[[Path], None]:
+        def _fn(p: Path) -> None:
+            p.write_bytes(data)
+
+        return _fn
+
     syncer = AtomicCheckpointSyncer(tmp_path / "s", sync_fn=always_fail)
     for i in range(3):
-        syncer.save_atomic(lambda p, n=i: p.write_bytes(f"v{n}".encode()))
+        syncer.save_atomic(_write_tag(f"v{i}".encode()))
     with pytest.raises(RuntimeError, match="quota_exceeded"):
-        syncer.save_atomic(lambda p: p.write_bytes(b"v3"))
+        syncer.save_atomic(_write_tag(b"v3"))
     assert (tmp_path / "s" / "ckpt_latest.pt").read_bytes() == b"v3"
 
     rng = np.random.default_rng(19)
@@ -1934,15 +1941,23 @@ def test_restore_picks_newer_hf_over_stale_drive_and_timeout_keeps_local(
     assert restored["step"] == 3
 
     gate = threading.Event()
+
+    def _wait_gate(_p: Path) -> None:
+        gate.wait(5.0)
+
+    def _write_first(p: Path) -> None:
+        p.write_bytes(b"first")
+
+    def _write_second(p: Path) -> None:
+        p.write_bytes(b"second")
+
     try:
-        syncer = AtomicCheckpointSyncer(
-            tmp_path / "to", sync_fn=lambda _p: gate.wait(5.0)
-        )
-        syncer.save_atomic(lambda p: p.write_bytes(b"first"))
+        syncer = AtomicCheckpointSyncer(tmp_path / "to", sync_fn=_wait_gate)
+        syncer.save_atomic(_write_first)
         orig_wait = syncer.wait_sync
         monkeypatch.setattr(syncer, "wait_sync", lambda: orig_wait(timeout_s=0.05))
         with pytest.raises(TimeoutError):
-            syncer.save_atomic(lambda p: p.write_bytes(b"second"))
+            syncer.save_atomic(_write_second)
         assert (tmp_path / "to" / "ckpt_latest.pt").read_bytes() == b"second"
     finally:
         gate.set()

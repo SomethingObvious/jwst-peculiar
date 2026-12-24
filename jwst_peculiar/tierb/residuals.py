@@ -610,7 +610,9 @@ def _satterthwaite_chi2_z(
     x_ratio = np.maximum(sum_z2 / np.maximum(cnt, 1.0), 1e-9)
     two_over_9nu = 2.0 / (9.0 * nu_eff)
     wh = (np.cbrt(x_ratio) - (1.0 - two_over_9nu)) / np.sqrt(two_over_9nu)
-    return np.where(valid & (cnt >= MIN_CHI2_PIX), wh, 0.0)
+    return np.asarray(
+        np.where(valid & (cnt >= MIN_CHI2_PIX), wh, 0.0), dtype=np.float64
+    )
 
 
 def _extreme_loo_diff(s_sorted: Floats, k_vec: npt.NDArray[np.intp]) -> Floats:

@@ -304,7 +304,7 @@ def _fit_pool(
 
     xr, xre = compact.features(ref_t, s=s)
     ok_ref = np.isfinite(xr).all(axis=1) & np.isfinite(xre).all(axis=1)
-    return xr[ok_ref]
+    return np.asarray(xr[ok_ref], dtype=float)
 
 
 def colour_rarity(

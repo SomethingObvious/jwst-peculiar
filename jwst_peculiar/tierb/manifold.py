@@ -826,7 +826,9 @@ def _rms_seen(resid: Floats) -> Floats:
     seen = np.isfinite(resid)
     cnt = np.sum(seen, axis=1)
     sq = np.sum(np.where(seen, resid, 0.0) ** 2, axis=1)
-    return np.where(cnt > 0, np.sqrt(sq / np.maximum(cnt, 1)), np.nan)
+    return np.asarray(
+        np.where(cnt > 0, np.sqrt(sq / np.maximum(cnt, 1)), np.nan), dtype=np.float64
+    )
 
 
 def _column_matrix(x: npt.NDArray[np.floating[Any]]) -> Floats:

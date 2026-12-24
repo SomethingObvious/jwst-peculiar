@@ -662,7 +662,7 @@ def total_pixel_variance(
         np.maximum(safe_f, 0.0) / g_eff if np.isfinite(g_eff) and g_eff > 0.0 else 0.0
     )
     sys_var = (alpha_sys * safe_f) ** 2
-    return np.where(valid, sky_var + pois + sys_var, 0.0).astype(np.float32)
+    return np.asarray(np.where(valid, sky_var + pois + sys_var, 0.0), dtype=np.float32)
 
 
 def pack_sanitized_pair(
@@ -907,7 +907,7 @@ class SplitManifest:
         self.val_buffer_arcsec = val_buffer_arcsec
 
     def _in_blind_regions(self, xyz: Floats, *, extra_arcsec: float = 0.0) -> Bools:
-        locked = ~np.all(np.isfinite(xyz), axis=1)
+        locked = np.asarray(~np.all(np.isfinite(xyz), axis=1), dtype=np.bool_)
         if len(xyz) == 0 or not self.blind_regions:
             return locked
         for bra, bdec, brad in self.blind_regions:
@@ -915,7 +915,7 @@ class SplitManifest:
             locked |= np.linalg.norm(xyz - bxyz[None, :], axis=1) <= chord_from_arcsec(
                 brad + extra_arcsec
             )
-        return locked
+        return np.asarray(locked, dtype=np.bool_)
 
     def is_blind_locked(
         self,

@@ -1132,8 +1132,9 @@ def _measure_manifest_autocorr(
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_name(f"{cache_path.name}.tmp")
+        payload: dict[str, Any] = {"__url_tag__": np.array(url_tag), **kernels}
         with tmp.open("wb") as fh:
-            np.savez(fh, __url_tag__=np.array(url_tag), **kernels)
+            np.savez(fh, **payload)
         tmp.replace(cache_path)
     return kernels
 

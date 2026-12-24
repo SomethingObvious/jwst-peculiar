@@ -1688,8 +1688,9 @@ def half_blank(tmp_path: Path) -> Config:
     # for one source repeated.
     jitter = np.random.default_rng(4).uniform(-4, 4, (40, 2))
     for i in range(40):
-        x0, y0, r = 30 + 12 * i, 40 + (i * 37) % 520, 2 + i % 5
-        x0, y0 = x0 + jitter[i, 0], y0 + jitter[i, 1]
+        x0 = float(30 + 12 * i) + float(jitter[i, 0])
+        y0 = float(40 + (i * 37) % 520) + float(jitter[i, 1])
+        r = 2 + i % 5
         sky += 400 * np.exp(-((x - x0) ** 2 + (y - y0) ** 2) / (2 * r**2))
     # Add one source too small for a stamp in the next tile along.
     sky += 30 * np.exp(-((x - 600) ** 2 + (y - 250) ** 2) / (2 * 1.5**2))

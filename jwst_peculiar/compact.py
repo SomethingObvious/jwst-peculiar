@@ -531,7 +531,7 @@ def on_line(t: pd.DataFrame, bands: dict[str, Band], batch: int = 200) -> Bools:
 def _evenness(pts: Floats, sig: Floats) -> float:
     # Return how many arcsec the peak nearest the centre and two like peaks sit
     # off an evenly spaced row.
-    r = np.hypot(*pts.T)
+    r = np.asarray(np.hypot(*pts.T), dtype=float)
     if not len(r) or r.min() > ROW_SAME:
         return np.inf
     c = int(np.argmin(r))
@@ -860,7 +860,7 @@ def _score_features(
                 for seed in range(FITS)
             ]
             score[ok] = np.mean(fits_, axis=0)
-        return score
+        return np.asarray(score, dtype=float)
     ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
     score = np.where(ok, 0.0, -np.inf)
     rx = ref_xy[0] if ref_xy is not None else x
@@ -868,7 +868,7 @@ def _score_features(
     if ok.any() and rok.sum() > 1:
         fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
         score[ok] = np.mean(fits_, axis=0)
-    return score
+    return np.asarray(score, dtype=float)
 
 
 def ranked(

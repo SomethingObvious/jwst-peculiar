@@ -89,6 +89,33 @@
         "--hf-repo",
         "hoyporti/jwst-tierb-ckpts-36-njy-29k"
       ]
+    },
+    {
+      "id": "stage1_vit_l_plus_36_njy_29000_s43",
+      "requires_gpu": true,
+      "min_vram_gb": 20,
+      "cmd": [
+        "-m",
+        "jwst_peculiar.tierb.cloud",
+        "train",
+        "--preset",
+        "vit_l_plus_36",
+        "--seed",
+        "43",
+        "--max-steps",
+        "29000",
+        "--batch-size",
+        "8",
+        "--grad-accum-steps",
+        "8",
+        "--grad-checkpointing",
+        "--work-dir",
+        "/content/tierb_stage1_36_njy_29k_s43",
+        "--hf-shard-repo",
+        "hoyporti/jwst-tierb-shards",
+        "--hf-repo",
+        "hoyporti/jwst-tierb-ckpts-36-njy-29k-s43"
+      ]
     }
   ]
 }

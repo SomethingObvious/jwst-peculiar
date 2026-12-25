@@ -1,6 +1,6 @@
 # Tier B Multi-Engine Anomaly Discovery Modules
 
-`jwst_peculiar.tierb` implements a physics-calibrated multi-engine architecture for JWST anomaly discovery. It is built for hosted Google Colab BF16 training (`vit_l_plus_36` and `jwst_vit_1b`) and local GPU inference. Tier B has not yet completed a scored test like those in [results.md](results.md).
+`jwst_peculiar.tierb` implements the multi-engine Tier B pipeline for JWST anomaly discovery. It is built for hosted Google Colab BF16 training (`vit_l_plus_36` and `jwst_vit_1b`) and local GPU inference. Tier B has not yet completed a scored test like those in [results.md](results.md).
 
 ## Architecture
 
@@ -24,7 +24,7 @@
    - `analytical_sed_bayes_factors` computing vectorised BIC/Laplace marginal Bayes factors for LRDs, 500 to 1300 K brown dwarfs, $z > 10$ dropouts, Balmer breaks, `[O III]`, and He II 1640 photometric excess with exact $1/\Delta\lambda$ line-excess KKT fits.
 
 4. **Engine 3: Host Subtraction, Heteroscedastic U-Net, and Pre-Whitened 3C Maps (`jwst_peculiar.tierb.residuals`)**
-   - `azimuthal_host_subtract`, an $O(C H W)$ radial-median host estimator with inner-core extrapolation that preserves nuclear transients.
+   - `azimuthal_host_subtract`, an $O(C H W)$ radial-median host estimator with inner-core extrapolation that partly preserves short-wavelength (e.g. F115W) nuclear transients.
    - `HeteroscedasticResidualUNet`, a 4-stage ConvNeXt-U-Net (`het_35m`, ~21.0M parameters) trained with 2-pixel PSF-guarded checkerboard masking in canonical `nJy`.
    - `whitened_localization_maps` providing Fourier-domain pre-whitened matched filters for point transients (`s_pt`) and 8-angle Einstein arcs (`s_arc`), Cholesky inter-angle null calibration, Bartlett finite-box Satterthwaite `z_chi2`, and studentised log-linear chromatic excess (`s_chrom`).
 
@@ -35,11 +35,37 @@
 
 ## Hosted Colab and Laptop Runners
 
-- **Stage 0 Smoke Gates:** [tierb_stage0_smoke.ipynb](../colab/tierb/tierb_stage0_smoke.ipynb) or `python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 0.2,0.3,0.4,0.5`.
-- **Stage 0 DJA v7 / Local Mosaic Harvester (CPU High-RAM):** [tierb_stage0_harvest.ipynb](../colab/tierb/tierb_stage0_harvest.ipynb) or `python -m jwst_peculiar.tierb.harvest --out-dir /content/drive/MyDrive/jwst_tierb_shards --max-fields 8` (prints `train_objects` and `val_objects`; pass `--max-sources-per-field 0` to keep all sources; for shards inside the four Tier B holdout cones, namely PRIMER-COSMOS, Abell 2744, Sunrise, and SMACS 0723, which were previously examined by Tier A, run with `--blind --fields primer-cosmos-east,primer-cosmos-west --max-sources-per-field 0` to write `blind_manifest.json`). For local mosaics (such as MINERVA), pass `--local-dir <dir> --local-field <name> --blind-all --max-sources-per-field 0` (optionally with `--coords <table.csv|.fits>`). When using `--hf-shard-repo` instead of Drive, upload the `.tar` shards and a `shard_manifest.json` whose URLs point to their `https://huggingface.co/datasets/...` paths (`HF_TOKEN` needs write access to the target repo).
-- **Stage 1 Training (L4/A100/H100):** [tierb_stage1_train.ipynb](../colab/tierb/tierb_stage1_train.ipynb) or `python -m jwst_peculiar.tierb.cloud train --preset vit_l_plus_36 --max-steps 29000 --batch-size 8 --grad-accum-steps 8 --grad-checkpointing --work-dir /content/tierb_run --sync-dir /content/drive/MyDrive/jwst_tierb_ckpts_vit_l_plus_36_njy_29000 --shard-manifest /content/drive/MyDrive/jwst_tierb_shards/shard_manifest.json` (pass the final `--max-steps` from step 0 so the 11-hour wall stop resumes along one cosine LR schedule; train a second independent seed with `--seed 43` in a separate `--work-dir` and `--sync-dir` for the two-backbone laptop ensemble). Start canonical `nJy` training in a fresh `--work-dir`, `--sync-dir`, and `--hf-repo`; to resume a legacy `MJy/sr` checkpoint in the Stage 1 notebook, set `TIERB_GIT_REF=legacy-mjysr-fcb7962`, `TIERB_SYNC_DIR=/content/drive/MyDrive/jwst_tierb_ckpts` (and `TIERB_HF_REPO` if backed up to HF), and match `TIERB_PRESET`, `TIERB_MAX_STEPS`, `TIERB_SEED`, `TIERB_BATCH_SIZE`, `TIERB_GRAD_ACCUM`, and `TIERB_BAND_DROP_PROB` to the original run (the legacy tag's autopilot syncs `main`, so use the Stage 1 notebook for pinned legacy resumes).
-- **Engine 2 Spectral Alignment (optional, user-supplied NIRSpec archive):** `python -m jwst_peculiar.tierb.stage_e2 --backbone-preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <img_manifest> --nirspec-manifest <nirspec_manifest> --work-dir <dir>` (where `<nirspec_manifest>` is a JSON object `{"train": ["file:///...tar", "https://..."]}` pointing to `.tar` shards of NIRSpec `.npz` spectra containing `lam_um`, `flux`, `ivar`, `res_r`, `ra_deg`, `dec_deg`, `sn50`, `z_spec`, `grade`, and `spec_id`).
-- **Engine 3 Residual U-Net:** `python -m jwst_peculiar.tierb.stage_e34 engine3 --img-manifest <ref_manifest> --work-dir <e3_dir> --steps 10000 --seed 42` (exports `het_35m_bf16.safetensors` with `flux_unit=nJy` metadata).
-- **Engine 4 Holdout Scoring:** `python -m jwst_peculiar.tierb.stage_e34 engine4_blind --preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <ref_manifest> --blind-manifest <blind_manifest> --work-dir <dir>` (optionally pass `--e2-ckpt <e2_ckpt> --nirspec-gallery <gallery.npz>` to report `ax3`; the combined ranking excludes `ax3` so scores do not depend on NIRSpec coverage).
-- **Opening a Single-Seed Run in the Viewer:** `python -m jwst_peculiar.tierb.view_run --work-dir <dir> --blind-manifest <blind_manifest> --out <view_dir>` (reads `blind_scores.npz` and `blind_discovery_report.json` from `engine4_blind` or a laptop ensemble's `score_s0`/`score_s1` sub-run; optionally pass `--redshifts <z.csv>` with `ra`, `dec`, and `z_phot`), then `jwst-peculiar view <view_dir>/view.yaml`.
-- **Local Laptop Deployment (`jwst_peculiar.tierb.deploy_laptop`):** Isolated three-pass inference (`pass1_backbone`, `pass3_residuals_3c`, `pass4b_manifold_triage`) capping PyTorch VRAM at 6.0 GB on 8 GB RTX 4070-class laptop GPUs. Place `ensemble.json` in `--work-dir` with `backbones` (two distinct BF16 safetensors paths), `unets` (one or more distinct `het_35m` BF16 safetensors paths carrying `flux_unit=nJy` metadata), local `ref` and `blind` manifest files (rewriting any Colab `file:///content/...` shard entries to local `file:///...` URIs, such as `file:///C:/...` on Windows), and optionally `"strict_blind": true` to abort if any reference row lies within 60 arcsec of the blind sky. Then run `python -m jwst_peculiar.tierb.deploy_laptop --work-dir <work_dir> --n-objects <blind_count>` (using `train_objects` from `harvest --blind`; `--chunk-size 0` runs in one global pass).
+### Stage 0 Smoke Gates
+
+Run [tierb_stage0_smoke.ipynb](../colab/tierb/tierb_stage0_smoke.ipynb) or:
+
+```
+python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 0.2,0.3,0.4,0.5
+```
+
+### Stage 0 DJA v7 and Local Mosaic Harvester (CPU High-RAM)
+
+- Run [tierb_stage0_harvest.ipynb](../colab/tierb/tierb_stage0_harvest.ipynb) or `python -m jwst_peculiar.tierb.harvest --out-dir /content/drive/MyDrive/jwst_tierb_shards --max-fields 8`. It prints `train_objects` and `val_objects`. Pass `--max-sources-per-field 0` to keep all sources.
+- For the four Tier B holdout cones (PRIMER-COSMOS, Abell 2744, Sunrise, and SMACS 0723, previously examined by Tier A), harvest each cone with `--blind` and its field names to write `blind_manifest.json`. For PRIMER-COSMOS, pass `--blind --fields primer-cosmos-east,primer-cosmos-west --max-sources-per-field 0`.
+- For local mosaics (such as MINERVA), pass `--local-dir <dir> --local-field <name> --blind-all --max-sources-per-field 0` with `--coords <table.csv|.fits>` (required to include faint or MIRI-only catalogue detections). A 200k-source, 16-band survey uses roughly 60 GiB of shards plus similar temporary space, so harvest one field per command.
+- Note that DJA v7 training shards include UDS, EGS, and GOODS-N outside the four holdout cones, so MINERVA scores on overlapping fields are not blind to the Engine 1 backbone.
+- When using `--hf-shard-repo` (or `TIERB_HF_SHARD_REPO` in the Stage 1 notebook) instead of Drive, upload the `.tar` shards and a `shard_manifest.json` pointing to `https://huggingface.co/datasets/...`. `HF_TOKEN` needs write access. Set `HF_TOKEN_EXT` and `HF_TOKEN_EXT_USER` as environment variables when reading or writing a second Hugging Face account (Colab Secrets only loads `HF_TOKEN` automatically).
+
+### Stage 1 Training (L4, A100, or H100)
+
+- Run [tierb_stage1_train.ipynb](../colab/tierb/tierb_stage1_train.ipynb) (auto-enables `--grad-checkpointing` below 70 GiB VRAM) or:
+  `python -m jwst_peculiar.tierb.cloud train --preset vit_l_plus_36 --max-steps 29000 --batch-size 8 --grad-accum-steps 8 --grad-checkpointing --work-dir /content/tierb_run --sync-dir /content/drive/MyDrive/jwst_tierb_ckpts_vit_l_plus_36_njy_29000 --shard-manifest /content/drive/MyDrive/jwst_tierb_shards/shard_manifest.json`
+- Pass the final `--max-steps` from step 0 so the 11-hour wall stop resumes along one cosine LR schedule.
+- Train a second independent seed with `--seed 43` in a separate `--work-dir`, `--sync-dir`, and `--hf-repo` for the two-backbone laptop ensemble.
+- Start canonical `nJy` training in fresh directories and repos. To resume a legacy `MJy/sr` checkpoint in the Stage 1 notebook, set `TIERB_GIT_REF=legacy-mjysr-fcb7962`, `TIERB_SYNC_DIR=/content/drive/MyDrive/jwst_tierb_ckpts` (plus `TIERB_HF_REPO` if backed up to HF), and match `TIERB_PRESET`, `TIERB_MAX_STEPS`, `TIERB_SEED`, `TIERB_BATCH_SIZE`, `TIERB_GRAD_ACCUM`, and `TIERB_BAND_DROP_PROB` to the original run. The legacy tag's autopilot syncs `main`, so use the Stage 1 notebook for pinned legacy resumes.
+
+### Engine 2, Engine 3, and Engine 4
+
+- **Engine 2 Spectral Alignment (optional, user-supplied NIRSpec archive):** `python -m jwst_peculiar.tierb.stage_e2 --backbone-preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <img_manifest> --nirspec-manifest <nirspec_manifest> --work-dir <dir>` (where `<nirspec_manifest>` is `{"train": ["file:///...tar", "https://..."]}` of `.npz` spectra containing `lam_um`, `flux`, `ivar`, `res_r`, `ra_deg`, `dec_deg`, `sn50`, `z_spec`, `grade`, and `spec_id`).
+- **Engine 3 Residual U-Net:** `python -m jwst_peculiar.tierb.stage_e34 engine3 --img-manifest <ref_manifest> --work-dir <e3_dir> --steps 10000 --seed 42`. It exports `het_35m_bf16.safetensors` for seed 42 or `het_35m_s43_bf16.safetensors` for `--seed 43`, with `flux_unit=nJy` metadata. Multi-U-Net ensembles require distinct seeds.
+- **Engine 4 Holdout Scoring:** `python -m jwst_peculiar.tierb.stage_e34 engine4_blind --preset vit_l_plus_36 --backbone-ckpt <ckpt> --img-manifest <ref_manifest> --blind-manifest <blind_manifest> --work-dir <dir>`. Pass `--drop-ref-overlap` when reference and target surveys share sky (such as MINERVA), `--gold-catalog <gold.json>` to report known-target recovery, and optionally `--e2-ckpt <e2_ckpt> --nirspec-gallery <gallery.npz>` for `ax3` (excluded from the combined ranking).
+
+### Opening Runs in the Viewer and Local Laptop Deployment
+
+- **Viewer:** `python -m jwst_peculiar.tierb.view_run --work-dir <dir> --blind-manifest <blind_manifest> --out <view_dir>`, then `jwst-peculiar view <view_dir>/view.yaml`. It opens `ensemble_scores.npz` and `ensemble_queue.csv` automatically when present, or single-seed `blind_scores.npz` and `blind_discovery_report.json`. Pass `--redshifts <z.csv>` (with `ra`, `dec`, and `z_phot`) to attach photometric redshifts.
+- **Local Laptop Deployment (`jwst_peculiar.tierb.deploy_laptop`):** Isolated three-pass inference (`pass1_backbone`, `pass3_residuals_3c`, `pass4b_manifold_triage`) capping PyTorch VRAM at 6.0 GB on 8 GB RTX 4070-class laptop GPUs. Place `ensemble.json` in `--work-dir` with `backbones` (two distinct BF16 safetensors paths), `unets` (one or more distinct-seed `het_35m` BF16 safetensors paths with `flux_unit=nJy` metadata), local `ref` and `blind` manifest files (rewriting any Colab `file:///content/...` entries to local URIs such as `file:///C:/...` on Windows), and optional `preset`, `max_ref`, and `"strict_blind": true` (aborts if any reference row lies within 60 arcsec of blind sky). Then run `python -m jwst_peculiar.tierb.deploy_laptop --work-dir <work_dir> --n-objects <blind_count>`, using `train_objects` from `harvest --blind` (`--chunk-size 0` runs in one global pass).

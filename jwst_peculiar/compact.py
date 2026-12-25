@@ -863,10 +863,10 @@ def _score_features(
     use_xd: bool = False,
 ) -> Floats:
     if use_xd:
-        ok = np.isfinite(x).any(axis=1)
+        ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
         score = np.where(ok, 0.0, -np.inf)
         rx, rxe = ref_xy if ref_xy is not None else (x, xe)
-        rok = np.isfinite(rx).any(axis=1)
+        rok = np.isfinite(rx).all(axis=1) & np.isfinite(rxe).all(axis=1)
         if ok.any() and rok.sum() > 1:
             n_comp = min(COMPONENTS, max(1, int(rok.sum()) // 10))
             fits_ = [
@@ -914,8 +914,19 @@ def ranked(
     )
 
 
-def _known_ids(out: Path) -> set[str]:
-    return {k for k, v in read_verdicts(out).items() if v.get("verdict") == "known"}
+def _known_ids(out: Path, t: pd.DataFrame | None = None) -> set[str]:
+    ids = {k for k, v in read_verdicts(out).items() if v.get("verdict") == "known"}
+    if not ids or t is None or t.empty:
+        return ids
+    known = t["id"].isin(ids).to_numpy(copy=True)
+    if not known.any():
+        return ids
+    sky = Sky(t if "half" in t else t.assign(half=CUTOUT / 2))
+    hits = [
+        j for i in np.flatnonzero(known) for j in sky.near(int(i), radius=CUTOUT / 2)
+    ]
+    known[hits] = True
+    return ids | set(t.loc[known, "id"])
 
 
 def _lane_frame(
@@ -956,7 +967,7 @@ def _prepare_lanes(
     s = cfg.settings
     ref_pool = ref if ref is not None and len(ref) > 1 else t.loc[~s.flagged(t)]
     ref_xy = features(ref_pool, s=s) if len(ref_pool) > 1 else None
-    known = _known_ids(cfg.out)
+    known = _known_ids(cfg.out, t)
     frames: dict[str, tuple[pd.DataFrame, int]] = {}
     tile_blocks: list[npt.NDArray[np.uint8]] = []
     for lane in SOFT_LANES:
@@ -1119,7 +1130,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     t = load(cfg)
     ref = _load_reference(a.reference)
     pool = ranked(t, len(t), s=cfg.settings, ref=ref, use_xd=a.xd)
-    pool = pool.loc[~pool["id"].isin(_known_ids(cfg.out))].reset_index(drop=True)
+    known = _known_ids(cfg.out, t)
+    pool = pool.loc[~pool["id"].isin(known)].reset_index(drop=True)
     if models:
         top, tiles = _screen_artefacts(cfg, pool, models=models, n=a.n)
     else:

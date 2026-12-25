@@ -324,15 +324,16 @@ def ipsw_siglip_loss(
         if isinstance(bias, torch.Tensor)
         else torch.tensor(bias, device=z_img.device, dtype=torch.float32)
     )
-    scale = torch.exp(lt.clamp(max=math.log(100.0)))
-    logits = scale * (z_img.float() @ z_spec.float().T) + b_val
-    bsz = z_img.shape[0]
-    labels = 2.0 * torch.eye(bsz, device=z_img.device, dtype=torch.float32) - 1.0
-    row_loss = (-F.logsigmoid(labels * logits)).sum(dim=1)
-    if sample_weights is None:
-        return row_loss.mean()
-    w = sample_weights.to(device=z_img.device, dtype=torch.float32).clamp(min=0.0)
-    return (w * row_loss).sum() / w.sum().clamp(min=1e-6)
+    with torch.amp.autocast(device_type=z_img.device.type, enabled=False):
+        scale = torch.exp(lt.clamp(max=math.log(100.0)))
+        logits = scale * (z_img.float() @ z_spec.float().T) + b_val
+        bsz = z_img.shape[0]
+        labels = 2.0 * torch.eye(bsz, device=z_img.device, dtype=torch.float32) - 1.0
+        row_loss = (-F.logsigmoid(labels * logits)).sum(dim=1)
+        if sample_weights is None:
+            return row_loss.mean()
+        w = sample_weights.to(device=z_img.device, dtype=torch.float32).clamp(min=0.0)
+        return (w * row_loss).sum() / w.sum().clamp(min=1e-6)
 
 
 def _retrieve_chunk(
@@ -426,11 +427,13 @@ def _brown_dwarf_template(lam_um: Floats, teff_k: float, heating: float) -> Floa
 
 def _lrd_vshape_template(lam_um: Floats, z: float) -> Floats:
     rest = lam_um / (1.0 + z)
-    return np.where(
+    vshape = np.where(
         rest < BALMER_BREAK_REST_UM,
         (rest / BALMER_BREAK_REST_UM) ** (-0.3),
         (rest / BALMER_BREAK_REST_UM) ** 2.2,
     )
+    # Apply the IGM Lyman-alpha break so z >= 7 LRDs are not penalised in F090W.
+    return np.where(lam_um < LYA_1216_REST_UM * (1.0 + z), 1e-3, vshape)
 
 
 def _dropout_template(lam_um: Floats, z: float) -> Floats:
@@ -581,8 +584,22 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         ]
     )
     heii_cont, heii_line, heii_null = _heii_coupled_templates(lam, dlam, null_cont)
+    # Keep Lyman-alpha-absorbed continua (z = 5..10) in a separate bank so taking
+    # max(smooth, lya) avoids diluting smooth-galaxy priors by filter-set size.
+    lya_masks: dict[bytes, Floats] = {}
+    for zf in np.linspace(5.0, 10.0, 41).tolist():
+        blue = lam < LYA_1216_REST_UM * (1.0 + zf)
+        if bool(np.any(blue)) and bool(np.any(~blue)):
+            cm = np.where(blue, 1e-3, 1.0)
+            lya_masks.setdefault(cm.tobytes(), cm)
+    null_lya = (
+        np.vstack([null_cont * cm[None, :] for cm in lya_masks.values()])
+        if lya_masks
+        else np.empty((0, len(lam)), dtype=np.float64)
+    )
     return {
         "null": null_cont,
+        "null_lya": null_lya,
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff, heating)
             for t_eff in BD_TEFF_GRID_K
@@ -765,11 +782,12 @@ def _line_log_bf(
 ) -> Floats:
     if len(bank[key]) == 0:
         return np.full(len(ctx.y2), np.nan, dtype=np.float64)
-    return _safe_log_bf(
-        _two_param_line_log_evidence(ctx, bank["null"], bank[key]),
-        z_null,
-        eligible,
-    )
+    z_alt = _two_param_line_log_evidence(ctx, bank["null"], bank[key])
+    if len(bank["null_lya"]) > 0:
+        z_alt = np.maximum(
+            z_alt, _two_param_line_log_evidence(ctx, bank["null_lya"], bank[key])
+        )
+    return _safe_log_bf(z_alt, z_null, eligible)
 
 
 def _break_bf(
@@ -788,7 +806,12 @@ def _score_sed_chunk(
     f_chunk: Floats, e_chunk: Floats, bank: dict[str, Floats]
 ) -> dict[str, Floats]:
     ctx, eligible = _build_sed_chunk_ctx(f_chunk, e_chunk)
-    z_null = _one_param_log_evidence(ctx, bank["null"])
+    z_null_smooth = _one_param_log_evidence(ctx, bank["null"])
+    z_null = (
+        np.maximum(z_null_smooth, _one_param_log_evidence(ctx, bank["null_lya"]))
+        if len(bank["null_lya"]) > 0
+        else z_null_smooth
+    )
     z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
     z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
     has_lrd = len(bank["lrd"]) > 0
@@ -798,7 +821,7 @@ def _score_sed_chunk(
         "lrd_vs_bd": _break_bf(z_lrd, z_bd, eligible=eligible, has_templates=has_lrd),
         "dropout_z10": _break_bf(
             _one_param_log_evidence(ctx, bank["dropout_z10"]),
-            z_null,
+            z_null_smooth,
             eligible=eligible,
             has_templates=len(bank["dropout_z10"]) > 0,
         ),

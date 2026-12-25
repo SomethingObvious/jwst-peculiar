@@ -86,9 +86,7 @@ export function writeJson(key: string, value: unknown): boolean {
 
 export function removeKey(key: string): void {
   try {
-    if (typeof localStorage.removeItem === 'function') {
-      localStorage.removeItem(key);
-    }
+    localStorage.removeItem(key);
   } catch {
     // Storage may be unavailable in restricted contexts.
   }
@@ -96,12 +94,6 @@ export function removeKey(key: string): void {
 
 export function storageKeys(): string[] {
   try {
-    if (
-      typeof localStorage.length !== 'number' ||
-      typeof localStorage.key !== 'function'
-    ) {
-      return [];
-    }
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);

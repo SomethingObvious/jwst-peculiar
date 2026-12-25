@@ -18,6 +18,7 @@ from jwst_peculiar.config import (
     COMPACT_VERSION,
     REDO_MARKER,
     Config,
+    SkyWcs,
     band_wavelength,
     is_medium_band,
     is_miri,
@@ -848,7 +849,7 @@ def test_wave_m12_vshape_and_xd_scoring() -> None:
         {f"f_{b}_10": [float(f_pow[i])] for i, b in enumerate(bands)}
         | {f"e_{b}_10": [1.0] for b in bands}
     )
-    assert float(axes.sed_invariants(df, bands)["sed_vshape"].iloc[0]) == 0.0
+    assert np.isnan(axes.sed_invariants(df, bands)["sed_vshape"].iloc[0])
 
     # MEDIUM #7: XD-GMM scoring must not reward huge measurement errors at a mode mean.
     sc = axes.score_xd_gmm(
@@ -998,3 +999,125 @@ def test_wave_m13_miri_anchor_excluded() -> None:
         flux, err, waves=waves, names=("f444w", "f460m", "f560w")
     )
     assert float(mb_exc[0]) == 0.0
+
+
+def test_wave_m28_chi2_resampling_and_miri_grid() -> None:
+    """Verify Audit S M1 fine-band chi2 RMS and M2 native-grid MIRI detection."""
+
+    def _wcs(scale_arcsec: float, crpix: float = 1.0) -> SkyWcs:
+        w = WCS(naxis=2)
+        w.wcs.crpix = [crpix, crpix]
+        w.wcs.crval = [150.0, 2.0]
+        w.wcs.cdelt = [-scale_arcsec / 3600.0, scale_arcsec / 3600.0]
+        w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        return w
+
+    rng = np.random.default_rng(28)
+    # Offset crpix=1.5 so bilinear resampling averages 4 fine pixels per ref pixel.
+    fine = rng.normal(0.0, 1.0, (256, 256)).astype(np.float32)
+    ref_d = rng.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+    b_fine = Band(fine, fine, np.ones_like(fine), _wcs(0.02, crpix=1.5), 0.02, None)
+    b_ref = Band(ref_d, ref_d, np.ones_like(ref_d), _wcs(0.04), 0.04, None)
+    aligned, rms = vars(cut)["_align_to_ref"](b_fine, b_ref)
+    assert float(np.nanstd((aligned / rms)[4:-4, 4:-4])) > 0.85
+
+    # One NIRCam source + one compact 2x2 S/N~10 MIRI-only source on 110 mas grid,
+    # zero noise detections, and every returned label exists in segmap.
+    ref_s = ref_d.copy()
+    ref_s[60:68, 60:68] += 12.0
+    miri_d = rng.normal(0.0, 1.0, (48, 48)).astype(np.float32)
+    miri_d[12:14, 12:14] += 5.0
+    cat, seg = detect_chi2(
+        {
+            "f444w": Band(ref_s, ref_s, np.ones_like(ref_s), _wcs(0.04), 0.04, None),
+            "f770w": Band(miri_d, miri_d, np.ones_like(miri_d), _wcs(0.11), 0.11, None),
+            # Uncovered 1x1 coarser MIRI band must not hide f770w detections.
+            "f1800w": Band(
+                np.full((1, 1), np.nan, np.float32),
+                np.full((1, 1), np.nan, np.float32),
+                np.ones((1, 1), np.float32),
+                _wcs(0.12),
+                0.12,
+                None,
+            ),
+        },
+        "f444w",
+    )
+    assert len(cat) == 2
+    assert set(cat["label"].astype(int)).issubset(set(np.unique(seg).tolist()))
+
+
+def test_wave_m28_union_miri_rejects_overlap() -> None:
+    """Reject MIRI ring/blend segments whose footprint overlaps a base segment."""
+    w = WCS(naxis=2)
+    w.wcs.crpix = [1.0, 1.0]
+    w.wcs.crval = [150.0, 2.0]
+    w.wcs.cdelt = [-0.04 / 3600.0, 0.04 / 3600.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    zeros = np.zeros((16, 16), np.float32)
+    b_ref = Band(zeros, zeros, np.ones_like(zeros), w, 0.04, None)
+    base_map = np.zeros((16, 16), np.int32)
+    base_map[4:12, 4:12] = 1
+    base_map[7:9, 7:9] = 0
+    b_xy = w.all_pix2world(5.0, 5.0, 0)
+    e_xy = w.all_pix2world(7.5, 7.5, 0)
+    base_t = pd.DataFrame({
+        "label": [1],
+        "parent": [1],
+        "sn": [20.0],
+        "ra": [float(b_xy[0])],
+        "dec": [float(b_xy[1])],
+    })
+    extra_t = pd.DataFrame({
+        "label": [1],
+        "parent": [1],
+        "sn": [25.0],
+        "ra": [float(e_xy[0])],
+        "dec": [float(e_xy[1])],
+    })
+    union = vars(cut)["_union_miri"]
+    shifted = np.pad(base_map[1:, :], ((0, 1), (0, 0)))
+    assert len(union((base_t, base_map), (extra_t, shifted), b_ref)[0]) == 1
+    # Sub-threshold base noise must not suppress a bright overlapping MIRI source,
+    # while a fully covered ring still drops cleanly via the post-mask orphan guard.
+    faint_t = base_t.assign(sn=[3.0])
+    assert len(union((faint_t, base_map), (extra_t, shifted), b_ref)[0]) == 2
+    assert len(union((faint_t, base_map), (extra_t, base_map.copy()), b_ref)[0]) == 1
+    # A solid faint base segment directly under a bright MIRI centre is replaced.
+    base_map[7:9, 7:9] = 1
+    assert union((faint_t, base_map), (extra_t, base_map.copy()), b_ref)[0][
+        "sn"
+    ].tolist() == [25.0]
+
+
+def test_wave_m28_known_siblings_and_sed_impute(tmp_path: Path) -> None:
+    """Verify Audit S M3 known sibling masking and M4 partial-band SED imputation."""
+    from jwst_peculiar import rank
+    from jwst_peculiar.verdicts import save_verdict
+
+    save_verdict(tmp_path, "a:1", "known")
+    t = pd.DataFrame({
+        "id": ["a:1", "b:7", "a:2", "big:9"],
+        "field": ["a", "b", "a", "big"],
+        "ra": [150.0, 150.0 + 0.1 / 3600.0, 150.02, 150.0 + 5.0 / 3600.0],
+        "dec": [2.0, 2.0, 2.0, 2.0],
+        "half": [1.2, 1.2, 1.2, 10.0],
+    })
+    cfg = Config(name="t", out=tmp_path, pattern="d/{field}_{band}.fits")
+    obj = rank.Objects(t, np.zeros((4, 2), np.float32))
+    # a:1 masks overlapping sibling b:7, but does not hide big:9 at 5" away.
+    assert rank.ranked(cfg, obj, np.array([10.0, 9.0, 5.0, 8.0]), n=4) == [3, 2]
+    assert vars(compact)["_known_ids"](tmp_path, t) == {"a:1", "b:7"}
+
+    sed = np.array([
+        [1.0, np.nan, np.nan],
+        [3.0, 5.0, np.nan],
+        [np.nan, np.nan, np.nan],
+        [9.0, 9.0, np.nan],
+    ])
+    out = vars(discover)["_impute_pool_sed"](sed, np.array([True, True, True, False]))
+    assert out is not None
+    assert out.shape == (4, 2)
+    assert float(out[0, 1]) == pytest.approx(5.0)
+    assert np.isnan(out[2]).all()
+    assert np.isnan(out[3]).all()

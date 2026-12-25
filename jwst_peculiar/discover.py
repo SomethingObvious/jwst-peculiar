@@ -176,6 +176,19 @@ def _optional_axes(
     return out
 
 
+def _impute_pool_sed(sed_feats: Floats, pool: npt.NDArray[np.bool_]) -> Floats | None:
+    """Drop all-NaN columns and fill partial-band NaNs with pool medians."""
+    sub = sed_feats[pool]
+    keep = np.any(np.isfinite(sub), axis=0)
+    if not np.any(keep):
+        return None
+    kept = sed_feats[:, keep]
+    has_any = np.any(np.isfinite(kept), axis=1)
+    med = np.nanmedian(sub[:, keep], axis=0)
+    filled = np.where(np.isfinite(kept), kept, med)
+    return np.asarray(np.where((pool & has_any)[:, None], filled, np.nan), dtype=float)
+
+
 def build_axes(
     cfg: Config,
     obj: Objects,
@@ -192,10 +205,11 @@ def build_axes(
         )
     sed_feats = _sed_features(cfg, obj.t)
     if sed_feats is not None and obj.e.shape[1] > 0:
-        clean_sed = np.where(pool[:, None], sed_feats, np.nan)
-        masked = np.where(pool, cross_modal_tension(obj.e, clean_sed), -np.inf)
-        if np.isfinite(masked).any():
-            raw["cross_modal"] = masked
+        clean_sed = _impute_pool_sed(sed_feats, pool)
+        if clean_sed is not None:
+            masked = np.where(pool, cross_modal_tension(obj.e, clean_sed), -np.inf)
+            if np.isfinite(masked).any():
+                raw["cross_modal"] = masked
     raw.update(_optional_axes(cfg, obj, pool))
     patch = _load_patch_ood(cfg, obj.t)
     if patch is not None:

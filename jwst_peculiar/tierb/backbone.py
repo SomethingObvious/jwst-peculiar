@@ -5,7 +5,7 @@ This module also implements the 3-term SSL losses.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import sys
 from typing import TYPE_CHECKING, Any, cast
@@ -60,49 +60,22 @@ class BackboneConfig:
     num_band_tokens: int = NUM_BAND_TOKENS
 
 
+_TINY_CFG = BackboneConfig(
+    depth=4,
+    embed_dim=64,
+    num_heads=4,
+    mlp_dim=192,
+    dec_depth=2,
+    dec_dim=64,
+    dec_heads=4,
+    readout_layers=(2, 3, 4),
+)
+
 BACKBONE_PRESETS: dict[str, BackboneConfig] = {
-    "tiny": BackboneConfig(
-        depth=4,
-        embed_dim=64,
-        num_heads=4,
-        mlp_dim=192,
-        dec_depth=2,
-        dec_dim=64,
-        dec_heads=4,
-        readout_layers=(2, 3, 4),
-    ),
-    "vit_l_plus": BackboneConfig(
-        depth=24,
-        embed_dim=1280,
-        num_heads=20,
-        mlp_dim=3584,
-        dec_depth=4,
-        dec_dim=384,
-        dec_heads=6,
-        readout_layers=(12, 18, 24),
-    ),
-    "tiny_36": BackboneConfig(
-        depth=4,
-        embed_dim=64,
-        num_heads=4,
-        mlp_dim=192,
-        dec_depth=2,
-        dec_dim=64,
-        dec_heads=4,
-        readout_layers=(2, 3, 4),
-        num_band_tokens=36,
-    ),
-    "vit_l_plus_36": BackboneConfig(
-        depth=24,
-        embed_dim=1280,
-        num_heads=20,
-        mlp_dim=3584,
-        dec_depth=4,
-        dec_dim=384,
-        dec_heads=6,
-        readout_layers=(12, 18, 24),
-        num_band_tokens=36,
-    ),
+    "tiny": _TINY_CFG,
+    "vit_l_plus": BackboneConfig(),
+    "tiny_36": replace(_TINY_CFG, num_band_tokens=36),
+    "vit_l_plus_36": BackboneConfig(num_band_tokens=36),
     "jwst_vit_1b": BackboneConfig(
         depth=36,
         embed_dim=1536,
@@ -507,10 +480,16 @@ class PixelReconstructionDecoder(nn.Module):
         if target_batch_idx is not None:
             stream_toks = stream_toks[target_batch_idx]
         meta = m_opt_band[:, None, :].expand(-1, NUM_SPATIAL_STREAM, -1)
-        patches = self.band_head(torch.cat([stream_toks, meta], dim=-1))
+        x = torch.cat([stream_toks, meta], dim=-1)
+        lin0 = cast("nn.Linear", self.band_head[0])
+        act = self.band_head[1]
+        lin1 = cast("nn.Linear", self.band_head[2])
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            h = act(F.linear(x.float(), lin0.weight.float(), lin0.bias.float()))
+            patches = F.linear(h, lin1.weight.float(), lin1.bias.float())
         p = self.patch_size
         grid = patches.view(-1, 8, 8, p, p).permute(0, 1, 3, 2, 4)
-        return cast("torch.Tensor", grid.reshape(-1, 8 * p, 8 * p))
+        return grid.reshape(-1, 8 * p, 8 * p)
 
     @override
     def forward(
@@ -815,34 +794,42 @@ def sigreg_loss(
     valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute Epps-Pulley isotropic Gaussianity regularisation (LeJEPA SIGReg)."""
-    zf = z.float()
-    if valid_mask is None and zf.shape[0] < MIN_SIGREG_BATCH:
-        return torch.zeros((), device=z.device, dtype=torch.float32)
-    if valid_mask is not None:
-        zf = torch.where(valid_mask.unsqueeze(-1), zf, 0.0)
-    dirs = torch.randn((zf.shape[-1], num_slices), device=z.device, dtype=torch.float32)
-    dirs = dirs / dirs.norm(dim=0, keepdim=True).clamp(min=1e-6)
-    t_grid, quad_w, target = _epps_pulley_quadrature(num_knots, z.device)
-    angles = (zf @ dirs)[:, :, None] * t_grid[None, None, :]
-    if valid_mask is None:
-        n_eff = torch.tensor(float(zf.shape[0]), device=z.device, dtype=torch.float32)
-        emp_re, emp_im = torch.cos(angles).mean(dim=0), torch.sin(angles).mean(dim=0)
-    else:
-        w = valid_mask.float()
-        n_eff = w.sum()
-        emp_re = (torch.cos(angles) * w[:, None, None]).sum(dim=0) / n_eff.clamp(
-            min=1.0
+    with torch.amp.autocast(device_type=z.device.type, enabled=False):
+        zf = z.float()
+        if valid_mask is None and zf.shape[0] < MIN_SIGREG_BATCH:
+            return torch.zeros((), device=z.device, dtype=torch.float32)
+        if valid_mask is not None:
+            zf = torch.where(valid_mask.unsqueeze(-1), zf, 0.0)
+        dirs = torch.randn(
+            (zf.shape[-1], num_slices), device=z.device, dtype=torch.float32
         )
-        emp_im = (torch.sin(angles) * w[:, None, None]).sum(dim=0) / n_eff.clamp(
-            min=1.0
+        dirs = dirs / dirs.norm(dim=0, keepdim=True).clamp(min=1e-6)
+        t_grid, quad_w, target = _epps_pulley_quadrature(num_knots, z.device)
+        angles = (zf @ dirs)[:, :, None] * t_grid[None, None, :]
+        if valid_mask is None:
+            n_eff = torch.tensor(
+                float(zf.shape[0]), device=z.device, dtype=torch.float32
+            )
+            emp_re, emp_im = (
+                torch.cos(angles).mean(dim=0),
+                torch.sin(angles).mean(dim=0),
+            )
+        else:
+            w = valid_mask.float()
+            n_eff = w.sum()
+            emp_re = (torch.cos(angles) * w[:, None, None]).sum(dim=0) / n_eff.clamp(
+                min=1.0
+            )
+            emp_im = (torch.sin(angles) * w[:, None, None]).sum(dim=0) / n_eff.clamp(
+                min=1.0
+            )
+        loss = (
+            n_eff
+            * ((target * ((emp_re - target) ** 2 + emp_im**2)) * quad_w[None, :])
+            .sum(dim=-1)
+            .mean()
         )
-    loss = (
-        n_eff
-        * ((target * ((emp_re - target) ** 2 + emp_im**2)) * quad_w[None, :])
-        .sum(dim=-1)
-        .mean()
-    )
-    return torch.where(n_eff >= MIN_SIGREG_BATCH, loss, torch.zeros_like(loss))
+        return torch.where(n_eff >= MIN_SIGREG_BATCH, loss, torch.zeros_like(loss))
 
 
 def _sample_visible_spatial_tokens(

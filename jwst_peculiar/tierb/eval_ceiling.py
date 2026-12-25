@@ -259,18 +259,22 @@ def _run_localized_sweep(
     return pts, float(kstest(null_arr, "norm").statistic)
 
 
-def _sed_auroc(
+def _sed_auroc(  # noqa: PLR0913 Negative/positive grids plus wavelength and key options.
     neg: Floats,
     pos: Floats,
     *,
     lam: Floats,
     dlam: Floats,
     key: str,
+    subtract_key: str | None = None,
 ) -> float:
     all_f = np.vstack([neg, pos])
-    bf = analytical_sed_bayes_factors(
+    res = analytical_sed_bayes_factors(
         all_f, np.ones_like(all_f), lam_um=lam, dlam_um=dlam
-    )[key]
+    )
+    bf = res[key]
+    if subtract_key is not None:
+        bf = bf - np.maximum(np.nan_to_num(res[subtract_key], nan=0.0), 0.0)
     labels = np.concatenate([np.zeros(len(neg)), np.ones(len(pos))])
     return float(np.asarray(roc_auc_score(labels, bf)).item())
 
@@ -320,6 +324,7 @@ def _offgrid_lrds(rng: np.random.Generator, lam: Floats, n_per: int) -> Floats:
         np.power(lam[None, :] / l_brk, b_uv),
         np.power(lam[None, :] / l_brk, b_opt),
     )
+    sed = np.where(lam[None, :] < 0.1216 * (1.0 + z_lrd), 1e-3, sed)
     scale = rng.uniform(4.5, 8.5, size=(n_per, 1))
     normed = sed / np.maximum(np.sqrt(np.mean(sed**2, axis=1, keepdims=True)), 1e-6)
     return np.asarray(scale * normed + rng.normal(0.0, 1.0, sed.shape), float)
@@ -371,8 +376,8 @@ def _offgrid_line_emitters(
     break_rng = np.random.default_rng(12345)
     for i in range(n_per):
         zf = float(z_em[i])
-        if lam_rest < 0.25:  # noqa: PLR2004 UV lines (He II 1640) sit redward of an IGM Ly-alpha break.
-            blue = lam < 0.1216 * (1.0 + zf)
+        blue = lam < 0.1216 * (1.0 + zf)
+        if bool(np.any(blue)):
             out[i, blue] = break_rng.normal(0.0, 1.0, int(np.sum(blue)))
         obs = lam_rest * (1.0 + zf)
         hit = np.abs(lam - obs) <= 0.5 * dlam
@@ -410,6 +415,9 @@ def _evaluate_sed_classes(
             bg, balm, lam=lam, dlam=dlam, key="balmer_break"
         ),
         "oiii_emitter_auroc": _sed_auroc(bg, oiii, lam=lam, dlam=dlam, key="oiii"),
+        "oiii_vs_balmer_auroc": _sed_auroc(
+            balm, oiii, lam=lam, dlam=dlam, key="oiii", subtract_key="balmer_break"
+        ),
         "pop3_heii_medband_auroc": _sed_auroc(
             m_bg, m_heii, lam=mlam, dlam=mdlam, key="pop3_heii"
         ),
@@ -517,7 +525,28 @@ def _evaluate_physics_invariants(rng: np.random.Generator) -> dict[str, float]:
         "spike_adjacent_pos_cos": pos_cos,
         "tied_evt_constant_max": float(np.max(evt_surprise(np.ones(200)))),
         "dpp_top1pct_order_ok": float(dpp_top == DPP_TOP_IDX),
+        "achromatic_star_chrom_max": _check_achromatic_chrom(rng),
     }
+
+
+def _check_achromatic_chrom(rng: np.random.Generator) -> float:
+    """Verify a bright off-centre achromatic star does not trigger s_chrom."""
+    fwhms = np.array([1.33, 2.20, 3.87], dtype=np.float64)
+    wht = np.ones((len(fwhms), STAMPS_SIZE, STAMPS_SIZE), dtype=np.float64)
+    sky = rng.normal(0.0, 1.0, wht.shape)
+    star = np.stack([_point_template(STAMPS_SIZE, (32.0, 42.0), f) for f in fwhms])
+    star *= (
+        150.0 / np.maximum(np.sqrt(np.sum(star**2, axis=(1, 2))), 1e-6)[:, None, None]
+    )
+    rk = np.zeros((9, 9), dtype=np.float64)
+    rk[4, 4] = 1.0
+    maps = whitened_localization_maps(
+        sky + star,
+        np.zeros_like(sky),
+        wht,
+        ctx=LocalizationContext(autocorr_9x9=rk, fwhm_px=fwhms),
+    )
+    return float(np.max(np.abs(maps["s_chrom"])))
 
 
 def _evaluate_zhulong_scores(

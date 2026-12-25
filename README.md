@@ -22,7 +22,7 @@ Python 3.11 or newer is required. On Windows, pip installs CPU-only PyTorch, so 
 
 ```
 jwst-peculiar init mosaics survey.yaml   # write a config from the mosaic file names
-jwst-peculiar run survey.yaml            # run check, cut, embed, rank, and compact
+jwst-peculiar run survey.yaml            # run check, cut, embed, rank, rank --colour, and compact
 jwst-peculiar view survey.yaml           # open rank.csv in a browser
 jwst-peculiar view survey.yaml --list compact.csv  # open the compact list
 jwst-peculiar label survey.yaml          # fit the classifier to your verdicts

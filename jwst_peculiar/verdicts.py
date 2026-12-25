@@ -7,10 +7,11 @@ import csv
 from datetime import UTC, datetime
 import os
 from pathlib import Path
-import threading
 import time
 from typing import TYPE_CHECKING, Any
 import uuid
+
+from jwst_peculiar.config import written
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -20,7 +21,8 @@ _FIELDS = ["key", "verdict", "star", "note", "updated"]
 _FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
 # A save takes milliseconds, so a lock this old was left by a viewer that died.
 STALE_LOCK = 10.0
-_REPLACE_TRIES = 10
+_READ_TRIES = 10
+TRUTHY = frozenset({"1", "1.0", "true", "yes"})
 csv.field_size_limit(1 << 20)
 
 
@@ -70,19 +72,6 @@ def _take(lock: Path) -> int:
             time.sleep(0.02)
 
 
-def _replace(src: Path, dst: Path) -> None:
-    # Windows can briefly refuse a rename while a reader or scanner has dst open.
-    for attempt in range(_REPLACE_TRIES):
-        try:
-            src.replace(dst)
-        except PermissionError:
-            if attempt == _REPLACE_TRIES - 1:
-                raise
-            time.sleep(0.02)
-        else:
-            return
-
-
 @contextmanager
 def _locked(run_dir: Path) -> Generator[None]:
     # Two viewers on one run each read, change, and write the whole file.
@@ -116,21 +105,21 @@ def read_verdicts(run_dir: Path) -> dict[str, dict[str, Any]]:
         return {}
     # A spreadsheet saving CSV as UTF-8 puts a byte order mark before the header,
     # and Windows can briefly refuse reads while another viewer replaces the file.
-    for attempt in range(_REPLACE_TRIES):
+    for attempt in range(_READ_TRIES):
         try:
             with path.open(newline="", encoding="utf-8-sig") as f:
                 return {
                     _csv_unescape(row["key"]): {
                         **{k: v for k, v in row.items() if k not in _FIELDS and k},
                         "verdict": row["verdict"] or None,
-                        "star": (row["star"] or "").strip().lower() in {"1", "true"},
+                        "star": (row["star"] or "").strip().lower() in TRUTHY,
                         "note": _csv_unescape(row["note"]),
                         "updated": row["updated"],
                     }
                     for row in csv.DictReader(f)
                 }
         except PermissionError:
-            if attempt == _REPLACE_TRIES - 1:
+            if attempt == _READ_TRIES - 1:
                 raise
             time.sleep(0.02)
     return {}
@@ -159,27 +148,23 @@ def save_verdict(
 
 def _write_verdict_rows(run_dir: Path, rows: dict[str, dict[str, Any]]) -> None:
     extra = dict.fromkeys(k for r in rows.values() for k in r if k not in _FIELDS)
-    tag = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
-    tmp = run_dir / f"verdicts.csv.{tag}.tmp"
-    try:
-        with tmp.open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=[*_FIELDS, *extra])
-            w.writeheader()
-            for k in sorted(rows):
-                r = rows[k]
-                w.writerow({
-                    **r,
-                    "key": _csv_safe(k),
-                    "verdict": r["verdict"] or "",
-                    "star": int(r["star"]),
-                    "note": _csv_safe(str(r["note"])),
-                })
-            f.flush()
-            os.fsync(f.fileno())
-        _replace(tmp, run_dir / "verdicts.csv")
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    with (
+        written(run_dir / "verdicts.csv") as tmp,
+        tmp.open("w", newline="", encoding="utf-8") as f,
+    ):
+        w = csv.DictWriter(f, fieldnames=[*_FIELDS, *extra])
+        w.writeheader()
+        for k in sorted(rows):
+            r = rows[k]
+            w.writerow({
+                **r,
+                "key": _csv_safe(k),
+                "verdict": r["verdict"] or "",
+                "star": int(r["star"]),
+                "note": _csv_safe(str(r["note"])),
+            })
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _save(

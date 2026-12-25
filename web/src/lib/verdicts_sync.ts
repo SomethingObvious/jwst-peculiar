@@ -89,6 +89,75 @@ export function writeLocalVerdicts(
   return writeJson(localKey, out);
 }
 
+export function applySnapshotToMap(
+  map: Map<string, VerdictRecord>,
+  all: Record<string, Incoming>,
+  isKept: (k: string) => boolean,
+  pruneMissing: boolean,
+): void {
+  for (const [k, v] of Object.entries(all)) {
+    if (!isKept(k)) {
+      map.set(k, toVerdictRecord(v));
+    }
+  }
+  if (pruneMissing) {
+    for (const k of [...map.keys()]) {
+      if (!(k in all) && !isKept(k)) {
+        map.delete(k);
+      }
+    }
+  }
+}
+
+export function mergeLocalIntoMap(
+  localKey: string,
+  map: Map<string, VerdictRecord>,
+  known: ReadonlySet<string>,
+  coords: ReadonlyMap<string, [number, number]>,
+  published: ReadonlyMap<string, string>,
+  unsaved: Set<string>,
+): SaveState {
+  let localCount = 0;
+  for (const [k, v] of readLocalVerdicts(localKey, coords)) {
+    if (unsaved.has(k)) {
+      if ((map.get(k)?.updated ?? '') >= v.updated) {
+        continue;
+      }
+      unsaved.delete(k);
+    }
+    // Older builds stored every published verdict alongside visitor edits using
+    // server stamps without milliseconds. Let local win outright only for
+    // millisecond browser stamps; compare older stamps against verdicts.json.
+    // ponytail: starring a published verdict still copies the full record locally;
+    // split into per-field overlays if published corrections must flow under stars.
+    const pub = published.get(k);
+    if (pub !== undefined && !/\.\d{3}Z$/u.test(v.updated) && pub >= v.updated) {
+      continue;
+    }
+    map.set(k, v);
+    if (v.verdict && known.has(k)) {
+      localCount++;
+    }
+  }
+  return { kind: 'local', count: localCount };
+}
+
+export function writeChangedLocal(
+  localKey: string,
+  changedKeys: Iterable<string>,
+  map: ReadonlyMap<string, VerdictRecord>,
+  coords: ReadonlyMap<string, [number, number]>,
+): boolean {
+  const entries: [string, VerdictRecord][] = [];
+  for (const k of changedKeys) {
+    const v = map.get(k);
+    if (v) {
+      entries.push([k, v]);
+    }
+  }
+  return writeLocalVerdicts(localKey, entries, coords);
+}
+
 export function formatOrphanNotice(
   orphaned: string[],
 ): { count: number; summary: string } | null {
@@ -296,14 +365,27 @@ export async function postVerdict(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
+    if (res.status === 400) {
+      const text = await res.text().catch(() => '');
+      try {
+        const body = JSON.parse(text) as { error?: unknown } | null;
+        if (body && typeof body.error === 'string' && body.error) {
+          return { refused: body.error };
+        }
+      } catch {
+        // Non-JSON 400 came from another app on this port, so retry instead of dropping.
+      }
+      throw new Error(text.trim().slice(0, 200) || 'the server answered 400');
+    }
     const why = await responseReason(res);
     if (res.status === 409) {
       return { conflict: why };
     }
-    if (res.status >= 500 || res.status === 408 || res.status === 429) {
-      throw new Error(why);
-    }
-    return { refused: why };
+    throw new Error(why);
   }
-  return (await res.json().catch(() => ({}))) as { saved?: string };
+  const data = (await res.json().catch(() => null)) as { saved?: unknown } | null;
+  if (!data || typeof data.saved !== 'string') {
+    throw new Error('Something else answered on this port');
+  }
+  return { saved: data.saved };
 }

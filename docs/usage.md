@@ -1,6 +1,6 @@
 # Usage
 
-Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs; see [discovery.md](discovery.md) for multi-axis EVT discovery (`discover`) and [tierb.md](tierb.md) for the Tier B multi-engine architecture. Setting `detect: chi2` in the config detects on an inverse-variance multi-band chi2 stack instead of a single filter.
+Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs; see [discovery.md](discovery.md) for multi-axis EVT discovery (`discover`) and [tierb.md](tierb.md) for the Tier B multi-engine architecture. Setting `detect: chi2` in the config detects on an inverse-variance multi-band NIRCam chi2 stack, unioned with native-grid detections from any MIRI bands.
 
 ## Config
 

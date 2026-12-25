@@ -253,7 +253,9 @@
     }
     try {
       const { taken, skipped } = verdicts.importText(await f.text());
-      const left = skipped ? ` Left out ${String(skipped)} not in this list.` : '';
+      const left = skipped
+        ? ` Skipped ${String(skipped)} ${skipped === 1 ? 'row that moved, is' : 'rows that moved, are'} not in this list, or had nothing to import.`
+        : '';
       importMsg = `Took ${String(taken)} ${taken === 1 ? 'object' : 'objects'} from ${f.name}.${left}`;
     } catch (err) {
       importMsg = `Couldn't read ${f.name}. ${err instanceof Error ? err.message : String(err)}`;

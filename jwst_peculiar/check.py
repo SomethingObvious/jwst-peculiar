@@ -83,10 +83,6 @@ def _short(path: Path, hdu: int | str) -> bool:
     return not path.name.lower().endswith(".gz") and path.stat().st_size < end
 
 
-def _weights_cached() -> bool:
-    return encoder_cached("nano")
-
-
 def _local_files(cfg: Config) -> list[str]:
     out = []
     for key in ("stars", "gaia", "artefacts", "label_model"):
@@ -168,7 +164,9 @@ def report(cfg: Config) -> list[str]:
     except RuntimeError as err:
         problems.append(str(err))
     state = (
-        "downloaded" if _weights_cached() else "not downloaded yet, embed fetches them"
+        "downloaded"
+        if encoder_cached("nano")
+        else "not downloaded yet, embed fetches them"
     )
     print(f"Zoobot weights {state}")
     try:
@@ -187,5 +185,6 @@ def main(cfg: Config, argv: list[str]) -> int:
     problems = report(cfg)
     for p in problems:
         print(f"problem: {p}")
-    print("ready" if not problems else f"{len(problems)} problems")
+    word = "problem" if len(problems) == 1 else "problems"
+    print("ready" if not problems else f"{len(problems)} {word}")
     return 1 if problems else 0

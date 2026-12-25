@@ -77,6 +77,7 @@ from jwst_peculiar.tierb.harmonize import (
     calibrate_sky_noise,
     canonical_surface_brightness,
     constrained_dedup,
+    identity_autocorr,
     pack_sanitized_pair,
     resample_affine_area,
     unpack_sanitized_pair,
@@ -777,6 +778,8 @@ def test_laptop_worker_output_writer_excludes_single_seed_artefacts(
         "field": np.array(["f"] * 3, dtype=np.str_),
         "combined": np.array([5.0, 1.0, 2.0]),
         "ood": np.array([0.1, 99.0, 3.0]),
+        "rho_art": np.zeros(3, dtype=np.float64),
+        "z": np.ones((2, 7, 3), dtype=np.float32),
         "quarantine": flags.all(axis=0),
         "quarantine_seeds": flags,
     }
@@ -2416,6 +2419,7 @@ def test_ceiling_gate_enforces_detectability() -> None:
         ("physics_invariants", "sae_art_rho_med", 0.1),
         ("physics_invariants", "sae_clean_rho_med", 0.9),
         ("physics_invariants", "dpp_top1pct_order_ok", 0.0),
+        ("physics_invariants", "achromatic_star_chrom_max", 6.0),
         ("manifold_and_zhulong", "zhulong_tension_rank", 9.0),
         ("manifold_and_zhulong", "unseen_ood_margin", -1.0),
     ):
@@ -2547,11 +2551,11 @@ def test_hub_token_not_redirected_and_scheme_checked(
     monkeypatch.setenv("HF_TOKEN", "secret")
     monkeypatch.setattr(cloud_mod, "_fetch_once", _record)
     url = "https://huggingface.co/datasets/u/r/resolve/main/a.tar"
-    vars(cloud_mod)["_download_direct"](url, tmp_path / "a.tar")
+    cloud_mod.download_file(url, tmp_path / "a.tar")
     assert seen[0].get_header("Authorization") == "Bearer secret"
     assert "Authorization" not in seen[0].headers
     with pytest.raises(ValueError, match="Unsupported"):
-        vars(cloud_mod)["_download_direct"]("ftp://example.com/a.tar", tmp_path / "b")
+        cloud_mod.download_file("ftp://example.com/a.tar", tmp_path / "b")
 
 
 @pytest.mark.parametrize("order", [("field", "gold"), ("gold", "field")])
@@ -3000,7 +3004,7 @@ def test_measure_manifest_autocorr_fetches_missing_stream_from_extra_shard(
     assert rk.shape == (2, 9, 9)
     assert alpha.shape == (2,)
     # LW stream was measured from f1_train_0001 (not the exact identity kernel).
-    assert not np.allclose(rk[1], vars(stage_e34)["_identity_autocorr"]())
+    assert not np.allclose(rk[1], identity_autocorr())
 
 
 def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
@@ -3032,30 +3036,32 @@ def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
     # When both Drive and HF are set, a Drive failure must not kill a working HF backup.
     uploaded: list[str] = []
 
-    def fail_drive(_src: Path, _dst: Path) -> None:
-        msg = "drive_full"
+    def _os_err(*_a: object, **_k: object) -> str:
+        msg = "io_err"
         raise OSError(msg)
 
-    def _noop_hf(**_kw: object) -> None:
+    def _noop_hf(**_k: object) -> None:
         return None
 
-    def _rec_upload(**kw: object) -> None:
-        uploaded.append(str(kw["path_in_repo"]))
+    def _rec_commit(**kw: object) -> None:
+        ops = cast("list[Any]", kw["operations"])
+        uploaded.extend(str(op.path_in_repo) for op in ops)
 
-    def _make_upload_api(**_k: object) -> SimpleNamespace:
+    def _make_api(**_k: object) -> SimpleNamespace:
         return SimpleNamespace(
             create_repo=_noop_hf,
-            upload_file=_rec_upload,
+            create_commit=_rec_commit,
+            upload_file=_noop_hf,
             super_squash_history=_noop_hf,
         )
 
-    monkeypatch.setattr(cloud_mod, "_atomic_copy", fail_drive)
-    monkeypatch.setattr("huggingface_hub.HfApi", _make_upload_api)
+    monkeypatch.setattr(cloud_mod, "_atomic_copy", _os_err)
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_api)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _os_err)
     sync_fn = vars(cloud_mod)["_make_remote_sync_fn"](tmp_path / "drv", "dummy/repo")
     assert sync_fn is not None
-    ckpt_file = tmp_path / "run" / "ckpts" / "ckpt_latest.pt"
-    sync_fn(ckpt_file)
-    assert uploaded == ["ckpt_latest.pt"]
+    sync_fn(tmp_path / "run" / "ckpts" / "ckpt_latest.pt")
+    assert uploaded == ["ckpt_latest.pt", "ckpt_step.json"]
 
 
 def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
@@ -3072,7 +3078,7 @@ def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
     ]
     urls.append("https://x/a_train_gold_0000.tar")
     picked = vars(stage_e34)["_select_autocorr_urls"](urls)
-    assert len(picked) == 3
+    assert len(picked) == 12
     assert all("_gold" not in u for u in picked)
     summary = vars(stage_e34)["_category_summary"]([
         {"status": "flagged", "rank": 1.0, "pct": 0.1},
@@ -3251,9 +3257,11 @@ def test_engine3_checkpoint_resume_and_seed_guard(tmp_path: Path) -> None:
             seed=11,
             ckpt_every=1,
         )
-    # Rewind checkpoint to step 1 and resume to completion with matching budget.
+    # Rewind checkpoint to step 1 (also verifying legacy checkpoints without EMA load).
     raw = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert "ema" in raw
     raw["step"] = 1
+    raw.pop("ema")
     torch.save(raw, ckpt)
     _, st2 = stage_e34.train_engine3_het(
         man,
@@ -3266,6 +3274,7 @@ def test_engine3_checkpoint_resume_and_seed_guard(tmp_path: Path) -> None:
     )
     assert st2["steps"] == 2.0
     assert math.isfinite(st2["last_loss"])
+    assert "ema" in torch.load(ckpt, map_location="cpu", weights_only=True)
     # Resuming with a mismatched seed metadata file must raise ValueError.
     raw["seed"] = 99
     torch.save(raw, ckpt)
@@ -3470,9 +3479,7 @@ def test_wave_m15_dpp_and_strict_blind(tmp_path: Path) -> None:
         phot_vec=np.zeros((1, 4), dtype=np.float32),
     )
     with pytest.raises(RuntimeError, match="strict_blind=True"):
-        vars(laptop_worker)["_filter_ref_blind_overlap"](
-            arch, arch, seed=0, strict_blind=True
-        )
+        vars(stage_e34)["_filter_ref_overlap"](arch, arch, strict_blind=True)
     ref_m = tmp_path / "ref.json"
     ref_m.write_text("{}", encoding="utf-8")
     bb_p = tmp_path / "b.safetensors"
@@ -4160,3 +4167,354 @@ def test_wave_m22_bundle_stale_reason_and_blank_social_card(tmp_path: Path) -> N
         assert bundle2.stale_reason("f1:0") is None
         listing.write_text(listing.read_text("utf-8") + "\n", encoding="utf-8")
         assert bundle2.stale_reason("f1:0") is not None
+
+
+def test_wave_m23_empty_core_miri_and_strata() -> None:
+    """Verify 20-band 1-band dropout, NIRCam-dark MIRI rescue, and 4-bit strata."""
+    rng = np.random.default_rng(23)
+    y, x = np.mgrid[:64, :64]
+    r = np.hypot(y - 31.5, x - 31.5)
+    # H2: 10-sigma 1-band source in a 20-band mosaic must not score as empty sky,
+    # while correlated drizzled blank sky across 16 bands still scores high.
+    flux20 = rng.normal(0.0, 1.0, (20, 64, 64))
+    flux20[0] += 10.0 * np.exp(-0.5 * (r / 1.5) ** 2)
+    assert vars(stage_e34)["_spike_anisotropy"](flux20, np.ones_like(flux20), 2.0) < 0.1
+    corr_sky = gaussian_filter(
+        rng.normal(0.0, 1.0, (16, 64, 64)), sigma=(0.0, 0.8, 0.8)
+    )
+    corr_sky /= np.std(corr_sky, axis=(1, 2), keepdims=True)
+    assert (
+        vars(stage_e34)["_spike_anisotropy"](corr_sky, np.ones_like(corr_sky), 2.0)
+        > 0.75
+    )
+    # H3: NIRCam-dark, MIRI-bright source rescued by extra_bands empty-core check.
+    dark_nc = rng.normal(0.0, 1.0, (4, 64, 64))
+    bright_miri = rng.normal(0.0, 1.0, (1, 64, 64))
+    bright_miri[0] += 12.0 * np.exp(-0.5 * (r / 1.5) ** 2)
+    assert (
+        vars(stage_e34)["_spike_anisotropy"](dark_nc, np.ones_like(dark_nc), 2.0) > 0.8
+    )
+    assert (
+        vars(stage_e34)["_spike_anisotropy"](
+            dark_nc,
+            np.ones_like(dark_nc),
+            2.0,
+            extra_bands=(bright_miri, np.ones_like(bright_miri)),
+        )
+        < 0.1
+    )
+    # H3: F444W upper-limit MIRI colour on blind rows only.
+    phot = np.full((2, 26, 2), np.nan, dtype=np.float32)
+    phot[:, -2:, 0] = [[0.0, 2.0], [1.0, 0.1]]
+    phot[:, -2:, 1] = 0.1
+    arch = replace(_blind_archive(2, seed=0), band_phot=phot)
+    assert np.isnan(vars(stage_e34)["_miri_colour"](arch)).all()
+    lim = vars(stage_e34)["_miri_colour"](arch, allow_f444w_limit=True)
+    assert lim[0] == pytest.approx(math.log(2.0 / 0.3), rel=1e-4)
+    assert np.isnan(lim[1])
+    # H5: 4-bit coverage strata distinguish medium-band and MIRI coverage.
+    u = np.zeros((2, 11), dtype=np.float64)
+    u[1, 8], u[1, 9] = 6.0, 1.0
+    assert vars(stage_e34)["_coverage_strata"](
+        replace(_blind_archive(2, seed=1), u_obs=u)
+    ).tolist() == [0, 3]
+
+
+def test_wave_m23_lane_diversity_ref_guard_and_queue_id_check(tmp_path: Path) -> None:
+    """Verify H4 group caps, H1 ref-overlap minimum guard, and M9 sample_id check."""
+    from jwst_peculiar.tierb import view_run
+
+    n = 40
+    # Group 0 dominates top scores; H4 caps must pull group 1 into exploit/disagree.
+    groups = np.array([0] * 30 + [1] * 10, dtype=np.intp)
+    scores = np.concatenate([np.linspace(100.0, 71.0, 30), np.linspace(50.0, 41.0, 10)])
+    q = split_budget_queue(
+        scores,
+        scores,
+        scores,
+        np.eye(n, dtype=np.float32),
+        total=20,
+        group_ids=groups,
+    )
+    for lane in ("exploit", "disagree"):
+        lane_g = groups[q.loc[q["lane"] == lane, "index"].to_numpy()]
+        assert (lane_g == 1).any()
+
+    # H1: dropping 2 non-blind surveys down to 1 (while keeping >=200 rows) raises.
+    ref_big = replace(
+        _blind_archive(250, seed=0),
+        field_names=["uds-1"] * 30 + ["jades-1"] * 220,
+        ra_deg=np.concatenate([np.full(30, 150.0), np.full(220, 160.0)]),
+    )
+    bl_hit = replace(
+        _blind_archive(1, seed=1), field_names=["minerva-1"], ra_deg=np.array([150.0])
+    )
+    with pytest.raises(RuntimeError, match="survey"):
+        vars(stage_e34)["_filter_ref_overlap"](ref_big, bl_hit)
+
+    # M9: view_run refuses mismatched sample_id between ensemble_queue.csv and npz.
+    np.savez(
+        tmp_path / "ensemble_scores.npz",
+        sample_id=np.array(["f_0", "f_1"]),
+        field=np.array(["f", "f"]),
+        ra_deg=np.array([150.0, 150.1]),
+        dec_deg=np.array([2.0, 2.1]),
+        combined=np.array([8.5, 3.2]),
+        rank=np.array([1, 2]),
+        rho_art=np.array([0.05, 0.80]),
+        quarantine=np.array([False, True]),
+        z=np.ones((2, 7, 2), dtype=np.float32),
+    )
+    (tmp_path / "ensemble_queue.csv").write_text(
+        "index,lane,score,rank,sample_id,ra,dec\n0,explore,8.5,1,WRONG_ID,150.0,2.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="does not match"):
+        vars(view_run)["_listing"](tmp_path)
+
+
+def test_wave_m25_crowded_sw_empty_core_and_helpers(tmp_path: Path) -> None:
+    """Verify DoG empty-core scoring on crowded SW stamps and shared helper paths."""
+    from jwst_peculiar import cut as cut_mod
+
+    empty_fn = vars(stage_e34)["_min_band_empty_score"]
+    rng = np.random.default_rng(25)
+    y, x = np.mgrid[:64, :64]
+    r = np.hypot(y - 31.5, x - 31.5)
+    valid = np.ones((2, 64, 64), dtype=np.bool_)
+    nbr_wing = 200.0 * np.exp(-np.hypot(y - 60.0, x - 60.0) / 12.0)[None]
+    crowded_src = (
+        rng.normal(0.0, 1.0, (2, 64, 64))
+        + nbr_wing
+        + 10.0 * np.exp(-0.5 * (r / 1.5) ** 2)[None]
+    )
+    assert empty_fn(crowded_src, valid) < 0.1
+    assert empty_fn(rng.normal(0.0, 1.0, (2, 64, 64)) + nbr_wing, valid) > 0.75
+    nbr_mid = 20.0 * np.exp(-np.hypot(y - 60.0, x - 31.5) / 6.0)[None]
+    assert empty_fn(rng.normal(0.0, 1.0, (2, 64, 64)) + nbr_mid, valid) > 0.75
+    ext = rng.normal(0.0, 1.0, (2, 64, 64)) + 5.0 * np.exp(-0.5 * (r / 10.0) ** 2)[None]
+    assert empty_fn(ext, valid) < 0.1
+    with cloud_mod.bf16_autocast(torch.device("cpu")):
+        assert (torch.ones(1, 1) @ torch.ones(1, 1)).dtype == torch.float32
+    sample = tmp_path / "payload.bin"
+    sample.write_bytes(b"jwst-peculiar")
+    assert vars(cut_mod)["_file_digest"](sample) == cloud_mod.file_sha256(sample)
+
+
+def test_wave_m26_medium_band_count_iter_tar_and_provenance(tmp_path: Path) -> None:
+    """Verify core-only medium-band counting, iter_tar_npz, and provenance_json."""
+    # Two LW medium bands each present in core (stream 1) and wide (stream 2)
+    # must count as 2 distinct filters and 2 medium bands, not 4.
+    med_meta = np.stack([
+        band_optical_meta(b, pix_arcsec=pix, sigma_med=1.0, is_wide=wide)
+        for pix, wide in ((0.03, False), (0.09, True))
+        for b in ("f300m", "f410m")
+    ])
+    samp = {
+        "flux": torch.zeros((4, 64, 64), dtype=torch.float32),
+        "wht": torch.ones((4, 64, 64), dtype=torch.float32),
+        "m_opt": torch.from_numpy(med_meta),
+        "stream_id": torch.tensor([1, 1, 2, 2]),
+    }
+    u, _ = vars(stage_e34)["_sample_u_obs_and_phot"](samp)
+    assert u[7] == pytest.approx(2.0)
+    assert u[8] == pytest.approx(2.0)
+    # Confirm the 3-vs-4 medium-band stratum boundary.
+    u_bound = np.zeros((2, 11), dtype=np.float64)
+    u_bound[:, 8] = [3.0, 4.0]
+    assert vars(stage_e34)["_coverage_strata"](
+        replace(_blind_archive(2, seed=0), u_obs=u_bound)
+    ).tolist() == [0, 2]
+
+    # iter_tar_npz skips non-npz members and honours keep=.
+    tar_p = tmp_path / "mini.tar"
+    import tarfile
+
+    with tarfile.open(tar_p, "w") as tf:
+        for name, body in (("a.npz", b"A"), ("skip.txt", b"X"), ("b.npz", b"B")):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+    assert list(harvest_mod.iter_tar_npz(tar_p, keep=lambda n: n == "b.npz")) == [
+        ("b.npz", b"B")
+    ]
+
+    # provenance_json and CACHE_VERSION are persisted to blind_scores.npz.
+    arch = _blind_archive(2, seed=0)
+    scores = vars(stage_e34)["_BlindScores"](
+        ax1=np.zeros(2),
+        ax2=np.zeros(2),
+        ax3=np.zeros(2),
+        ax4=np.zeros(2),
+        ax_patch=np.zeros(2),
+        components=np.zeros((len(stage_e34.COMPONENT_NAMES), 2)),
+        combined=np.array([2.0, 1.0]),
+        ranks=np.array([1, 2], dtype=np.intp),
+        rho_art=np.zeros(2),
+        quarantine=np.zeros(2, dtype=np.bool_),
+        fids=np.zeros(2, dtype=np.intp),
+    )
+    vars(stage_e34)["_write_blind_outputs"](
+        tmp_path,
+        arch,
+        scores=scores,
+        summary={"git_sha": "abc", "unet_sha256s": ["u1"], "ref_overlap_dropped": 3},
+        gold_catalog_path=None,
+    )
+    with np.load(tmp_path / "blind_scores.npz", allow_pickle=False) as z:
+        assert int(z["cache_version"]) == stage_e34.CACHE_VERSION
+        assert int(z["ref_overlap_dropped"]) == 3
+        prov = json.loads(str(z["provenance_json"]))
+        assert prov["unet_sha256s"] == ["u1"]
+
+
+def test_wave_m27_chrom_peak_gate_and_lyman_sed() -> None:
+    """Verify H1 peak-gated s_chrom and H2+M1 Lyman-break LRD/null SED scoring."""
+    from jwst_peculiar.tierb import eval_ceiling as ceil_mod
+
+    assert vars(ceil_mod)["_check_achromatic_chrom"](np.random.default_rng(7)) < 3.5
+    bands = ("f090w", "f115w", "f150w", "f200w", "f277w", "f356w", "f410m", "f444w")
+    lam = np.array([BAND_REGISTRY[b].lam_um for b in bands], dtype=np.float64)
+    dlam = np.array([BAND_REGISTRY[b].dlam_um for b in bands], dtype=np.float64)
+    # Build the z = 7.5 LRD directly with an IGM Lyman-alpha break so the test
+    # does not reuse _lrd_vshape_template itself.
+    rest = lam / 8.5
+    raw_v = np.where(rest < 0.3646, (rest / 0.3646) ** (-0.3), (rest / 0.3646) ** 2.2)
+    lrd_z75 = np.where(lam < 0.1216 * 8.5, 1e-3, raw_v)
+    lrd_z75 = 20.0 * lrd_z75 / np.sqrt(np.mean(lrd_z75**2))
+    gal_z9 = np.where(lam < 0.1216 * 10.0, 1e-3, 1.0) * 20.0
+    drop_z12 = vars(spectral_mod)["_dropout_template"](lam, 12.0) * 20.0
+    bf = analytical_sed_bayes_factors(
+        np.vstack([lrd_z75, gal_z9, drop_z12]),
+        np.ones((3, len(bands))),
+        lam_um=lam,
+        dlam_um=dlam,
+    )
+    assert float(bf["lrd"][0]) > 10.0
+    assert float(bf["oiii"][1]) < 1.0
+    assert float(bf["dropout_z10"][2]) > 10.0
+
+
+def test_wave_m27_tension_dof_finite_guards_and_dpp_fill() -> None:
+    """Verify M4 Satterthwaite tension, L5/L6 NaN guards, and L8 DPP backfill."""
+    from jwst_peculiar.tierb import manifold as manifold_mod
+
+    rng = np.random.default_rng(27)
+    # Correlated colours (r = 0.5, as with a shared F444W anchor) must keep the
+    # 1-colour tail rate near 1%, not over-flagged or crushed toward 0.
+    cov = np.array([[1.0, 0.5, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 1.0]])
+    r3 = rng.multivariate_normal(np.zeros(3), cov, size=6000)
+    r1 = r3.copy()
+    r1[:, 1:] = np.nan
+    wh = vars(manifold_mod)["_wh_chi2_z"]
+    cut = float(np.quantile(wh(r3, corr=cov), 0.99))
+    assert 0.004 < float(np.mean(wh(r1, corr=cov) > cut)) < 0.02
+
+    splits = SplitManifest([(150.0, 2.0, 60.0)]).assign_splits(
+        np.array([10.0, 10.1, np.nan]), np.ones(3), np.array([0, 1, 2]), val_tiles={1}
+    )
+    assert splits.tolist() == ["train", "val", "test_field"]
+
+    bad_z = np.zeros((4, 8), dtype=np.float32)
+    bad_z[1, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        manifold_mod.DeconfoundedReferenceIndex(
+            bad_z,
+            manifold_mod.ReferenceMetadata(
+                ra_deg=np.linspace(10.0, 11.0, 4),
+                dec_deg=np.zeros(4),
+                field_ids=np.arange(4, dtype=np.intp),
+                program_masks=np.ones(4, dtype=np.uint64),
+                u_obs=np.zeros((4, manifold_mod.NUISANCE_DIM)),
+            ),
+        )
+
+    groups = np.array([0] * 95 + [1] * 5, dtype=np.intp)
+    picks = greedy_dpp(
+        np.linspace(1.0, 100.0, 100),
+        rng.normal(size=(100, 8)),
+        k=40,
+        group_ids=groups,
+    )
+    assert len(picks) == 40
+    assert any(groups[i] == 1 for i in picks)
+
+
+def test_wave_m30_cloud_permanent_sync_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify quota 400 fail-fast and Hub outage survival with a local checkpoint."""
+    from huggingface_hub.errors import HfHubHTTPError
+
+    resp = SimpleNamespace(status_code=400, headers={}, request=None, text="quota")
+
+    def fail_perm(_p: Path) -> None:
+        msg = "Private storage limit reached"
+        raise HfHubHTTPError(msg, response=cast("Any", resp))
+
+    syncer = AtomicCheckpointSyncer(tmp_path / "perm", sync_fn=fail_perm)
+    syncer.save_atomic(lambda p: torch.save({"step": 1}, p))
+    with pytest.raises(HfHubHTTPError):
+        syncer.save_atomic(lambda p: torch.save({"step": 2}, p))
+    assert (
+        torch.load(tmp_path / "perm" / "ckpt_latest.pt", weights_only=True)["step"] == 2
+    )
+
+    loc_dir, drv_dir = tmp_path / "loc_restore", tmp_path / "drv_restore"
+    loc_dir.mkdir()
+    drv_dir.mkdir()
+    torch.save({"step": 10}, loc_dir / "ckpt_latest.pt")
+    torch.save({"step": 25}, drv_dir / "ckpt_latest.pt")
+
+    def _hub_down(**_k: object) -> SimpleNamespace:
+        msg = "connect timeout"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _hub_down)
+    vars(cloud_mod)["_restore_checkpoint_from_sync"](loc_dir, drv_dir, hf_repo="u/r")
+    assert torch.load(loc_dir / "ckpt_latest.pt", weights_only=True)["step"] == 25
+
+
+def test_wave_m30_cloud_step_guard_and_squash_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify upload refuses older local checkpoints and logs squash failures."""
+    meta_file = tmp_path / "remote_step.json"
+    meta_file.write_text('{"step": 100}', encoding="utf-8")
+    local_ckpt = tmp_path / "ckpt_latest.pt"
+    torch.save({"step": 50}, local_ckpt)
+    uploaded: list[str] = []
+
+    def _noop_hf(**_k: object) -> None:
+        return None
+
+    def _rec_commit(**kw: object) -> None:
+        ops = cast("list[Any]", kw["operations"])
+        uploaded.extend(str(op.path_in_repo) for op in ops)
+
+    def _fail_squash(**_kw: object) -> None:
+        msg = "squash boom"
+        raise RuntimeError(msg)
+
+    def _make_api(**_kw: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            create_repo=_noop_hf,
+            create_commit=_rec_commit,
+            super_squash_history=_fail_squash,
+        )
+
+    def _dl_meta(**_k: object) -> str:
+        return str(meta_file)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_api)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _dl_meta)
+    with pytest.raises(RuntimeError, match="Refusing to overwrite"):
+        vars(cloud_mod)["_upload_to_hf"](local_ckpt, "u/r", set())
+    assert not uploaded
+
+    torch.save({"step": 120}, local_ckpt)
+    vars(cloud_mod)["_upload_to_hf"](local_ckpt, "u/r", set())
+    assert uploaded == ["ckpt_latest.pt", "ckpt_step.json"]
+    assert "super_squash_history failed" in capsys.readouterr().err

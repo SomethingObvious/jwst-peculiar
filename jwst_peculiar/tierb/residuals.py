@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from scipy.fft import irfft2, next_fast_len, rfft2
+from scipy.ndimage import maximum_filter
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
@@ -754,6 +755,17 @@ def _compute_z_res(
     return np.where(valid, (f_arr - fh_arr) / sig, 0.0), valid, sig
 
 
+def _peak_chromatic_excess(s_pt: Floats, gain: Floats, fwhm_arr: Floats) -> Float32s:
+    # Gate chromatic excess to local point-source peaks so wavelength-dependent
+    # PSF wings of achromatic stars do not fake off-centre colour anomalies.
+    # Unsubtracted companions within 5-6 px of a much brighter star can be masked.
+    tot = np.sum(s_pt**2, axis=0)
+    peak = (tot > 0.0) & (tot == maximum_filter(tot, size=5))
+    return np.where(peak, chromatic_excess(s_pt, gain, np.log(fwhm_arr)), 0.0).astype(
+        np.float32
+    )
+
+
 def whitened_localization_maps(
     flux: npt.NDArray[np.floating[Any]],
     flux_hat: npt.NDArray[np.floating[Any]],
@@ -789,6 +801,6 @@ def whitened_localization_maps(
         "s_arc": s_arc.astype(np.float32),
         "s_arc_iso": s_arc_iso.astype(np.float32),
         "z_chi2": z_chi2.astype(np.float32),
-        "s_chrom": chromatic_excess(s_pt, gain, np.log(fwhm_arr)).astype(np.float32),
+        "s_chrom": _peak_chromatic_excess(s_pt, gain, fwhm_arr),
         "z_res": z_res.astype(np.float32),
     }

@@ -552,7 +552,7 @@ BASE = "name: t\nout: run\npattern: d/{field}_{band}.fits\n"
         (f"{BASE}detect: f200w\n", "uses ['f200w']"),
         (f"{BASE}colour: [f277w]\n", "needs three bands"),
         ("name: t\nout: [run\n", "isn't valid YAML"),
-        ("- name\n", "should be a list of keys"),
+        ("- name\n", "should hold keys such as"),
         (f"{BASE}settings:\n  compact_snr: 5\n", "Did you mean 'compact_sn'?"),
         (f"{BASE}settings:\n  compact_sn: lots\n", "can't be 'lots'"),
         (f"{BASE}settings:\n  skip: [rows]\n", "Did you mean 'row'?"),
@@ -2444,3 +2444,121 @@ def test_wave_m20_cli_permission_sample_guard_and_gaia_prefetch(
     monkeypatch.setattr(cut, "_query_gaia", _boom)
     with pytest.raises(SystemExit, match="Gaia TAP down"):
         vars(cut)["_prefetch_gaia"](gaia_cfg, [("a", False)])
+
+
+def test_wave_m29_tile_owner_and_ssh_tunnel_host(tmp_path: Path, port: int) -> None:
+    """Verify Audit T M1 compact tile ownership check and L3 SSH tunnel port check."""
+    from jwst_peculiar import view
+
+    (tmp_path / "compact.csv").write_text("id,tile\na:1,0\na:2,1\n", encoding="utf-8")
+    shown = pd.DataFrame({
+        "id": ["a:2"],
+        "field": ["a"],
+        "ra": [150.0],
+        "dec": [2.0],
+        "half": [1.2],
+    })
+    with pytest.raises(SystemExit, match=r"older than compact_stamps\.npy"):
+        vars(view)["_check_tile_owners"](
+            shown, pd.Series([0]), run_dir=tmp_path, listing=tmp_path / "picks.csv"
+        )
+    # Matching tile owner passes; a stale lane file must not override compact.csv.
+    (tmp_path / "compact_blue.csv").write_text("id,tile\na:9,1\n", encoding="utf-8")
+    vars(view)["_check_tile_owners"](
+        shown, pd.Series([1]), run_dir=tmp_path, listing=tmp_path / "picks.csv"
+    )
+    # Corrupt compact.csv raises SystemExit rather than a raw traceback.
+    bad_dir = tmp_path / "bad_compact"
+    bad_dir.mkdir()
+    (bad_dir / "compact.csv").write_text("id,tile\na:1,not_a_num\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"compact\.csv has a bad tile index"):
+        vars(view)["_check_tile_owners"](
+            shown, pd.Series([0]), run_dir=bad_dir, listing=bad_dir / "picks.csv"
+        )
+    (bad_dir / "compact.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"compact\.csv is missing id or tile"):
+        vars(view)["_check_tile_owners"](
+            shown, pd.Series([0]), run_dir=bad_dir, listing=bad_dir / "picks.csv"
+        )
+    # L3: SSH-forwarded loopback port with matching Origin is accepted; mismatch is 403.
+    assert (
+        _ask(
+            port,
+            "GET",
+            "/run/index.json",
+            Host="localhost:9000",
+            Origin="http://localhost:9000",
+        )[0]
+        == 200
+    )
+    assert (
+        _ask(
+            port,
+            "GET",
+            "/run/index.json",
+            Host="localhost:9000",
+            Origin="http://localhost:9001",
+        )[0]
+        == 403
+    )
+
+
+def test_wave_m30_config_validation_and_brace_dir(tmp_path: Path) -> None:
+    """Verify Audit T LOW #5/#6 config validation and braced folder escaping."""
+    base = "name: t\nout: run\npattern: '{field}_{band}.fits'\n"
+    for i, extra in enumerate([
+        "fields: 1234\n",
+        "fields: [007]\n",
+        "hdu: 1.5\n",
+        "stars: 5\n",
+        "1: badkey\n",
+        "pattern: '{field}_{band}_{extra}.fits'\n",
+        "settings:\n  detect_sigma: true\n",
+        "settings:\n  detect_sigma: .nan\n",
+        "settings:\n  detect_pixels: 10.9\n",
+    ]):
+        p = tmp_path / f"bad_{i}.yaml"
+        p.write_text(base + extra, encoding="utf-8")
+        with pytest.raises(SystemExit):
+            read_config(p)
+    raw_bad = tmp_path / "non_utf8.yaml"
+    raw_bad.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(SystemExit, match="UTF-8"):
+        read_config(raw_bad)
+
+    brace_dir = tmp_path / "dir{1}"
+    brace_dir.mkdir()
+    brace_cfg = brace_dir / "survey.yaml"
+    brace_cfg.write_text(
+        base
+        + "artefacts: false\n"
+        + "settings:\n  deblend_contrast: 5e-3\n  detect_pixels: 10.0\n",
+        encoding="utf-8",
+    )
+    cfg = read_config(brace_cfg)
+    assert cfg.band_path("a", "f277w").as_posix().endswith("dir{1}/a_f277w.fits")
+    assert cfg.artefacts is None
+    assert cfg.settings.deblend_contrast == pytest.approx(5e-3)
+    assert cfg.settings.detect_pixels == 10
+
+
+def test_wave_m30_truthy_booleans_and_empty_listing(tmp_path: Path) -> None:
+    """Verify Audit T LOW #7/#9 hand-edited booleans and empty listing guard."""
+    from jwst_peculiar import verdicts as verdicts_mod
+    from jwst_peculiar import view
+
+    (tmp_path / "verdicts.csv").write_text(
+        "key,verdict,star,note,updated\na:1,interesting,yes,,2026-01-01T00:00:00Z\n"
+        "a:2,known,1.0,,2026-01-01T00:00:00Z\n",
+        encoding="utf-8",
+    )
+    loaded = verdicts_mod.read_verdicts(tmp_path)
+    assert loaded["a:1"]["star"] is True
+    assert loaded["a:2"]["star"] is True
+    assert "flagged" not in vars(view)["_evidence"](pd.Series({"flagged": "False"}))
+    assert vars(view)["_evidence"](pd.Series({"flagged": "yes"}))["flagged"] is True
+
+    empty = tmp_path / "empty.csv"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit, match="empty or unreadable"):
+        vars(view)["_read_listing"](empty)

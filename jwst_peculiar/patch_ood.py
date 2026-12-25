@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -71,7 +70,7 @@ def source_patch_mask(
         .transpose(0, 1, 3, 2, 4)
         .reshape(n_obj, grid_h * grid_w, patch_size * patch_size)
     )
-    area_root = math.sqrt(patch_size * patch_size)
+    area_root = float(patch_size)
     return np.stack(
         [
             _mask_one_image(cropped[i], flat[i], sigma=sigma, area_root=area_root)

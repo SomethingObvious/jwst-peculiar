@@ -77,14 +77,7 @@ export const VERDICTS: { id: Verdict; label: string; key: string }[] = [
 export const THEMES = ['Atlas', 'Plate', 'Classic'] as const;
 export type Theme = Lowercase<(typeof THEMES)[number]>;
 
-export type VerdictFilter =
-  | 'all'
-  | 'unreviewed'
-  | 'interesting'
-  | 'artifact'
-  | 'known'
-  | 'not_anomalous'
-  | 'starred';
+export type VerdictFilter = 'all' | 'unreviewed' | 'starred' | Verdict;
 export interface Filters {
   text: string;
   verdict: VerdictFilter;

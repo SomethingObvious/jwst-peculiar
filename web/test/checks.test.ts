@@ -29,28 +29,27 @@ describe('runBase', () => {
     );
   });
 
-  it('takes a server on this computer', () => {
-    expect(runBase('http://localhost:8765/run', here)).toBe(
-      'http://localhost:8765/run/',
-    );
-    expect(runBase('http://127.0.0.1:8765/run/', here)).toBe(
-      'http://127.0.0.1:8765/run/',
-    );
-  });
-
-  it('refuses another site', () => {
+  it('refuses another site or cross-origin localhost', () => {
     expect(runBase('https://evil.example/run/', here)).toBeNull();
     expect(runBase('//evil.example/run/', here)).toBeNull();
     expect(runBase('file:///C:/run/', here)).toBeNull();
+    expect(runBase('http://localhost:8765/run', here)).toBeNull();
+    expect(runBase('http://127.0.0.1:8765/run/', here)).toBeNull();
+    expect(runBase('/go?to=https://evil.example/run/', here)).toBeNull();
+    expect(runBase('/go?', here)).toBeNull();
+    expect(runBase('runs/a#frag', here)).toBeNull();
+    expect(runBase('runs/a#', here)).toBeNull();
   });
 });
 
 describe('a mosaic without a WCS', () => {
   const tile = { x0: 100, y0: 200, size: 10 } as TileInfo;
 
-  it('has no Tan when the cards are missing or not TAN', () => {
+  it('has no Tan when the cards are missing or not equatorial TAN', () => {
     expect(tanOf(undefined)).toBeNull();
     expect(tanOf({ CTYPE1: 'RA---SIN', CTYPE2: 'DEC--SIN' })).toBeNull();
+    expect(tanOf({ CTYPE1: 'GLON-TAN', CTYPE2: 'GLAT-TAN' })).toBeNull();
+    expect(tanOf({ CTYPE1: 'DEC--TAN', CTYPE2: 'RA---TAN' })).toBeNull();
   });
 
   it('keeps its mosaic pixels but has no sky or compass', () => {

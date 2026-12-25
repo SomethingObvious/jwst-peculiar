@@ -8,7 +8,6 @@ import io
 import json
 import math
 from pathlib import Path
-import tarfile
 from typing import TYPE_CHECKING, Any, cast
 
 from astropy.coordinates import SkyCoord
@@ -21,7 +20,11 @@ from jwst_peculiar.config import written
 from jwst_peculiar.cut import asinh_to_uint8
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
-from jwst_peculiar.tierb.harvest import BAND_SLOT_MAP, unpack_sample_dict
+from jwst_peculiar.tierb.harvest import (
+    BAND_SLOT_MAP,
+    iter_tar_npz,
+    unpack_sample_dict,
+)
 from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
 from jwst_peculiar.tierb.stage_e34 import (
     NUM_CORE_STREAMS,
@@ -56,7 +59,7 @@ LANES = {
 }
 ENSEMBLE_LANES = {
     "explore": "a diverse pick on the ensemble combined score",
-    "exploit": "the next highest ensemble combined score",
+    "exploit": "the sharpest single fused axis across the ensemble",
     "disagree": "the next highest cross-seed and U-Net disagreement",
 }
 SED_NAMES = {
@@ -272,9 +275,19 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
             },
         }
     phot = _load_band_phot_map(work_dir / "score_s0" / "blind_scores.npz")
-    pairs = zip(q["index"].tolist(), q["lane"].tolist(), strict=True)
+    idxs = [int(v) for v in q["index"].tolist()]
+    if "sample_id" in q.columns:
+        q_ids = [str(v) for v in q["sample_id"].tolist()]
+        for idx, qid in zip(idxs, q_ids, strict=True):
+            if idx < 0 or idx >= len(ids) or ids[idx] != qid:
+                msg = (
+                    f"ensemble_queue.csv row index {idx} ({qid}) does not match "
+                    "ensemble_scores.npz; rerun the ensemble before viewing."
+                )
+                raise SystemExit(msg)
+    pairs = zip(idxs, q["lane"].tolist(), strict=True)
     return pd.DataFrame([
-        _ensemble_row(n, int(idx), str(lane), ens=ens, phot=phot)
+        _ensemble_row(n, idx, str(lane), ens=ens, phot=phot)
         for n, (idx, lane) in enumerate(pairs)
     ])
 
@@ -319,16 +332,13 @@ def _samples(
     )
     with closing(stream):
         for tar_path in stream:
-            with tarfile.open(tar_path) as tf:
-                for member in tf.getmembers():
-                    sid = member.name.removesuffix(".npz")
-                    fh = tf.extractfile(member) if sid in expected else None
-                    if fh is None:
-                        continue
-                    raw = fh.read()
-                    with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
-                        got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
-                    out[sid] = unpack_sample_dict(raw, d4_k=0)
+            for name, raw in iter_tar_npz(
+                tar_path, keep=lambda n: n.removesuffix(".npz") in expected
+            ):
+                sid = name.removesuffix(".npz")
+                with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
+                    got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
+                out[sid] = unpack_sample_dict(raw, d4_k=0)
             if len(out) == len(expected):
                 break
     missing = set(expected) - set(out)

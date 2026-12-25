@@ -42,9 +42,6 @@
   --anno-2: #d99a45;
   --anno-wash: rgb(255 179 71 / 0.09);
   --anno-ink: #0b1220;
-  --ring: #ff4d4d;
-  --cat: #4fe3d9;
-  --nan: #1a2437;
   --v-interesting: #7cc7ff;
   --v-artifact: #c9a6ff;
   --v-known: #7fd8a6;
@@ -79,9 +76,6 @@
   --anno-2: #2f4c82;
   --anno-wash: rgb(31 58 110 / 0.08);
   --anno-ink: #f3f2ee;
-  --ring: #c8221a;
-  --cat: #006c76;
-  --nan: #d3cfc4;
   --v-interesting: #1f3a6e;
   --v-artifact: #5b2f86;
   --v-known: #1d5e3f;
@@ -115,9 +109,6 @@
   --anno-2: #74bb7a;
   --anno-wash: rgb(143 214 148 / 0.1);
   --anno-ink: #1f2023;
-  --ring: #ff5a50;
-  --cat: #4fe3d9;
-  --nan: #3a3d42;
   --v-interesting: #6fb8ff;
   --v-artifact: #d0a8ff;
   --v-known: #8fd694;
@@ -217,8 +208,7 @@ textarea {
   border-color: var(--rule-strong);
   color: var(--chalk);
 }
-.ctl[aria-pressed='true'],
-.ctl.on {
+.ctl[aria-pressed='true'] {
   border-color: var(--anno);
   color: var(--anno);
   background: var(--anno-wash);
@@ -262,49 +252,12 @@ textarea::placeholder {
   color: var(--chalk-3);
 }
 
-input[type='range'] {
-  appearance: none;
-  background: transparent;
-  height: 24px;
-  margin: 0;
-  cursor: pointer;
-}
-input[type='range']::-webkit-slider-runnable-track {
-  height: 1px;
-  background: var(--rule-strong);
-}
-input[type='range']::-moz-range-track {
-  height: 1px;
-  background: var(--rule-strong);
-}
-input[type='range']::-webkit-slider-thumb {
-  appearance: none;
-  width: 9px;
-  height: 9px;
-  margin-top: -4px;
-  background: var(--anno);
-  border: 0;
-  border-radius: 0;
-  transform: rotate(45deg);
-}
-input[type='range']::-moz-range-thumb {
-  width: 8px;
-  height: 8px;
-  background: var(--anno);
-  border: 0;
-  border-radius: 0;
-  transform: rotate(45deg);
-}
-
 /* A fingertip needs 44 px and a mouse does not, so only touch screens get the bigger
    targets. */
 @media (pointer: coarse) {
   .ctl {
     min-height: 44px;
     min-width: 44px;
-  }
-  input[type='range'] {
-    height: 44px;
   }
 }
 

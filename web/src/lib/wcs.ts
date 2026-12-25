@@ -17,8 +17,8 @@ export class Tan {
     };
     const t1 = String(cards['CTYPE1'] ?? 'RA---TAN');
     const t2 = String(cards['CTYPE2'] ?? 'DEC--TAN');
-    if (!/-TAN(?:-SIP)?$/u.test(t1) || !/-TAN(?:-SIP)?$/u.test(t2)) {
-      throw new Error(`WCS is ${t1} ${t2}, but the viewer only reads TAN`);
+    if (!/^RA---TAN(?:-SIP)?$/u.test(t1) || !/^DEC--TAN(?:-SIP)?$/u.test(t2)) {
+      throw new Error(`WCS is ${t1} ${t2}, but the viewer only reads equatorial TAN`);
     }
     this.crpix = [num('CRPIX1', 0), num('CRPIX2', 0)];
     this.crval = [num('CRVAL1', 0), num('CRVAL2', 0)];

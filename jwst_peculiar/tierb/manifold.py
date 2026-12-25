@@ -445,6 +445,9 @@ class DeconfoundedReferenceIndex:
         cone_arcsec: float = CONE_EXCLUSION_ARCSEC,
     ) -> None:
         arr = np.asarray(z_ref, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            msg = "z_ref must contain only finite values."
+            raise ValueError(msg)
         _validate_meta_len(meta, len(arr))
         norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), ENERGY_ZERO_TOL)
         self.z_ref = arr / norms
@@ -883,18 +886,39 @@ class _TensionCalibration:
     cols: Ints
     res_med: Floats
     res_scale: Floats
+    corr: Floats
     norm_med: float
     norm_mad: float
 
 
-def _rms_seen(resid: Floats) -> Floats:
-    """Average squared residuals over finite bins only, with NaN where none exist."""
+def _residual_corr(r_std: Floats) -> Floats:
+    n_cols = r_std.shape[1]
+    if n_cols <= 1 or len(r_std) < 2:  # noqa: PLR2004 Correlation requires >= 2 rows and columns.
+        return np.eye(n_cols, dtype=np.float64)
+    clipped = np.clip(r_std, -10.0, 10.0)
+    raw = np.atleast_2d(np.corrcoef(clipped, rowvar=False))
+    corr = np.where(np.isfinite(raw), np.clip(raw, -1.0, 1.0), 0.0)
+    np.fill_diagonal(corr, 1.0)
+    return np.asarray(corr, dtype=np.float64)
+
+
+def _wh_chi2_z(resid: Floats, *, corr: Floats | None = None) -> Floats:
+    """Return Satterthwaite Wilson-Hilferty chi-square z-scores over finite bins."""
     seen = np.isfinite(resid)
     cnt = np.sum(seen, axis=1)
+    k = np.maximum(cnt, 1).astype(np.float64)
     sq = np.sum(np.where(seen, resid, 0.0) ** 2, axis=1)
-    return np.asarray(
-        np.where(cnt > 0, np.sqrt(sq / np.maximum(cnt, 1)), np.nan), dtype=np.float64
-    )
+    # Use Satterthwaite effective dof so correlated colours (e.g. shared F444W
+    # anchor) do not over-correct 1- or 2-colour rows relative to complete rows.
+    if corr is None:
+        nu = k
+    else:
+        sf = seen.astype(np.float64)
+        denom = np.einsum("ni,ij,nj->n", sf, corr**2, sf)
+        nu = np.where(cnt > 0, (k**2) / np.maximum(denom, 1.0), 1.0)
+    t = 2.0 / (9.0 * nu)
+    z = (np.cbrt(sq / k) - (1.0 - t)) / np.sqrt(t)
+    return np.asarray(np.where(cnt > 0, z, np.nan), dtype=np.float64)
 
 
 def _column_matrix(x: npt.NDArray[np.floating[Any]]) -> Floats:
@@ -917,7 +941,9 @@ def _calibrate_tension(
     res_scale = np.maximum(
         1.4826 * np.median(np.abs(diff - res_med), axis=0), SCALE_ZERO_TOL
     )
-    norms = _rms_seen((diff - res_med) / res_scale)
+    r_std = (diff - res_med) / res_scale
+    corr = _residual_corr(r_std)
+    norms = _wh_chi2_z(r_std, corr=corr)
     norm_med = float(np.median(norms))
     norm_mad = 1.4826 * float(np.median(np.abs(norms - norm_med)))
     return _TensionCalibration(
@@ -925,6 +951,7 @@ def _calibrate_tension(
         cols=cols,
         res_med=res_med,
         res_scale=res_scale,
+        corr=corr,
         norm_med=norm_med,
         norm_mad=max(norm_mad, SCALE_ZERO_TOL),
     )
@@ -1004,6 +1031,17 @@ class NonCircularTensionMLP:
         self._calib = _calibrate_tension(self._fit_model(x_fit, y_fit), diff, cols)
         return self
 
+    def predict(self, m_achromatic: npt.NDArray[np.floating[Any]]) -> Floats:
+        """Predict reference SED columns from achromatic morphology."""
+        cal = self._calib
+        if cal is None:
+            msg = "NonCircularTensionMLP must be fitted before calling predict()."
+            raise RuntimeError(msg)
+        ma = np.asarray(m_achromatic, dtype=np.float64)
+        if len(ma) == 0:
+            return np.zeros((0, len(cal.cols)), dtype=np.float64)
+        return cal.model.predict(ma)
+
     def score(
         self,
         m_achromatic: npt.NDArray[np.floating[Any]],
@@ -1019,7 +1057,7 @@ class NonCircularTensionMLP:
         if len(ma) == 0:
             return np.zeros(0, dtype=np.float64)
         diff = sed2[:, cal.cols] - cal.model.predict(ma)
-        norms = _rms_seen((diff - cal.res_med) / cal.res_scale)
+        norms = _wh_chi2_z((diff - cal.res_med) / cal.res_scale, corr=cal.corr)
         return np.asarray((norms - cal.norm_med) / cal.norm_mad, dtype=np.float64)
 
     def fit_score(

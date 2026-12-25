@@ -31,7 +31,7 @@ from scipy.ndimage import maximum_filter
 from scipy.spatial import cKDTree
 import torch
 
-from jwst_peculiar.config import arcsec_per_pixel, sky_wcs, to_mjy_sr
+from jwst_peculiar.config import arcsec_per_pixel, sky_wcs, to_mjy_sr, written
 from jwst_peculiar.tierb.backbone import (
     NUM_BAND_TOKENS,
     PackedBandInputs,
@@ -55,7 +55,7 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import numpy.typing as npt
 
@@ -508,17 +508,11 @@ def _serialize_sample_npz(
 
 
 def _write_one_tar_shard(chunk: list[tuple[str, bytes]], dst: Path) -> str:
-    tmp = dst.with_name(f"{dst.name}.tmp")
-    try:
-        with tarfile.open(tmp, "w") as tf:
-            for name, payload in chunk:
-                info = tarfile.TarInfo(name=f"{name}.npz")
-                info.size = len(payload)
-                tf.addfile(info, io.BytesIO(payload))
-        tmp.replace(dst)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    with written(dst) as tmp, tarfile.open(tmp, "w") as tf:
+        for name, payload in chunk:
+            info = tarfile.TarInfo(name=f"{name}.npz")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
     return dst.as_uri()
 
 
@@ -535,13 +529,11 @@ def write_tar_shards(
         raise ValueError(msg)
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
+    uris: list[str] = []
     for s_idx, start in enumerate(range(0, len(samples), samples_per_shard)):
         chunk = samples[start : start + samples_per_shard]
-        written.append(
-            _write_one_tar_shard(chunk, out_dir / f"{prefix}_{s_idx:04d}.tar")
-        )
-    return written
+        uris.append(_write_one_tar_shard(chunk, out_dir / f"{prefix}_{s_idx:04d}.tar"))
+    return uris
 
 
 SKY_SPLIT_CELL_DEG = 0.05
@@ -645,14 +637,14 @@ def _write_spilled_shards(
     for d in out_dirs.values():
         d.mkdir(parents=True, exist_ok=True)
     pending: dict[str, list[tuple[str, bytes]]] = {"train": [], "val": []}
-    written: dict[str, list[str]] = {"train": [], "val": []}
+    uris: dict[str, list[str]] = {"train": [], "val": []}
 
     def _flush(sp: str) -> None:
         if not pending[sp]:
             return
-        idx = len(written[sp])
+        idx = len(uris[sp])
         dst = out_dirs[sp] / f"{field_name}_{sub or sp}_{idx:04d}.tar"
-        written[sp].append(_write_one_tar_shard(pending[sp], dst))
+        uris[sp].append(_write_one_tar_shard(pending[sp], dst))
         pending[sp].clear()
 
     for obj_idx, b_list in store.iter_objects():
@@ -670,7 +662,7 @@ def _write_spilled_shards(
             _flush(sp)
     _flush("train")
     _flush("val")
-    return written
+    return uris
 
 
 def _select_allowed_coords(
@@ -972,26 +964,38 @@ def collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
     )
 
 
+def iter_tar_npz(
+    tar_path: Path,
+    *,
+    rng: np.random.Generator | None = None,
+    keep: Callable[[str], bool] | None = None,
+) -> Iterator[tuple[str, bytes]]:
+    """Yield `(member_name, raw_bytes)` for each `.npz` entry in `tar_path`."""
+    with tarfile.open(tar_path, "r") as tf:
+        members = [m for m in tf.getmembers() if m.name.endswith(".npz")]
+        if keep is not None:
+            members = [m for m in members if keep(m.name)]
+        if rng is not None:
+            rng.shuffle(members)
+        for member in members:
+            extracted = tf.extractfile(member)
+            if extracted is not None:
+                yield member.name, extracted.read()
+
+
 def _iter_tar_samples(
     tar_path: Path, rng: np.random.Generator, *, shuffle: bool = True
 ) -> Iterator[dict[str, torch.Tensor]]:
     try:
-        with tarfile.open(tar_path, "r") as tf:
-            members = [m for m in tf.getmembers() if m.name.endswith(".npz")]
-            if shuffle:
-                rng.shuffle(members)
-            for member in members:
-                extracted = tf.extractfile(member)
-                if extracted is not None:
-                    raw = extracted.read()
-                    with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
-                        ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
-                        dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
-                    # RuntimeError bypasses the corrupt-shard handler below.
-                    if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
-                        msg = f"{member.name} in {tar_path.name} lies in a blind cone."
-                        raise RuntimeError(msg)
-                    yield unpack_sample_dict(raw, d4_k=int(rng.integers(0, 8)))
+        for name, raw in iter_tar_npz(tar_path, rng=rng if shuffle else None):
+            with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
+                ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
+                dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
+            # RuntimeError bypasses the corrupt-shard handler below.
+            if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
+                msg = f"{name} in {tar_path.name} lies in a blind cone."
+                raise RuntimeError(msg)
+            yield unpack_sample_dict(raw, d4_k=int(rng.integers(0, 8)))
     except (
         tarfile.TarError,
         EOFError,
@@ -1147,9 +1151,8 @@ def write_shard_manifest(
     if kept_digests:
         payload["shard_sha256"] = kept_digests
     dst = out_dir / filename
-    tmp = dst.with_name(f"{dst.name}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(dst)
+    with written(dst) as tmp:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return dst
 
 
@@ -1283,26 +1286,34 @@ def _run_local_harvest(args: argparse.Namespace) -> int:
         )
     else:
         merged = existing_shards
-    print(
-        json.dumps({
-            "manifest": str(
-                write_shard_manifest(
-                    out_dir,
-                    merged,
-                    filename=filename,
-                    blind=is_blind,
-                    digests=existing_digests,
-                )
-            ),
-            "fields": [field_name],
-            "bands": sorted(band_files),
-            "train_shards": len(merged["train"]),
-            "val_shards": len(merged["val"]),
-            "train_objects": _count_shard_objects(merged["train"]),
-            "val_objects": _count_shard_objects(merged["val"]),
-        })
+    _print_manifest_summary(
+        write_shard_manifest(
+            out_dir, merged, filename=filename, blind=is_blind, digests=existing_digests
+        ),
+        fields=[field_name],
+        shards=merged,
+        bands=sorted(band_files),
     )
     return 0
+
+
+def _print_manifest_summary(
+    manifest_p: Path,
+    *,
+    fields: list[str],
+    shards: dict[str, list[str]],
+    bands: list[str] | None = None,
+) -> None:
+    payload: dict[str, Any] = {"manifest": str(manifest_p), "fields": fields}
+    if bands is not None:
+        payload["bands"] = bands
+    payload.update({
+        "train_shards": len(shards["train"]),
+        "val_shards": len(shards["val"]),
+        "train_objects": _count_shard_objects(shards["train"]),
+        "val_objects": _count_shard_objects(shards["val"]),
+    })
+    print(json.dumps(payload))
 
 
 def _select_dja_fields(
@@ -1368,16 +1379,7 @@ def main(argv: list[str] | None = None) -> int:
             blind=args.blind,
             digests=existing_digests,
         )
-    print(
-        json.dumps({
-            "manifest": str(manifest_p),
-            "fields": chosen,
-            "train_shards": len(all_shards["train"]),
-            "val_shards": len(all_shards["val"]),
-            "train_objects": _count_shard_objects(all_shards["train"]),
-            "val_objects": _count_shard_objects(all_shards["val"]),
-        })
-    )
+    _print_manifest_summary(manifest_p, fields=chosen, shards=all_shards)
     return 0
 
 

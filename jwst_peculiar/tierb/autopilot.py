@@ -63,15 +63,20 @@ def _hardware_summary() -> dict[str, Any]:
     return info
 
 
-def _git_output(repo_dir: Path, args: list[str]) -> str:
-    proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
+def _git(
+    repo_dir: Path, args: list[str], *, check: bool = False
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
         ["git", *args],  # noqa: S607 The git executable is on PATH.
         cwd=repo_dir,
         capture_output=True,
         text=True,
-        check=True,
+        check=check,
     )
-    return proc.stdout.strip()
+
+
+def _git_output(repo_dir: Path, args: list[str]) -> str:
+    return _git(repo_dir, args, check=True).stdout.strip()
 
 
 def _git_ref() -> str:
@@ -79,26 +84,11 @@ def _git_ref() -> str:
 
 
 def _reset_to_fetched(repo_dir: Path) -> bool:
-    proc = subprocess.run(
-        ["git", "reset", "--hard", "FETCH_HEAD^{commit}"],  # noqa: S607 Git is on PATH.
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0
+    return _git(repo_dir, ["reset", "--hard", "FETCH_HEAD^{commit}"]).returncode == 0
 
 
 def _sync_repo_head(repo_dir: Path) -> str:
-    ref = _git_ref()
-    proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
-        ["git", "fetch", "origin", ref],  # noqa: S607 The git executable is on PATH.
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0:
+    if _git(repo_dir, ["fetch", "origin", _git_ref()]).returncode == 0:
         _reset_to_fetched(repo_dir)
     return _git_output(repo_dir, ["rev-parse", "--short", "HEAD"])
 
@@ -208,14 +198,7 @@ def _wait_for_git_fix(
     deadline = time.monotonic() + max(wait_sec, 0)
     while time.monotonic() < deadline:
         time.sleep(max(poll_sec, 1))
-        proc = subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
-            ["git", "fetch", "origin", ref],  # noqa: S607 Git is on PATH.
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
+        if _git(repo_dir, ["fetch", "origin", ref]).returncode != 0:
             continue
         remote_sha = _git_output(
             repo_dir, ["rev-parse", "--short", "FETCH_HEAD^{commit}"]

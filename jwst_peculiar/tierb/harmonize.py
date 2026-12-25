@@ -863,12 +863,14 @@ def _unify_entity_splits(
 def _near_indices(
     src_idx: Ints, ref_idx: Ints, *, xyz: Floats, buf_chord: float
 ) -> Ints:
-    if len(src_idx) == 0 or len(ref_idx) == 0:
+    src_ok = src_idx[np.all(np.isfinite(xyz[src_idx]), axis=1)]
+    ref_ok = ref_idx[np.all(np.isfinite(xyz[ref_idx]), axis=1)]
+    if len(src_ok) == 0 or len(ref_ok) == 0:
         return np.zeros(0, dtype=np.intp)
-    counts = cKDTree(xyz[ref_idx]).query_ball_point(
-        xyz[src_idx], r=buf_chord, return_length=True
+    counts = cKDTree(xyz[ref_ok]).query_ball_point(
+        xyz[src_ok], r=buf_chord, return_length=True
     )
-    return src_idx[np.asarray(counts, dtype=np.intp) > 0]
+    return src_ok[np.asarray(counts, dtype=np.intp) > 0]
 
 
 def _flag_boundary_exclude(

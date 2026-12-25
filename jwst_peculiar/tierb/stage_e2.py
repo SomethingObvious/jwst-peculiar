@@ -8,10 +8,8 @@ import io
 import json
 from pathlib import Path
 import sys
-import tarfile
 from typing import Any, cast
 
-from huggingface_hub import HfApi
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
@@ -27,18 +25,20 @@ from jwst_peculiar.tierb.backbone import (
 )
 from jwst_peculiar.tierb.cloud import (
     MAX_NONFINITE_STEPS,
+    bf16_autocast,
     file_sha256,
     git_sha,
-    hf_token_for_repo,
     move_packed,
     scheduled_lr,
     step_grad_finite,
     stream_shards_fifo,
+    upload_hf_files,
 )
 from jwst_peculiar.tierb.harmonize import SplitManifest, chord_from_arcsec, sky_xyz
 from jwst_peculiar.tierb.harvest import (
     DEFAULT_BLIND_HOLDOUTS,
     collate_packed,
+    iter_tar_npz,
     unpack_sample_dict,
 )
 from jwst_peculiar.tierb.spectral import (
@@ -140,15 +140,7 @@ def _is_blind_record(guard: SplitManifest, rec: SpecRecord) -> bool:
 
 
 def _iter_tar_spec_records(tar_path: Path) -> list[SpecRecord]:
-    out: list[SpecRecord] = []
-    with tarfile.open(tar_path, "r") as tf:
-        for member in tf.getmembers():
-            if not member.name.endswith(".npz"):
-                continue
-            fh = tf.extractfile(member)
-            if fh is not None:
-                out.append(_parse_spec_npz(fh.read()))
-    return out
+    return [_parse_spec_npz(raw) for _, raw in iter_tar_npz(tar_path)]
 
 
 def _shuffled_shard_urls(manifest_path: Path, split: str) -> list[str]:
@@ -221,15 +213,6 @@ def collate_spec_batch(
     )
 
 
-def _autocast(dev: torch.device) -> torch.amp.autocast:
-    return torch.amp.autocast(
-        device_type=dev.type,
-        dtype=torch.bfloat16,
-        enabled=dev.type == "cuda"
-        and bool(torch.cuda.is_bf16_supported(including_emulation=False)),
-    )
-
-
 def _mask_ivar_view(ivar: torch.Tensor, drop_prob: float) -> torch.Tensor:
     keep = torch.rand_like(ivar) >= drop_prob
     row_ok = (keep & (ivar > 0.0)).any(dim=1, keepdim=True)
@@ -246,7 +229,7 @@ def _pretrain_step(
     log_temp, bias, opt = head
     flux, ivar, lam, res_r = collate_spec_batch(batch, dev)
     opt.zero_grad(set_to_none=True)
-    with _autocast(dev):
+    with bf16_autocast(dev):
         z_a = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         z_b = enc(flux, _mask_ivar_view(ivar, MASK_DROP_PROB), lam_um=lam, res_r=res_r)
         loss = ipsw_siglip_loss(z_a, z_b, log_temp=log_temp, bias=bias)
@@ -314,24 +297,17 @@ def _match_tar_members(
     limit: int,
 ) -> list[tuple[bytes, int]]:
     hits: list[tuple[bytes, int]] = []
-    with tarfile.open(tar_path, "r") as tf:
-        for member in tf.getmembers():
-            if not member.name.endswith(".npz"):
-                continue
-            fh = tf.extractfile(member)
-            if fh is None:
-                continue
-            raw = fh.read()
-            with np.load(io.BytesIO(raw), allow_pickle=False) as z:
-                xyz = sky_xyz(
-                    np.array([float(z["ra_deg"])], dtype=np.float64),
-                    np.array([float(z["dec_deg"])], dtype=np.float64),
-                )[0]
-            dist, idx = tree.query(xyz, k=1)
-            if float(dist) <= chord:
-                hits.append((raw, int(idx)))
-                if len(hits) >= limit:
-                    break
+    for _, raw in iter_tar_npz(tar_path):
+        with np.load(io.BytesIO(raw), allow_pickle=False) as z:
+            xyz = sky_xyz(
+                np.array([float(z["ra_deg"])], dtype=np.float64),
+                np.array([float(z["dec_deg"])], dtype=np.float64),
+            )[0]
+        dist, idx = tree.query(xyz, k=1)
+        if float(dist) <= chord:
+            hits.append((raw, int(idx)))
+            if len(hits) >= limit:
+                break
     return hits
 
 
@@ -435,7 +411,7 @@ def _frozen_layer_tokens(
         packed = move_packed(
             collate_packed(samples[start : start + FROZEN_MICRO_BATCH]), dev
         )
-        with _autocast(dev):
+        with bf16_autocast(dev):
             _, r_dict, pad_valid = backbone.forward_tokens(
                 packed, spatial_mask=None, return_readouts=True
             )
@@ -454,7 +430,7 @@ def _align_step(
     log_temp, bias, opt = head
     z_spec, weights = targets
     opt.zero_grad(set_to_none=True)
-    with _autocast(z_spec.device):
+    with bf16_autocast(z_spec.device):
         loss = ipsw_siglip_loss(
             readout(*frozen),
             z_spec,
@@ -624,10 +600,6 @@ def encode_nirspec_gallery(
     )
 
 
-_file_sha256 = file_sha256
-_git_sha = git_sha
-
-
 def _load_frozen_backbone(
     preset: str, ckpt_path: Path, dev: torch.device
 ) -> JWSTFoundationBackbone:
@@ -666,18 +638,11 @@ def _save_and_upload_e2(
 ) -> None:
     ckpt_dst = work_dir / "engine2_omni_readout.pt"
     gal_dst = work_dir / "nirspec_gallery.npz"
-    torch.save(payload, ckpt_dst)
-    np.savez_compressed(gal_dst, **gallery)
-    if hf_repo:
-        api = HfApi(token=hf_token_for_repo(hf_repo))
-        api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
-        for fpath in (ckpt_dst, gal_dst):
-            api.upload_file(
-                path_or_fileobj=str(fpath),
-                path_in_repo=fpath.name,
-                repo_id=hf_repo,
-                repo_type="model",
-            )
+    with written(ckpt_dst) as tmp:
+        torch.save(payload, tmp)
+    with written(gal_dst) as tmp, tmp.open("wb") as fh:
+        np.savez_compressed(fh, **gallery)
+    upload_hf_files(hf_repo, [ckpt_dst, gal_dst])
 
 
 def _parse_e2_args(argv: list[str] | None) -> argparse.Namespace:
@@ -740,7 +705,7 @@ def _align_and_build_gallery(
     dev: torch.device,
 ) -> tuple[FrozenInlineSpectralReadout, dict[str, Any], dict[str, float], str]:
     # Hash before loading so a rolling checkpoint cannot drift during alignment.
-    backbone_sha = _file_sha256(args.backbone_ckpt)
+    backbone_sha = file_sha256(args.backbone_ckpt)
     backbone = _load_frozen_backbone(args.backbone_preset, args.backbone_ckpt, dev)
     pairs = match_image_spec_pairs(
         args.img_manifest, records, fifo_dir=args.work_dir / "fifo_img", split="train"
@@ -775,16 +740,7 @@ def _checkpoint_omni(
         torch.save({"spectral_preset": preset, "omni": omni.state_dict()}, tmp)
     if hf_repo:
         try:
-            api = HfApi(token=hf_token_for_repo(hf_repo))
-            api.create_repo(
-                repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
-            )
-            api.upload_file(
-                path_or_fileobj=str(dst),
-                path_in_repo=dst.name,
-                repo_id=hf_repo,
-                repo_type="model",
-            )
+            upload_hf_files(hf_repo, [dst])
         except Exception as exc:  # noqa: BLE001 Backup upload is best-effort.
             sys.stderr.write(f"[e2] omni backup upload failed: {exc!r}\n")
 
@@ -814,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         "align_stats": align_stats,
         "gallery_grade_filtered": gallery["gallery_grade_filtered"],
         "backbone_sha256": backbone_sha,
-        "git_sha": _git_sha(),
+        "git_sha": git_sha(),
         "seed": args.seed,
     }
     _save_and_upload_e2(

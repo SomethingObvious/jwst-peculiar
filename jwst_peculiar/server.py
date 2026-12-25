@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -30,6 +31,8 @@ _MIME: dict[str, str] = {
     ".woff2": "font/woff2",
 }
 logger = logging.getLogger(__name__)
+_LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?$")
+_MAX_PORT = 65535
 
 
 class _ConflictError(Exception):
@@ -122,16 +125,17 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def _from_elsewhere(self) -> bool:
         """Tell a request from the viewer's own page from one sent by another site."""
-        # Any page can send to localhost, and DNS rebinding can read the answers, but
-        # neither can fake these headers.
-        port = self.connection.getsockname()[1]
-        here = {f"127.0.0.1:{port}", f"localhost:{port}"}
-        if port == 80:  # noqa: PLR2004 Browsers omit the default HTTP port.
-            here.update({"127.0.0.1", "localhost"})
+        # Allow any valid loopback port so documented SSH port forwarding works
+        # when the local forwarded port differs from the remote viewer port.
+        host = self.headers.get("Host") or ""
+        m = _LOCAL_HOST_RE.match(host)
+        if m is None or (
+            m.group(1) is not None and not 1 <= int(m.group(1)) <= _MAX_PORT
+        ):
+            return True
         origin = self.headers.get("Origin")
         return (
-            self.headers.get("Host") not in here
-            or (origin is not None and origin.removeprefix("http://") not in here)
+            (origin is not None and origin != f"http://{host}")
             # A cross-site or cross-port localhost GET carries no Origin, so only
             # direct navigation or same-origin requests are accepted.
             or self.headers.get("Sec-Fetch-Site") not in {None, "none", "same-origin"}
@@ -145,9 +149,6 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             sub = path[4:]
             # List files are named by rank, so another list on this port reuses the
             # names and a cached copy would show the wrong object.
-            if sub == "verdicts.json":
-                with self.lock:
-                    return (*self.bundle.read(sub), False)
             return (*self.bundle.read(sub), False)
         target = (APP_DIR / path).resolve()
         if not target.is_relative_to(APP_DIR) or not target.is_file():

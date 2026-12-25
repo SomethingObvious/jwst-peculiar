@@ -360,9 +360,24 @@ def ranked(
 ) -> list[int]:
     """Return the top `n` systems by `score`, leaving out flagged and known objects."""
     lab = read_labels(cfg)
-    known = obj.t.id.isin(set(lab.id[lab.label == "known"])).to_numpy()
+    sky = Sky(obj.t)
+    known = obj.t.id.isin(set(lab.id[lab.label == "known"])).to_numpy(copy=True)
+    if known.any():
+        # Suppress sibling crops within the known object's own crop (or explicit
+        # radius) so a tiny known satellite does not hide a large unrelated galaxy.
+        hits = [
+            j
+            for i in np.flatnonzero(known)
+            for j in sky.near(
+                int(i),
+                radius=dedupe_arcsec
+                if dedupe_arcsec is not None
+                else float(sky.half[i]),
+            )
+        ]
+        known[hits] = True
     shown = np.where(obj.flagged | known, -np.inf, score)
-    order = Sky(obj.t).unique(np.argsort(-shown), n, tight_arcsec=dedupe_arcsec)
+    order = sky.unique(np.argsort(-shown), n, tight_arcsec=dedupe_arcsec)
     return [i for i in order if np.isfinite(shown[i])]
 
 
@@ -592,7 +607,7 @@ def label_main(cfg: Config, argv: list[str]) -> int:
     counts = np.bincount(y, minlength=3)
     if np.min(counts) < MIN_VERDICTS:
         msg = (
-            f"Need at least {MIN_VERDICTS} verdicts of each kind (artifact, not"
+            f"Need at least {MIN_VERDICTS} verdicts of each kind (artefact, not"
             " anomalous, and"
             " interesting or known),"
             f" have {counts.tolist()}."

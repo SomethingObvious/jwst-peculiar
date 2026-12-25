@@ -26,11 +26,13 @@ import urllib.parse
 import urllib.request
 
 import huggingface_hub
-from huggingface_hub.errors import RemoteEntryNotFoundError
+from huggingface_hub import CommitOperationAdd
+from huggingface_hub.errors import HfHubHTTPError, RemoteEntryNotFoundError
 import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 
+from jwst_peculiar.config import written
 from jwst_peculiar.tierb.autopilot import SESSION_START_ENV, WALL_STOP_EXIT_CODE
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
@@ -57,7 +59,7 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
 DEFAULT_FIFO_SLOTS = 8
 MAX_WALL_SECONDS = 11.0 * 3600.0
@@ -77,6 +79,7 @@ CEILING_ARC_KS_MAX = 0.12
 CEILING_SED_AUC_MIN = 0.80
 CEILING_WHT_TOL = 1e-2
 CEILING_BRIGHT_TOL = 0.05
+CEILING_CHROM_MAX = 3.5
 CEILING_ART_RHO_MIN = 0.50
 CEILING_CLEAN_RHO_MAX = 0.20
 CEILING_POS_COS_MIN = 0.95
@@ -262,7 +265,34 @@ def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -
             return
 
 
-_download_direct = download_file
+def bf16_autocast(device: torch.device) -> torch.amp.autocast:
+    """Return a CUDA BF16 autocast context, excluding emulated BF16 (e.g. T4)."""
+    return torch.amp.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=(
+            device.type == "cuda"
+            and bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        ),
+    )
+
+
+def upload_hf_files(hf_repo: str | None, paths: Sequence[Path]) -> None:
+    """Create a private HF model repo if needed and upload each file to its root."""
+    if not hf_repo:
+        return
+    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
+    api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+    for fp in paths:
+        if not fp.exists():
+            msg = f"Expected output artifact is missing: {fp}"
+            raise FileNotFoundError(msg)
+        api.upload_file(
+            path_or_fileobj=str(fp),
+            path_in_repo=fp.name,
+            repo_id=hf_repo,
+            repo_type="model",
+        )
 
 
 def _put_stop_aware(
@@ -326,7 +356,7 @@ def stream_shards_fifo(
     fifo_dir.mkdir(parents=True, exist_ok=True)
     buf: queue.Queue[Path | BaseException | None] = queue.Queue(maxsize=max_slots)
     stop = threading.Event()
-    fetch = partial(_download_direct, stop=stop) if downloader is None else downloader
+    fetch = partial(download_file, stop=stop) if downloader is None else downloader
     worker = threading.Thread(
         target=_fifo_producer,
         args=(shard_urls,),
@@ -398,7 +428,7 @@ class AtomicCheckpointSyncer:
         self._consecutive_failures = 0
 
     def should_checkpoint(self) -> bool:
-        """Return True when the 35-minute checkpoint cadence has elapsed."""
+        """Return True when the checkpoint interval has elapsed."""
         return (time.monotonic() - self.t_last_ckpt) >= self.interval_s
 
     def wall_expired(self) -> bool:
@@ -429,8 +459,8 @@ class AtomicCheckpointSyncer:
         try:
             self.wait_sync()
         except Exception as exc:
-            if self._thread is not None:
-                # Keep the fresh local checkpoint before surfacing the upload timeout.
+            if self._thread is not None or _is_permanent_sync_error(exc):
+                # Keep the fresh local checkpoint before surfacing the error.
                 with contextlib.suppress(OSError):
                     tmp.replace(dst)
                 raise
@@ -471,34 +501,93 @@ class AtomicCheckpointSyncer:
 
 def _atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f"{dst.name}.tmp")
-    try:
-        shutil.copy2(src, tmp)
-        tmp.replace(dst)
-    except BaseException:
+    for stale in dst.parent.glob(f"{dst.stem}.part-*{dst.suffix}"):
         with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
+            stale.unlink(missing_ok=True)
+    with written(dst) as tmp:
+        shutil.copy2(src, tmp)
+
+
+class _PermanentSyncError(RuntimeError):
+    """Non-transient checkpoint sync failure that must halt training immediately."""
+
+
+def _is_permanent_sync_error(exc: BaseException) -> bool:
+    if isinstance(exc, _PermanentSyncError):
+        return True
+    if isinstance(exc, HfHubHTTPError):
+        code = exc.response.status_code
+        return code in {401, 403} or (
+            code == 400 and "storage limit" in str(exc).lower()  # noqa: PLR2004 HTTP 400 quota error.
+        )
+    return False
+
+
+def _remote_ckpt_step(hf_repo: str, token: str | None) -> int | None:
+    try:
+        meta_path = Path(
+            huggingface_hub.hf_hub_download(
+                repo_id=hf_repo,
+                filename="ckpt_step.json",
+                repo_type="model",
+                token=token,
+            )
+        )
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return int(data["step"]) if isinstance(data, dict) and "step" in data else None
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
-    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
+    token = hf_token_for_repo(hf_repo)
+    api = huggingface_hub.HfApi(token=token)
     if hf_repo not in created:
         api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
         created.add(hf_repo)
-    api.upload_file(
-        path_or_fileobj=str(src),
-        path_in_repo=src.name,
-        repo_id=hf_repo,
-        repo_type="model",
+    local_step = (
+        _ckpt_step(src) if src.name == "ckpt_latest.pt" and src.is_file() else -1
     )
+    if local_step >= 0:
+        remote_step = _remote_ckpt_step(hf_repo, token)
+        if remote_step is not None and remote_step > local_step:
+            msg = (
+                f"Refusing to overwrite {hf_repo} step {remote_step} with older "
+                f"local step {local_step}."
+            )
+            raise _PermanentSyncError(msg)
+        step_bytes = json.dumps({"step": local_step}).encode("utf-8")
+        api.create_commit(
+            repo_id=hf_repo,
+            repo_type="model",
+            commit_message=f"Checkpoint step {local_step}",
+            operations=[
+                CommitOperationAdd(path_in_repo=src.name, path_or_fileobj=str(src)),
+                CommitOperationAdd(
+                    path_in_repo="ckpt_step.json", path_or_fileobj=step_bytes
+                ),
+            ],
+        )
+    else:
+        api.upload_file(
+            path_or_fileobj=str(src),
+            path_in_repo=src.name,
+            repo_id=hf_repo,
+            repo_type="model",
+        )
     if src.name == "ckpt_latest.pt":
-        with contextlib.suppress(Exception):
+        try:
             api.super_squash_history(
                 repo_id=hf_repo,
                 repo_type="model",
                 commit_message="Squash rolling checkpoint LFS history",
             )
+        except Exception as exc:  # noqa: BLE001 Non-fatal squash failure must still be visible.
+            sys.stderr.write(
+                f"[tierb.cloud] WARNING: super_squash_history failed for {hf_repo}: "
+                f"{exc}\n"
+            )
+            sys.stderr.flush()
 
 
 def _make_remote_sync_fn(
@@ -540,41 +629,71 @@ def _ckpt_step(path: Path) -> int:
     return int(raw.get("step", -1)) if isinstance(raw, dict) else -1
 
 
+def _hf_restore_candidate(hf_repo: str, local_step: int) -> Path | None:
+    token = hf_token_for_repo(hf_repo)
+    huggingface_hub.HfApi(token=token).create_repo(
+        repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+    )
+    if local_step >= 0:
+        remote_step = _remote_ckpt_step(hf_repo, token)
+        if remote_step is not None and remote_step <= local_step:
+            return None
+    with contextlib.suppress(RemoteEntryNotFoundError):
+        return Path(
+            huggingface_hub.hf_hub_download(
+                repo_id=hf_repo,
+                filename="ckpt_latest.pt",
+                repo_type="model",
+                token=token,
+            )
+        )
+    return None
+
+
+def _safe_remote_candidate(
+    label: str, fetch: Callable[[], Path | None], local_step: int
+) -> tuple[int, Path] | None:
+    try:
+        path = fetch()
+        if path is None:
+            return None
+        return _ckpt_step(path), path
+    except Exception as exc:
+        if local_step < 0:
+            raise
+        sys.stderr.write(
+            f"[tierb.cloud] WARNING: ignoring {label} restore error ({exc}); "
+            f"keeping local step {local_step}.\n"
+        )
+        return None
+
+
 def _restore_checkpoint_from_sync(
     local_dir: Path, sync_dir: Path | None, hf_repo: str | None = None
 ) -> None:
     local_ckpt = local_dir / "ckpt_latest.pt"
-    if local_ckpt.exists():
-        return
-    candidates: list[Path] = []
+    local_step = _ckpt_step(local_ckpt) if local_ckpt.exists() else -1
+    candidates: list[tuple[int, Path]] = (
+        [(local_step, local_ckpt)] if local_step >= 0 else []
+    )
+    sources: list[tuple[str, Callable[[], Path | None]]] = []
     if sync_dir is not None:
-        remote_ckpt = sync_dir / "ckpt_latest.pt"
-        if remote_ckpt.exists():
-            candidates.append(remote_ckpt)
+        drive_ckpt = sync_dir / "ckpt_latest.pt"
+        sources.append(("Drive", lambda: drive_ckpt if drive_ckpt.exists() else None))
     if hf_repo is not None:
-        token = hf_token_for_repo(hf_repo)
-        huggingface_hub.HfApi(token=token).create_repo(
-            repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
-        )
-        with contextlib.suppress(RemoteEntryNotFoundError):
-            candidates.append(
-                Path(
-                    huggingface_hub.hf_hub_download(
-                        repo_id=hf_repo,
-                        filename="ckpt_latest.pt",
-                        repo_type="model",
-                        token=token,
-                    )
-                )
-            )
+        sources.append(("Hub", partial(_hf_restore_candidate, hf_repo, local_step)))
+    for label, fetch in sources:
+        cand = _safe_remote_candidate(label, fetch, local_step)
+        if cand is not None:
+            candidates.append(cand)
     if not candidates:
         return
-    scored = [(_ckpt_step(p), p) for p in candidates]
-    best_step, newest = max(scored, key=lambda item: item[0])
+    best_step, newest = max(candidates, key=lambda item: item[0])
     if best_step < 0:
         msg = "All remote checkpoints are corrupt or unreadable."
         raise RuntimeError(msg)
-    _atomic_copy(newest, local_ckpt)
+    if newest != local_ckpt:
+        _atomic_copy(newest, local_ckpt)
 
 
 def safe_colab_unassign() -> None:
@@ -608,14 +727,8 @@ def export_inference_safetensors(
         meta["seed"] = str(seed)
     if manifest_sha256:
         meta["manifest_sha256"] = manifest_sha256
-    tmp = dst.with_name(f"{dst.name}.tmp")
-    try:
+    with written(dst) as tmp:
         save_file(tensors, str(tmp), metadata=meta)
-        tmp.replace(dst)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
     return dst
 
 
@@ -778,6 +891,20 @@ def _sample_jepa_spatial_mask(
     return mask
 
 
+def _slice_packed(packed: PackedBandInputs, keep: torch.Tensor) -> PackedBandInputs:
+    if bool(keep.all()):
+        return packed
+    return PackedBandInputs(
+        flux_ref=packed.flux_ref[keep],
+        wht_cal=packed.wht_cal[keep],
+        m_opt=packed.m_opt[keep],
+        batch_idx=packed.batch_idx[keep],
+        stream_id=packed.stream_id[keep],
+        band_slot=packed.band_slot[keep],
+        batch_size=packed.batch_size,
+    )
+
+
 def _apply_band_dropout(
     packed: PackedBandInputs, *, drop_prob: float = 0.35
 ) -> PackedBandInputs:
@@ -794,17 +921,7 @@ def _apply_band_dropout(
         0, packed.batch_idx, order, reduce="amin", include_self=False
     )
     keep[first_pos] = True
-    if bool(keep.all()):
-        return packed
-    return PackedBandInputs(
-        flux_ref=packed.flux_ref[keep],
-        wht_cal=packed.wht_cal[keep],
-        m_opt=packed.m_opt[keep],
-        batch_idx=packed.batch_idx[keep],
-        stream_id=packed.stream_id[keep],
-        band_slot=packed.band_slot[keep],
-        batch_size=packed.batch_size,
-    )
+    return _slice_packed(packed, keep)
 
 
 _MIN_BANDS_FOR_DROP = 4
@@ -837,17 +954,7 @@ def _apply_band_consistency_dropout(
         idx = torch.nonzero(packed.batch_idx == b, as_tuple=False).flatten()
         perm = torch.randperm(len(idx), device=dev)[:n_drop]
         keep[idx[perm]] = False
-    if bool(keep.all()):
-        return packed
-    return PackedBandInputs(
-        flux_ref=packed.flux_ref[keep],
-        wht_cal=packed.wht_cal[keep],
-        m_opt=packed.m_opt[keep],
-        batch_idx=packed.batch_idx[keep],
-        stream_id=packed.stream_id[keep],
-        band_slot=packed.band_slot[keep],
-        batch_size=packed.batch_size,
-    )
+    return _slice_packed(packed, keep)
 
 
 def _dense_patch_health(
@@ -896,14 +1003,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
     else:
         s_packed = _apply_band_dropout(packed) if student.training else packed
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
-    with torch.amp.autocast(
-        device_type=device.type,
-        dtype=torch.bfloat16,
-        enabled=(
-            device.type == "cuda"
-            and bool(torch.cuda.is_bf16_supported(including_emulation=False))
-        ),
-    ):
+    with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
             s_packed, spatial_mask=sp_mask, return_readouts=False
         )
@@ -1320,6 +1420,7 @@ def _ceiling_passes(ceil: dict[str, Any]) -> bool:
         and float(inv.get("spike_adjacent_pos_cos", 0.0)) > CEILING_POS_COS_MIN
         and float(inv.get("tied_evt_constant_max", 1.0)) == 0.0
         and float(inv.get("dpp_top1pct_order_ok", 0.0)) == 1.0
+        and float(inv.get("achromatic_star_chrom_max", math.inf)) < CEILING_CHROM_MAX
     )
     man_ok = (
         float(man.get("zhulong_eb_pair_bits", 0.0)) > CEILING_PAIR_BITS_MIN
@@ -1372,9 +1473,8 @@ def run_stage0_gates(
             )
             ceil["pass"] = _ceiling_passes(ceil)
             report["gate_0_5_detectability_ceiling"] = ceil
-        (work_dir / "stage0_report.json").write_text(
-            json.dumps(report, indent=2), encoding="utf-8"
-        )
+        with written(work_dir / "stage0_report.json") as tmp:
+            tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report
     finally:
         try:
@@ -1517,7 +1617,7 @@ def train_steps(
     unassign: bool = False,
     options: TrainOptions | None = None,
 ) -> dict[str, Any]:
-    """Run the resumable Engine 1 training loop with atomic 35-minute checkpoints."""
+    """Run the resumable Engine 1 training loop with atomic periodic checkpoints."""
     opts = TrainOptions() if options is None else options
     syncer = AtomicCheckpointSyncer(
         work_dir / "ckpts",
@@ -1620,7 +1720,11 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
         "--band-drop-prob",
         type=float,
         default=0.0,
-        help="Band-drop consistency prob (0.0 uses 35%% default; >0 overrides it).",
+        help=(
+            "0 drops each band at 35%% with no consistency loss. Above 0, this is "
+            "the chance that an object with 4 or more bands loses 1 or 2 of them, "
+            "and it adds the consistency loss."
+        ),
     )
     parser.add_argument("--band-drop-weight", type=float, default=0.25)
     parser.add_argument("--init-weights", type=Path, default=None)

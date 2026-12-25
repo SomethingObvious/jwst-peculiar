@@ -491,6 +491,11 @@ def _check_bands(path: Path, cfg: Config) -> None:
             " names in capitals), and {field} unless the config lists its fields."
         )
         raise SystemExit(msg)
+    try:
+        cfg.pattern.format(field="f", band="f115w", BAND="F115W")
+    except (KeyError, ValueError, IndexError, AttributeError, TypeError) as err:
+        msg = f"{path}'s pattern {cfg.pattern!r} has an invalid placeholder: {err}."
+        raise SystemExit(msg) from err
     if cfg.pattern.count("{field}") > 1 and not cfg.fields:
         msg = f"{path}'s pattern has {{field}} twice, so the config needs to list its"
         msg += " fields."
@@ -503,10 +508,54 @@ def _check_bands(path: Path, cfg: Config) -> None:
         raise SystemExit(msg)
 
 
-def _names(value: str | list[object], *, keep_case: bool) -> tuple[str, ...]:
+def _names(path: Path, key: str, value: object, *, keep_case: bool) -> tuple[str, ...]:
     # Papers write F115W, but the column names and every test use f115w.
-    names = [str(value)] if isinstance(value, str) else [str(v) for v in value]
-    return tuple(names if keep_case else (n.lower() for n in names))
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, list) or not all(isinstance(v, str) for v in items):
+        msg = f"{path}'s {key} must be a name or list of quoted strings, not {value!r}."
+        raise SystemExit(msg)
+    return tuple(items if keep_case else (n.lower() for n in items))
+
+
+def _finite_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise TypeError
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError
+    return fv
+
+
+def _setting_tuple(key: str, value: object) -> tuple[Any, ...]:
+    items = (
+        [value]
+        if isinstance(value, str | int | float) and not isinstance(value, bool)
+        else value
+    )
+    if not isinstance(items, list):
+        raise TypeError
+    if key == "psf_sharpest":
+        return tuple(_finite_float(v) for v in items)
+    out_s: list[str] = []
+    for v in items:
+        if not isinstance(v, str):
+            raise TypeError
+        out_s.append(v.lower())
+    return tuple(out_s)
+
+
+def _setting_value(default: object, key: str, value: object) -> object:
+    if isinstance(default, tuple):
+        return _setting_tuple(key, value)
+    if isinstance(default, int):
+        if isinstance(value, bool):
+            raise TypeError
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            return int(value)
+        raise TypeError
+    return _finite_float(value)
 
 
 def _check_sizes(path: Path, s: Settings) -> None:
@@ -528,13 +577,7 @@ def _settings(path: Path, raw: object) -> Settings:
     for key, value in raw.items():
         default = getattr(Settings(), key)
         try:
-            if isinstance(default, tuple):
-                items = [value] if isinstance(value, str | float | int) else value
-                args[key] = tuple(
-                    float(v) if key == "psf_sharpest" else str(v).lower() for v in items
-                )
-            else:
-                args[key] = type(default)(value)
+            args[key] = _setting_value(default, key, value)
         except (TypeError, ValueError) as err:
             msg = (
                 f"{path}'s settings {key} can't be {value!r}, as it's like {default!r}."
@@ -560,7 +603,7 @@ def _settings(path: Path, raw: object) -> Settings:
 def _unknown(path: Path, raw: dict[str, Any], known: set[str], *, what: str) -> None:
     for key in raw:
         if key not in known:
-            near = difflib.get_close_matches(key, known, n=1)
+            near = difflib.get_close_matches(str(key), known, n=1)
             hint = f" Did you mean {near[0]!r}?" if near else ""
             msg = (
                 f"{path} has an unknown {what} {key!r}.{hint} It knows {sorted(known)}."
@@ -610,22 +653,56 @@ def _parse_roll(path: Path, value: object) -> tuple[float, ...]:
     return tuple(out)
 
 
+def _require_str(path: Path, key: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        msg = f"{path}'s {key} must be a non-empty string, not {value!r}."
+        raise SystemExit(msg)
+    return value
+
+
+def _resolve_paths(
+    path: Path, raw: dict[str, Any], args: dict[str, Any], *, here: Path
+) -> None:
+    args["out"] = here / _require_str(path, "out", raw["out"])
+    raw_pat = _require_str(path, "pattern", raw["pattern"])
+    escaped_here = Path(here.as_posix().replace("{", "{{").replace("}", "}}"))
+    args["pattern"] = (escaped_here / raw_pat).as_posix()
+    for key in ("stars", "artefacts", "label_model"):
+        if key in raw:
+            if key == "artefacts" and raw[key] is False:
+                args[key] = None
+            else:
+                args[key] = _path_arg(
+                    path, key, _require_str(path, key, raw[key]), here=here
+                )
+    if "gaia" in raw:
+        val = raw["gaia"]
+        if isinstance(val, str):
+            args["gaia"] = _path_arg(path, "gaia", val, here=here)
+        elif not isinstance(val, bool):
+            msg = f"{path}'s gaia must be true, false, or a file path, not {val!r}."
+            raise SystemExit(msg)
+
+
 def _resolve(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
-    here = path.resolve().parent
     args = dict(raw)
-    args["out"] = here / raw["out"]
-    args["pattern"] = (here / raw["pattern"]).as_posix()
+    args["name"] = _require_str(path, "name", raw["name"])
+    _resolve_paths(path, raw, args, here=path.resolve().parent)
+    if "hdu" in raw and (
+        isinstance(raw["hdu"], bool) or not isinstance(raw["hdu"], int | str)
+    ):
+        msg = f"{path}'s hdu must be an integer or extension name, not {raw['hdu']!r}."
+        raise SystemExit(msg)
+    for key in ("device", "detect"):
+        if key in raw:
+            val = _require_str(path, key, raw[key])
+            args[key] = val.lower() if key == "detect" else val
     _check_tile(path, raw)
     if "roll" in raw:
         args["roll"] = _parse_roll(path, raw["roll"])
-    for key in ("stars", "gaia", "artefacts", "label_model"):
-        if isinstance(raw.get(key), str):
-            args[key] = _path_arg(path, key, raw[key], here=here)
     for key in ("bands", "colour", "fields"):
         if key in raw:
-            args[key] = _names(raw[key], keep_case=key == "fields")
-    if "detect" in raw:
-        args["detect"] = str(raw["detect"]).lower()
+            args[key] = _names(path, key, raw[key], keep_case=key == "fields")
     args["settings"] = _settings(path, raw.get("settings", {}))
     if len(args.get("colour", RGB)) != len(RGB):
         msg = f"{path}'s colour needs three bands, red to blue, not {args['colour']}."
@@ -653,11 +730,11 @@ def read_config(path: Path) -> Config:
         raise SystemExit(msg)
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as err:
-        msg = f"{path} isn't valid YAML: {err}"
+    except (yaml.YAMLError, UnicodeDecodeError) as err:
+        msg = f"{path} isn't valid YAML in UTF-8: {err}"
         raise SystemExit(msg) from err
     if not isinstance(raw, dict):
-        msg = f"{path} should be a list of keys like name: and pattern:, not {raw!r}."
+        msg = f"{path} should hold keys such as name: and pattern:, not {raw!r}."
         raise SystemExit(msg)
     _check_keys(path, raw)
     raw = {k: v for k, v in raw.items() if v is not None}

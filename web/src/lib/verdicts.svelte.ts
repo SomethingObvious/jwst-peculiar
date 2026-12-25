@@ -1,35 +1,10 @@
 import { SvelteMap } from 'svelte/reactivity';
 import type { Bundle, VerdictRecord } from './types';
-import {
-  readImport,
-  removeKey,
-  responseReason,
-  verdictsToCsv,
-  writeJson,
-  type Change,
-  type Pending,
-} from './verdicts_io';
-import {
-  EMPTY,
-  formatOrphanNotice,
-  loadStoredPending,
-  mergeSlotForWrite,
-  postVerdict,
-  readLocalVerdicts,
-  readOwnSlot,
-  resolveDoneState,
-  resolvePendingStorageKey,
-  resolveSlotForSend,
-  shouldClearSlot,
-  toVerdictRecord,
-  writeLocalVerdicts,
-  type Incoming,
-  type OwnSlot,
-  type SaveState,
-  type WrittenSlot,
-} from './verdicts_sync';
+import * as io from './verdicts_io';
+import * as sync from './verdicts_sync';
 
-export { readImport, type SaveState };
+export { readImport } from './verdicts_io';
+export type { SaveState } from './verdicts_sync';
 
 const now = () => new Date().toISOString();
 
@@ -40,7 +15,7 @@ const now = () => new Date().toISOString();
  */
 export class Verdicts {
   readonly map = new SvelteMap<string, VerdictRecord>();
-  state = $state<SaveState>({ kind: 'idle' });
+  state = $state<sync.SaveState>({ kind: 'idle' });
   storageOk = $state(true);
 
   private readonly writable: boolean;
@@ -52,15 +27,19 @@ export class Verdicts {
   private readonly known: Set<string>;
   private readonly coords: Map<string, [number, number]>;
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This map is only read on unload, never by the UI.
-  private queue = new Map<string, Pending>();
+  private queue = new Map<string, io.Pending>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Tracks the last value written by this tab for each slot.
-  private writtenSlots = new Map<string, WrittenSlot>();
+  private writtenSlots = new Map<string, sync.WrittenSlot>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Maps each tile key to its active localStorage key (secondary when orphaned).
   private slotKeys = new Map<string, string>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- This holds snapshots before optimistic edits for rollback on server refusal.
   private confirmed = new Map<string, VerdictRecord | undefined>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Tracks local edit epochs so in-flight refreshes never clobber fresh edits.
   private touchedAt = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Tracks read-only edits not yet saved to localStorage.
+  private unsaved = new Set<string>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- Published verdicts.json stamps for legacy localStorage comparisons.
+  private published = new Map<string, string>();
   private editEpoch = 0;
   private orphanNotice: { count: number; summary: string } | null = null;
   private flushing = false;
@@ -84,7 +63,7 @@ export class Verdicts {
   }
 
   private resolveStorageKey(key: string): string {
-    return resolvePendingStorageKey(
+    return sync.resolvePendingStorageKey(
       this.pendingPrefix,
       key,
       this.slotKeys,
@@ -97,24 +76,17 @@ export class Verdicts {
   }
 
   private applyServerSnapshot(
-    all: Record<string, Incoming>,
+    all: Record<string, sync.Incoming>,
     sinceEpoch?: number,
   ): void {
-    const keep = (k: string) =>
-      this.queue.has(k) ||
-      (sinceEpoch !== undefined && (this.touchedAt.get(k) ?? 0) > sinceEpoch);
-    for (const [k, v] of Object.entries(all)) {
-      if (!keep(k)) {
-        this.map.set(k, toVerdictRecord(v));
-      }
-    }
-    if (sinceEpoch !== undefined) {
-      for (const k of [...this.map.keys()]) {
-        if (!(k in all) && !keep(k)) {
-          this.map.delete(k);
-        }
-      }
-    }
+    sync.applySnapshotToMap(
+      this.map,
+      all,
+      (k) =>
+        this.queue.has(k) ||
+        (sinceEpoch !== undefined && (this.touchedAt.get(k) ?? 0) > sinceEpoch),
+      sinceEpoch !== undefined,
+    );
   }
 
   async refreshFromServer(): Promise<void> {
@@ -126,7 +98,7 @@ export class Verdicts {
       const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
       if (res.ok) {
         this.applyServerSnapshot(
-          (await res.json()) as Record<string, Incoming>,
+          (await res.json()) as Record<string, sync.Incoming>,
           startEpoch,
         );
       }
@@ -136,13 +108,13 @@ export class Verdicts {
   }
 
   private recoverPending(): string[] {
-    const { recovered, persisted, orphaned } = loadStoredPending(
+    const { recovered, persisted, orphaned } = sync.loadStoredPending(
       this.pendingPrefix,
       this.legacyPendingKey,
       this.coords,
       (k, p) => {
         const sk = this.resolveStorageKey(k);
-        return this.persistItem(k, sk, readOwnSlot(sk, this.coords), p, p).ok;
+        return this.persistItem(k, sk, sync.readOwnSlot(sk, this.coords), p, p).ok;
       },
     );
     for (const entry of persisted) {
@@ -157,7 +129,11 @@ export class Verdicts {
       if (!this.confirmed.has(p.key)) {
         this.confirmed.set(p.key, this.map.get(p.key));
       }
-      this.map.set(p.key, { ...(this.map.get(p.key) ?? EMPTY), ...p, updated: now() });
+      this.map.set(p.key, {
+        ...(this.map.get(p.key) ?? sync.EMPTY),
+        ...p,
+        updated: now(),
+      });
       this.queue.set(p.key, p);
     }
     return orphaned;
@@ -167,9 +143,9 @@ export class Verdicts {
     try {
       const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
       if (res.ok) {
-        this.applyServerSnapshot((await res.json()) as Record<string, Incoming>);
+        this.applyServerSnapshot((await res.json()) as Record<string, sync.Incoming>);
       } else if (this.writable) {
-        throw new Error(await responseReason(res));
+        throw new Error(await io.responseReason(res));
       }
     } catch (err) {
       if (this.writable) {
@@ -185,7 +161,7 @@ export class Verdicts {
           }
         });
       }
-      const notice = formatOrphanNotice(orphaned);
+      const notice = sync.formatOrphanNotice(orphaned);
       if (notice) {
         this.orphanNotice = notice;
         this.state = { kind: 'orphaned', ...notice };
@@ -194,6 +170,9 @@ export class Verdicts {
         void this.flush();
       }
     } else {
+      for (const [k, v] of this.map) {
+        this.published.set(k, v.updated);
+      }
       this.mergeLocal();
       addEventListener('storage', (e) => {
         if (e.key === this.localKey) {
@@ -204,12 +183,14 @@ export class Verdicts {
   }
 
   private mergeLocal() {
-    for (const [k, v] of readLocalVerdicts(this.localKey, this.coords)) {
-      if ((this.map.get(k)?.updated ?? '') < v.updated) {
-        this.map.set(k, v);
-      }
-    }
-    this.state = { kind: 'local', count: this.reviewedCount() };
+    this.state = sync.mergeLocalIntoMap(
+      this.localKey,
+      this.map,
+      this.known,
+      this.coords,
+      this.published,
+      this.unsaved,
+    );
   }
 
   get(key: string): VerdictRecord | undefined {
@@ -230,8 +211,8 @@ export class Verdicts {
     return n;
   }
 
-  private applyChange(key: string, change: Change, stamp: string): boolean {
-    const prev = this.map.get(key) ?? EMPTY;
+  private applyChange(key: string, change: io.Change, stamp: string): boolean {
+    const prev = this.map.get(key) ?? sync.EMPTY;
     const next: VerdictRecord = { ...prev, ...change, updated: stamp };
     const same =
       next.verdict === prev.verdict &&
@@ -253,15 +234,15 @@ export class Verdicts {
       const posFields = pos ? { ra: pos[0], dec: pos[1] } : {};
       const sk = this.resolveStorageKey(key);
       const written = this.writtenSlots.get(key);
-      const slot = readOwnSlot(sk, this.coords);
+      const slot = sync.readOwnSlot(sk, this.coords);
       const prior =
         written !== undefined &&
         !written.stale &&
         (slot.status === 'missing' || slot.status === 'ok')
           ? undefined
           : this.queue.get(key);
-      const delta: Pending = { key, ...posFields, ...change };
-      const item: Pending = { ...prior, ...delta };
+      const delta: io.Pending = { key, ...posFields, ...change };
+      const item: io.Pending = { ...prior, ...delta };
       const { merged } = this.persistItem(key, sk, slot, item, delta);
       this.queue.set(key, merged);
     }
@@ -271,13 +252,13 @@ export class Verdicts {
   private persistItem(
     key: string,
     sk: string,
-    slot: OwnSlot,
-    item: Pending,
-    delta: Pending,
-  ): { ok: boolean; merged: Pending } {
+    slot: sync.OwnSlot,
+    item: io.Pending,
+    delta: io.Pending,
+  ): { ok: boolean; merged: io.Pending } {
     const prev = this.writtenSlots.get(key);
-    const merged = mergeSlotForWrite(slot, prev, item, delta);
-    const ok = writeJson(sk, merged);
+    const merged = sync.mergeSlotForWrite(slot, prev, item, delta);
+    const ok = io.writeJson(sk, merged);
     this.storageOk = ok;
     this.slotKeys.set(key, sk);
     if (ok) {
@@ -291,22 +272,35 @@ export class Verdicts {
     return { ok, merged };
   }
 
-  private commit() {
+  private commit(changedKeys: Iterable<string>) {
     if (this.writable) {
       void this.flush();
-    } else {
+      return;
+    }
+    for (const k of changedKeys) {
+      this.unsaved.add(k);
+    }
+    this.storageOk = sync.writeChangedLocal(
+      this.localKey,
+      this.unsaved,
+      this.map,
+      this.coords,
+    );
+    if (this.storageOk) {
+      this.unsaved.clear();
       this.mergeLocal();
-      this.storageOk = writeLocalVerdicts(this.localKey, this.map, this.coords);
+    } else {
+      this.state = { kind: 'local', count: this.reviewedCount() };
     }
   }
 
-  private settle(key: string, item: Pending, sent: Pending, refused: boolean) {
+  private settle(key: string, item: io.Pending, sent: io.Pending, refused: boolean) {
     this.editEpoch += 1;
     this.touchedAt.set(key, this.editEpoch);
     // Only drop it if nothing newer for this key arrived while the request was out.
     if (this.queue.get(key) !== item) {
       if (!refused) {
-        const prior = this.confirmed.get(key) ?? EMPTY;
+        const prior = this.confirmed.get(key) ?? sync.EMPTY;
         this.confirmed.set(key, { ...prior, ...sent, updated: now() });
       }
       return;
@@ -316,8 +310,8 @@ export class Verdicts {
     this.queue.delete(key);
     this.writtenSlots.delete(key);
     this.slotKeys.delete(key);
-    if (shouldClearSlot(readOwnSlot(sk, this.coords), sent, written)) {
-      removeKey(sk);
+    if (sync.shouldClearSlot(sync.readOwnSlot(sk, this.coords), sent, written)) {
+      io.removeKey(sk);
     }
     if (refused) {
       const prior = this.confirmed.get(key);
@@ -330,9 +324,9 @@ export class Verdicts {
     this.confirmed.delete(key);
   }
 
-  update(key: string, change: Change) {
+  update(key: string, change: io.Change) {
     if (this.applyChange(key, change, now())) {
-      this.commit();
+      this.commit([key]);
     }
   }
 
@@ -352,23 +346,25 @@ export class Verdicts {
     let rejected: { key: string; error: string } | null = initialRejected;
     const conflicted: string[] = [];
     let conflictError: string | null = null;
+    let refreshed = false;
     const pickNext = () =>
       [...this.queue.entries()].find(([k]) => !conflicted.includes(k));
     try {
       for (let cur = pickNext(); cur; cur = pickNext()) {
         const [key, item] = cur;
         const written = this.writtenSlots.get(key);
-        const slot = readOwnSlot(this.resolveStorageKey(key), this.coords);
+        const slot = sync.readOwnSlot(this.resolveStorageKey(key), this.coords);
         if (written !== undefined && !written.stale && slot.status === 'missing') {
           this.settle(key, item, item, false);
           this.backoff = 1;
-          this.state = resolveDoneState(rejected, this.orphanNotice, now());
+          this.state = sync.resolveDoneState(rejected, this.orphanNotice, now());
+          refreshed = true;
           continue;
         }
-        const toSend = resolveSlotForSend(slot, written, item);
+        const toSend = sync.resolveSlotForSend(slot, written, item);
         this.state = { kind: 'saving', pending: this.queue.size };
         // eslint-disable-next-line no-await-in-loop -- Saves go one at a time, in order.
-        const answer = await postVerdict(this.base, this.rev, toSend);
+        const answer = await sync.postVerdict(this.base, this.rev, toSend);
         if (answer.conflict !== undefined) {
           conflicted.push(key);
           conflictError = answer.conflict;
@@ -379,7 +375,7 @@ export class Verdicts {
         }
         this.settle(key, item, toSend, answer.refused !== undefined);
         this.backoff = 1;
-        this.state = resolveDoneState(
+        this.state = sync.resolveDoneState(
           rejected,
           this.orphanNotice,
           answer.saved ?? now(),
@@ -393,7 +389,7 @@ export class Verdicts {
       this.backoff = Math.min(30, this.backoff * 2);
       const error = err instanceof Error ? err.message : String(err);
       let left = wait;
-      const retrying = (): SaveState => ({
+      const retrying = (): sync.SaveState => ({
         kind: 'retrying',
         pending: this.queue.size,
         inSeconds: left,
@@ -409,6 +405,9 @@ export class Verdicts {
         void this.flush(rejected);
       }, wait * 1000);
     } finally {
+      if (refreshed) {
+        void this.refreshFromServer();
+      }
       this.flushing = false;
     }
   }
@@ -419,7 +418,7 @@ export class Verdicts {
   }
 
   toCsv(bundle: Bundle): string {
-    return verdictsToCsv(bundle, this.map);
+    return io.verdictsToCsv(bundle, this.map);
   }
 
   /**
@@ -427,18 +426,20 @@ export class Verdicts {
    * out.
    */
   importText(text: string): { taken: number; skipped: number } {
-    const { changes, skipped } = readImport(text, this.known, this.coords);
+    const { changes, skipped } = io.readImport(text, this.known, this.coords);
     const stamp = now();
     let taken = 0;
-    let changed = false;
+    const changedKeys: string[] = [];
     for (const [key, change] of changes) {
       if (Object.keys(change).length) {
         taken++;
-        changed = this.applyChange(key, change, stamp) || changed;
+        if (this.applyChange(key, change, stamp)) {
+          changedKeys.push(key);
+        }
       }
     }
-    if (changed) {
-      this.commit();
+    if (changedKeys.length) {
+      this.commit(changedKeys);
     }
     return { taken, skipped: skipped + (changes.length - taken) };
   }

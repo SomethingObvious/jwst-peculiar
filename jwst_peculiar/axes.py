@@ -125,7 +125,7 @@ def _sed_vshape(
     bb = [i for i in nircam if not is_medium_band(names[i])]
     use = bb if len(bb) >= MIN_VSHAPE_BANDS else nircam
     if len(use) < MIN_VSHAPE_BANDS:
-        return np.zeros(len(flux), float)
+        return np.full(len(flux), np.nan, float)
     f_sub, e_sub = flux[:, use], err[:, use]
     # Require >= 3-sigma detections so faint power laws do not invent flat blue slopes.
     valid = (
@@ -140,7 +140,7 @@ def _sed_vshape(
     diff = _log_slope(log_w[s_hi], log_f[:, s_hi], valid[:, s_hi]) - _log_slope(
         log_w[s_lo], log_f[:, s_lo], valid[:, s_lo]
     )
-    return np.asarray(np.where(np.isfinite(diff), diff, 0.0), float)
+    return np.asarray(diff, float)
 
 
 def _bracket_excess(
@@ -200,7 +200,11 @@ def sed_invariants(table: pd.DataFrame, bands: tuple[str, ...]) -> pd.DataFrame:
     if not present:
         zeros = np.zeros(len(table), float)
         return pd.DataFrame(
-            {"sed_step_snr": zeros, "sed_vshape": zeros, "sed_mb_excess": zeros},
+            {
+                "sed_step_snr": zeros,
+                "sed_vshape": np.full(len(table), np.nan, float),
+                "sed_mb_excess": zeros,
+            },
             index=table.index,
         )
     names = tuple(p[0] for p in present)

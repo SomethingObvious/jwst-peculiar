@@ -428,7 +428,17 @@ def greedy_dpp(
     picked = _dpp_select(
         q, _unit_rows(_as_2d(emb[idx])), take, groups=g_sub, group_cap=cap
     )
+    if len(picked) < take and g_sub is not None:
+        picked = _backfill_dpp(picked, s[idx], take)
     return [int(idx[i]) for i in picked]
+
+
+def _backfill_dpp(picked: list[int], scores: Floats, take: int) -> list[int]:
+    # Deliberately relax the group cap on backfill so explore keeps its full
+    # quota when minority groups run out instead of spilling slots to exploit.
+    used = set(picked)
+    rem = [i for i in np.argsort(-scores, kind="stable").tolist() if i not in used]
+    return [*picked, *rem[: take - len(picked)]]
 
 
 def _lane_quotas(
@@ -452,14 +462,36 @@ def _lane_quotas(
     return q_exp, q_xpl, q_dis
 
 
-def _top_unseen(scores: Floats, taken: set[int], quota: int) -> list[int]:
+def _top_unseen(
+    scores: Floats,
+    taken: set[int],
+    quota: int,
+    *,
+    group_ids: npt.NDArray[np.integer[Any]] | None = None,
+) -> list[int]:
     if quota <= 0:
         return []
-    picks = [
+    order = [
         int(i)
-        for i in np.argsort(-scores)
+        for i in np.argsort(-scores, kind="stable")
         if np.isfinite(scores[int(i)]) and int(i) not in taken
-    ][:quota]
+    ]
+    if group_ids is None:
+        picks = order[:quota]
+    else:
+        g_arr = np.asarray(group_ids, dtype=np.intp)
+        cap = _adaptive_group_cap(g_arr, quota)
+        used: dict[int, int] = {}
+        head: list[int] = []
+        tail: list[int] = []
+        for idx in order:
+            grp = int(g_arr[idx])
+            if used.get(grp, 0) < cap:
+                head.append(idx)
+                used[grp] = used.get(grp, 0) + 1
+            else:
+                tail.append(idx)
+        picks = (head + tail)[:quota]
     taken.update(picks)
     return picks
 
@@ -512,7 +544,7 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
     )
     taken = set(explore_picks)
     xpl_quota = q_xpl + (q_exp - len(explore_picks) if ratios[1] > 0.0 else 0)
-    exploit_picks = _top_unseen(xpl_s, taken, xpl_quota)
+    exploit_picks = _top_unseen(xpl_s, taken, xpl_quota, group_ids=group_ids)
     dis_quota = q_dis + (
         max(0, total - len(explore_picks) - len(exploit_picks) - q_dis)
         if ratios[2] > 0.0
@@ -521,6 +553,10 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
     merged = _interleave_lanes([
         ("exploit", exploit_picks, xpl_s),
         ("explore", explore_picks, exp_s),
-        ("disagree", _top_unseen(dis_s, taken, dis_quota), dis_s),
+        (
+            "disagree",
+            _top_unseen(dis_s, taken, dis_quota, group_ids=group_ids),
+            dis_s,
+        ),
     ])
     return queue_frame(merged)

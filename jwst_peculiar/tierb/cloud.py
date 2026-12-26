@@ -682,8 +682,8 @@ def _safe_remote_candidate(
         if local_step < 0:
             raise
         sys.stderr.write(
-            f"[tierb.cloud] WARNING: ignoring {label} restore error ({exc}); "
-            f"keeping local step {local_step}.\n"
+            f"[tierb.cloud] WARNING: ignoring {label} restore error ({exc}). "
+            f"Keeping local step {local_step}.\n"
         )
         return None
 
@@ -1697,10 +1697,6 @@ def train_steps(
                 safe_colab_unassign()
 
 
-def _stage0_report_ok(out: dict[str, Any]) -> bool:
-    return bool(out) and all(bool(gate.get("pass", False)) for gate in out.values())
-
-
 def _resolve_shard_manifest(
     manifest: Path | None, hf_shard_repo: str | None
 ) -> Path | None:
@@ -1833,7 +1829,11 @@ def main(argv: list[str] | None = None) -> int:
             gates=args.gates,
             grad_checkpointing=args.grad_checkpointing,
         )
-        rc = 0 if _stage0_report_ok(out) else 1
+        rc = (
+            0
+            if (out and all(bool(gate.get("pass", False)) for gate in out.values()))
+            else 1
+        )
     else:
         out, rc = _run_train_cli(args)
     sys.stdout.write(json.dumps(out, indent=2) + "\n")

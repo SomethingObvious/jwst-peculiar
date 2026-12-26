@@ -194,7 +194,7 @@ def _load_bundle_fields(
     for f in fields:
         if (root / f / REDO_MARKER).exists():
             msg = (
-                f"Field {f} has an unfinished --redo; finish cut and "
+                f"Field {f} has an unfinished --redo. Finish cut and "
                 f"rebuild {listing.name}."
             )
             raise SystemExit(msg)
@@ -241,8 +241,8 @@ def _check_sky_match(
             pos = cat.obj_sky.get(k)
         if pos is None:
             msg = (
-                f"{listing.name} is older than the cut ({k} is missing); "
-                "rebuild this list."
+                f"{listing.name} is older than the cut ({k} is missing). "
+                "Rebuild this list."
             )
             raise SystemExit(msg)
         keys.append(k)
@@ -260,7 +260,7 @@ def _check_sky_match(
         bad = keys[int(moved[0])]
         msg = (
             f"{listing.name} is older than the cut ({bad} moved over "
-            f'{LIST_MOVE_ARCSEC:.1f}"); rebuild this list.'
+            f'{LIST_MOVE_ARCSEC:.1f}"). Rebuild this list.'
         )
         raise SystemExit(msg)
 
@@ -274,20 +274,20 @@ def _compact_tile_owners(run_dir: Path) -> dict[int, str]:
         try:
             df = pd.read_csv(path, dtype={"id": str})
         except ValueError as exc:
-            msg = f"{path.name} is unreadable; rebuild it."
+            msg = f"{path.name} is unreadable. Rebuild it."
             raise SystemExit(msg) from exc
         if "id" not in df or "tile" not in df:
-            msg = f"{path.name} is missing id or tile; rebuild it."
+            msg = f"{path.name} is missing id or tile. Rebuild it."
             raise SystemExit(msg)
         df = df.dropna(subset=["id", "tile"])
         for k, n in zip(df["id"], df["tile"], strict=True):
             try:
                 val = float(n)
             except (TypeError, ValueError, OverflowError) as exc:
-                msg = f"{path.name} has a bad tile index ({n!r}); rebuild it."
+                msg = f"{path.name} has a bad tile index ({n!r}). Rebuild it."
                 raise SystemExit(msg) from exc
             if not np.isfinite(val) or not val.is_integer():
-                msg = f"{path.name} has a bad tile index ({n!r}); rebuild it."
+                msg = f"{path.name} has a bad tile index ({n!r}). Rebuild it."
                 raise SystemExit(msg)
             owner.setdefault(int(val), str(k))
     return owner
@@ -306,7 +306,7 @@ def _check_tile_owners(
     owner = _compact_tile_owners(run_dir)
     for k, n in zip(shown.id[small], tile.loc[small], strict=True):
         if owner.get(int(n), k) != k:
-            msg = f"{listing.name} is older than {STAMPS} ({k}); rebuild this list."
+            msg = f"{listing.name} is older than {STAMPS} ({k}). Rebuild this list."
             raise SystemExit(msg)
 
 
@@ -384,7 +384,7 @@ def _read_listing(listing: Path) -> pd.DataFrame:
     try:
         shown = pd.read_csv(listing, dtype={"id": str, "field": str})
     except ValueError as exc:
-        msg = f"{listing.name} is empty or unreadable; rebuild this list."
+        msg = f"{listing.name} is empty or unreadable. Rebuild this list."
         raise SystemExit(msg) from exc
     for col in ("id", "field", "ra", "dec", "half"):
         if col not in shown or shown[col].isna().any():
@@ -407,7 +407,7 @@ class ObjectBundle:
         small = tile.notna().to_numpy()
         stamps_path = cfg.out / STAMPS
         if small.any() and not stamps_path.is_file():
-            msg = f"Missing {stamps_path}; run jwst-peculiar compact first."
+            msg = f"Missing {stamps_path}. Run jwst-peculiar compact first."
             raise SystemExit(msg)
         self._compact = np.load(stamps_path, mmap_mode="r") if small.any() else None
         self._stamps: dict[str, Any] = {}
@@ -464,18 +464,18 @@ class ObjectBundle:
         reason: str | None = None
         if (self.root / field / REDO_MARKER).exists():
             reason = (
-                f"Field {field} has an unfinished --redo; "
-                "rebuild this list, restart view, and reload to save verdicts"
+                f"Field {field} has an unfinished --redo. "
+                "Rebuild this list, restart view, and reload to save verdicts"
             )
         elif now != want:
             reason = (
-                f"Field {field} changed on disk since this viewer opened; "
-                "rebuild this list, restart view, and reload to save verdicts"
+                f"Field {field} changed on disk since this viewer opened. "
+                "Rebuild this list, restart view, and reload to save verdicts"
             )
         elif want == (None, None) and _stat_sig(self._listing) != self._listing_stamp:
             reason = (
-                f"{self._listing.name} changed on disk since this viewer opened; "
-                "restart view and reload to save verdicts"
+                f"{self._listing.name} changed on disk since this viewer opened. "
+                "Restart view and reload to save verdicts"
             )
         return reason
 
@@ -756,7 +756,7 @@ def main(cfg: Config, argv: list[str]) -> int:
     if not listing.is_file():
         msg = (
             f"There's no {listing} yet. "
-            "Run jwst-peculiar rank, discover, like or compact first."
+            "Run jwst-peculiar rank, discover, like, or compact first."
         )
         raise SystemExit(msg)
     app = built_viewer()

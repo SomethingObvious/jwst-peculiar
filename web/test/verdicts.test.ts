@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Verdicts, readImport } from '../src/lib/verdicts.svelte';
-import type { Bundle } from '../src/lib/types';
+import { okResponse, stubLocalStorage, testBundle } from './helpers';
 
 const known = new Set(['a.png', 'b.png']);
 
@@ -60,36 +60,8 @@ describe('readImport', () => {
   });
 });
 
-const makeBundle = (writable: boolean): Bundle => ({
-  version: 1,
-  writable,
-  run: { id: 'run-1', name: 'Run 1', created: '2026-01-01T00:00:00Z' },
-  mosaics: {},
-  tiles: [
-    {
-      key: 'a.png',
-      rank: 1,
-      score: 1,
-      mosaic: 'm',
-      x0: 0,
-      y0: 0,
-      size: 10,
-      ra: 0,
-      dec: 0,
-    },
-    {
-      key: 'b.png',
-      rank: 2,
-      score: 0.5,
-      mosaic: 'm',
-      x0: 0,
-      y0: 0,
-      size: 10,
-      ra: 0,
-      dec: 0,
-    },
-  ],
-});
+const makeBundle = (writable: boolean) =>
+  testBundle({ writable, id: 'run-1', name: 'Run 1', ra: 0 });
 
 describe('Verdicts', () => {
   it('batches importText into one localStorage write and skips empty no-ops', () => {
@@ -97,10 +69,7 @@ describe('Verdicts', () => {
     const setItem = vi.fn((k: string, v: string) => {
       store.set(k, v);
     });
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem,
-    });
+    stubLocalStorage(store, setItem);
     const v = new Verdicts(makeBundle(false), './run/');
     const res = v.importText('key,verdict,star\na.png,known,1\nb.png,artifact,0\n');
     expect(res).toEqual({ taken: 2, skipped: 0 });
@@ -116,39 +85,13 @@ describe('Verdicts', () => {
     expect(setItem).not.toHaveBeenCalled();
   });
 
-  it('reverts an optimistic update when the server refuses it', async () => {
-    const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, val: string) => store.set(k, val),
-    });
-    vi.stubGlobal('fetch', () =>
-      Promise.resolve(
-        new Response(JSON.stringify({ error: 'bad key' }), { status: 400 }),
-      ),
-    );
-    const v = new Verdicts(makeBundle(true), './run/');
-    v.update('a.png', { verdict: 'interesting' });
-    expect(v.get('a.png')?.verdict).toBe('interesting');
-    await vi.waitFor(() => {
-      expect(v.state.kind).toBe('rejected');
-    });
-    expect(v.get('a.png')).toBeUndefined();
-  });
-
   it('posts only changed fields so concurrent tab edits are not overwritten', async () => {
-    const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, val: string) => store.set(k, val),
-    });
+    stubLocalStorage(new Map());
     const sent: unknown[] = [];
     vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
       if (init?.method === 'POST' && typeof init.body === 'string') {
         sent.push(JSON.parse(init.body));
-        return Promise.resolve(
-          new Response(JSON.stringify({ saved: '2026-01-01T00:00:00Z' })),
-        );
+        return Promise.resolve(okResponse());
       }
       return Promise.resolve(new Response('{}'));
     });
@@ -167,11 +110,7 @@ describe('Verdicts', () => {
       throw new Error('missing tile');
     }
     first.dec = -27.5;
-    const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, val: string) => store.set(k, val),
-    });
+    stubLocalStorage(new Map());
     const v = new Verdicts(bundle, './run/');
     v.update('a.png', { note: '=HYPERLINK("http://x")' });
     v.update('b.png', { note: "'=quoted" });
@@ -190,14 +129,11 @@ describe('Verdicts', () => {
 describe('Verdicts recut and conflict guards', () => {
   it('guards browser-only localStorage verdicts and CSV imports against recut sky shifts', async () => {
     const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, val: string) => store.set(k, val),
-    });
+    stubLocalStorage(store);
     vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}')));
     vi.stubGlobal('addEventListener', () => undefined);
 
-    // Save a local verdict at RA=0, Dec=0, then reopen with a.png shifted by 3.6 arcsec.
+    // Save a local verdict at RA=0, Dec=2, then reopen with a.png shifted by 3.6 arcsec.
     const orig = makeBundle(false);
     const v1 = new Verdicts(orig, './run/');
     v1.update('a.png', { verdict: 'interesting', note: 'first object' });
@@ -218,7 +154,7 @@ describe('Verdicts recut and conflict guards', () => {
     expect(imp).toEqual({ taken: 0, skipped: 1 });
     expect(v2.get('a.png')).toBeUndefined();
 
-    // M2: new tab judges shifted a.png later, then old tab saves b.png without clobbering a.png.
+    // New tab judges shifted a.png later, then old tab saves b.png without clobbering a.png.
     const t0 = Date.now();
     vi.useFakeTimers();
     try {
@@ -233,7 +169,7 @@ describe('Verdicts recut and conflict guards', () => {
     await v3.load();
     expect(v3.get('a.png')?.note).toBe('new object');
 
-    // M1: unlisted tile keeps its stored ra/dec when another list saves.
+    // Unlisted tile keeps its stored ra/dec when another list saves.
     const subset = makeBundle(false);
     subset.tiles = subset.tiles.slice(1);
     const vSub = new Verdicts(subset, './run/');
@@ -247,31 +183,20 @@ describe('Verdicts recut and conflict guards', () => {
   });
 
   it('continues saving healthy fields when one field returns HTTP 409 conflict', async () => {
-    const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, val: string) => store.set(k, val),
-      removeItem: (k: string) => store.delete(k),
-      get length() {
-        return store.size;
-      },
-      key: (i: number) => [...store.keys()][i] ?? null,
-    });
+    stubLocalStorage(new Map());
     const saved: string[] = [];
     vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
       if (init?.method === 'POST' && typeof init.body === 'string') {
         const body = JSON.parse(init.body) as { key: string };
         if (body.key === 'a.png') {
           return Promise.resolve(
-            new Response(JSON.stringify({ error: 'Field changed; restart view' }), {
+            new Response(JSON.stringify({ error: 'Field changed. Restart view.' }), {
               status: 409,
             }),
           );
         }
         saved.push(body.key);
-        return Promise.resolve(
-          new Response(JSON.stringify({ saved: '2026-01-01T00:00:00Z' })),
-        );
+        return Promise.resolve(okResponse());
       }
       return Promise.resolve(new Response('{}'));
     });

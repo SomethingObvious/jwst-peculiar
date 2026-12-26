@@ -353,10 +353,6 @@ def _engine3_one_step(
     return step_grad_finite(model.parameters(), opt, loss, label="e3")
 
 
-def _e3_ckpt_path(work_dir: Path, preset: str, seed: int) -> Path:
-    return work_dir / "ckpts" / f"ckpt_e3_{preset}_s{seed}.pt"
-
-
 @dataclass(frozen=True)
 class _E3CkptConfig:
     path: Path
@@ -515,7 +511,7 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
     # Smooth final-step head bias noise so ultra-deep median_z stays centred.
     ema = FP32MasterEMA(model, decay=0.995)
     ckpt = _E3CkptConfig(
-        _e3_ckpt_path(work_dir, preset, seed),
+        work_dir / "ckpts" / f"ckpt_e3_{preset}_s{seed}.pt",
         ckpt_every,
         steps,
         preset,
@@ -1683,8 +1679,8 @@ def _measure_manifest_autocorr(
         )
         if still_missing:
             warnings.warn(
-                f"Sky autocorrelation missing SW or LW stream for {still_missing}; "
-                "using identity kernel for the absent stream.",
+                "Sky autocorrelation is missing an SW or LW stream for "
+                f"{still_missing}. Using the identity kernel for the absent stream.",
                 stacklevel=2,
             )
     kernels = {name: _measure_sky_autocorr(stamps) for name, stamps in by_field.items()}
@@ -2106,8 +2102,8 @@ def _cohort_ood(
     n_nan = int(np.sum(~finite))
     if n_nan == len(raw) and len(raw) > 0:
         warnings.warn(
-            "All cohort OOD scores were NaN (need at least 2 reference surveys); "
-            "dropping cohort axis from fusion.",
+            "All cohort OOD scores were NaN (need at least 2 reference surveys). "
+            "Dropping the cohort axis from fusion.",
             stacklevel=2,
         )
     fill = float(np.median(raw[finite])) if np.any(finite) else 0.0
@@ -3136,7 +3132,7 @@ def _filter_ref_overlap(
     ):
         msg = (
             f"Only {len(filtered.sample_ids)} reference rows survived overlap removal "
-            f"(minimum {MIN_SURVIVING_REF_ROWS}); harvest more non-overlapping fields."
+            f"(minimum {MIN_SURVIVING_REF_ROWS}). Harvest more non-overlapping fields."
         )
         raise RuntimeError(msg)
     if (
@@ -3146,8 +3142,8 @@ def _filter_ref_overlap(
         msg = (
             f"Only {post_surveys} non-blind reference survey(s) with >= "
             f"{MIN_SURVIVING_SURVEY_ROWS} rows survived overlap removal "
-            f"(need at least {MIN_SURVIVING_REF_SURVEYS} for cross-survey cohort OOD); "
-            "harvest more non-overlapping reference fields."
+            f"(need at least {MIN_SURVIVING_REF_SURVEYS} for cross-survey cohort OOD). "
+            "Harvest more non-overlapping reference fields."
         )
         raise RuntimeError(msg)
     return filtered, dropped

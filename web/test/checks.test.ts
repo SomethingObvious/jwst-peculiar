@@ -73,7 +73,7 @@ describe('passesReview', () => {
     updated: '',
   };
 
-  it('filters on the verdict, the star or the lack of a verdict', () => {
+  it('filters on the verdict, the star, or the lack of a verdict', () => {
     expect(passesReview(f('all'), '', 'a', undefined)).toBe(true);
     expect(passesReview(f('unreviewed'), '', 'a', undefined)).toBe(true);
     expect(passesReview(f('unreviewed'), '', 'a', ring)).toBe(false);

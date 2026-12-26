@@ -25,7 +25,6 @@ import torch
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb import stage_e34 as e34
 from jwst_peculiar.tierb.backbone import (
-    CANONICAL_F0,
     derive_four_channel_inputs,
     read_safetensors_metadata,
 )
@@ -40,6 +39,7 @@ from jwst_peculiar.tierb.deploy_laptop import (
     WDDM_VRAM_FRACTION,
     configure_wddm_runtime,
 )
+from jwst_peculiar.tierb.harmonize import CANONICAL_F0
 from jwst_peculiar.tierb.manifold import artifact_gated_disagreement
 from jwst_peculiar.tierb.residuals import (
     RESIDUAL_PRESETS,

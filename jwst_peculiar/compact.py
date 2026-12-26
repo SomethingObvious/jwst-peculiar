@@ -8,6 +8,7 @@ over three seeds and drops what the config's artefact models call artefacts.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import warnings
@@ -51,6 +52,8 @@ from jwst_peculiar.rank import Sky
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     import numpy.typing as npt
 
     from jwst_peculiar.config import Config, FitsHDUList
@@ -843,17 +846,23 @@ def _open_hdus(
     return opened, hdus
 
 
+@contextmanager
+def _opened_hdus(cfg: Config, name: str) -> Generator[list[tuple[Any, Any, float]]]:
+    opened, hdus = _open_hdus(cfg, name)
+    try:
+        yield hdus
+    finally:
+        for h in opened:
+            h.close()
+
+
 def stamps(cfg: Config, top: pd.DataFrame) -> npt.NDArray[np.uint8]:
     """Cut a tile for every listed candidate, a mosaic at a time."""
     out = np.zeros((len(top), 2 * TILE, 2 * TILE, 3), np.uint8)
     for name, rows in _mosaic_rows(top).items():
-        opened, hdus = _open_hdus(cfg, name)
-        try:
+        with _opened_hdus(cfg, name) as hdus:
             for i in rows:
                 out[i] = tile(hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i]))
-        finally:
-            for h in opened:
-                h.close()
     return out
 
 
@@ -863,15 +872,11 @@ def _stamps_both(
     shape = (len(top), 2 * TILE, 2 * TILE, 3)
     peak, snr = np.zeros(shape, np.uint8), np.zeros(shape, np.uint8)
     for name, rows in _mosaic_rows(top).items():
-        opened, hdus = _open_hdus(cfg, name)
-        try:
+        with _opened_hdus(cfg, name) as hdus:
             for i in rows:
                 peak[i], snr[i] = _both_tiles(
                     hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i])
                 )
-        finally:
-            for h in opened:
-                h.close()
     return peak, snr
 
 

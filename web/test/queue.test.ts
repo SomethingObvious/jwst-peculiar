@@ -1,22 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readImport, Verdicts } from '../src/lib/verdicts.svelte';
-import type { Bundle, VerdictRecord } from '../src/lib/types';
+import type { VerdictRecord } from '../src/lib/types';
+import {
+  okResponse as ok,
+  pendingKeysIn,
+  stubLocalStorage,
+  testBundle,
+} from './helpers';
 
 const PENDING = 'jwst-peculiar:pending:r';
 const PENDING_PREFIX = 'jwst-peculiar:pending:r:';
 const LOCAL = 'jwst-peculiar:verdicts:r';
-
-function bundle(writable: boolean): Bundle {
-  return {
-    writable,
-    run: { name: 'r' },
-    mosaics: {},
-    tiles: [
-      { key: 'a.png', rank: 1, mosaic: 'm', ra: 1, dec: 2, score: 0.5 },
-      { key: 'b.png', rank: 2, mosaic: 'm', ra: 3, dec: 4, score: 0.25 },
-    ],
-  } as unknown as Bundle;
-}
+const bundle = (writable: boolean) => testBundle({ writable });
 
 let stored: Map<string, string>;
 let posted: string[];
@@ -25,15 +20,7 @@ let answer: (key: string) => Response;
 beforeEach(() => {
   stored = new Map();
   posted = [];
-  vi.stubGlobal('localStorage', {
-    get length() {
-      return stored.size;
-    },
-    key: (i: number) => [...stored.keys()][i] ?? null,
-    getItem: (k: string) => stored.get(k) ?? null,
-    setItem: (k: string, v: string) => stored.set(k, v),
-    removeItem: (k: string) => stored.delete(k),
-  });
+  stubLocalStorage(stored);
   vi.stubGlobal('addEventListener', () => undefined);
   vi.stubGlobal('fetch', (url: string, init?: { body: string }) => {
     if (url.endsWith('verdicts.json')) {
@@ -50,18 +37,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const ok = () => new Response(JSON.stringify({ saved: '2026-11-13T00:00:00Z' }));
-const pendingKeys = () => {
-  const keys: string[] = [];
-  for (const [k, v] of stored) {
-    if (k.startsWith(PENDING_PREFIX)) {
-      keys.push((JSON.parse(v) as { key: string }).key);
-    } else if (k === PENDING) {
-      keys.push(...(JSON.parse(v) as { key: string }[]).map((p) => p.key));
-    }
-  }
-  return keys;
-};
+const pendingKeys = () => pendingKeysIn(stored, PENDING_PREFIX, PENDING);
 
 describe('the save queue', () => {
   it('drops a refused save and sends the ones behind it', async () => {
@@ -84,6 +60,7 @@ describe('the save queue', () => {
         error: 'a.png is not a tile here',
       });
     });
+    expect(v.get('a.png')).toBeUndefined();
     expect(pendingKeys()).toEqual([]);
   });
 

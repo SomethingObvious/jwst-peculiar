@@ -762,8 +762,8 @@ def _align_and_build_gallery(
     )
     if align_stats["train_sources"] < MIN_CONTRASTIVE_ROWS:
         msg = (
-            f"Only {int(align_stats['train_sources'])} matched training sources; "
-            f"need at least {MIN_CONTRASTIVE_ROWS} to fit the spectral readout."
+            f"Only {int(align_stats['train_sources'])} matched training sources. "
+            f"Need at least {MIN_CONTRASTIVE_ROWS} to fit the spectral readout."
         )
         raise RuntimeError(msg)
     gallery = _build_gallery(

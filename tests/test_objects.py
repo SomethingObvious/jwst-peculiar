@@ -151,6 +151,35 @@ def offsets(east: list[float], north: list[float]) -> pd.DataFrame:
     return pd.DataFrame({"ra": ra, "dec": dec, "half": 0.6})
 
 
+def _cfg(
+    tmp_path: Path,
+    *,
+    pattern: str = "{field}_{band}.fits",
+    device: str = "cpu",
+    tile: int = 0,
+    fields: tuple[str, ...] = (),
+) -> Config:
+    pat = f"{tmp_path.as_posix()}/{pattern}"
+    return Config("t", tmp_path / "run", pat, fields=fields, device=device, tile=tile)
+
+
+def mosaic(
+    path: Path,
+    nx: int = 0,
+    ny: int = 0,
+    *,
+    data: npt.NDArray[np.float32] | npt.NDArray[np.uint8] | None = None,
+    bunit: str | None = None,
+) -> None:
+    arr = np.ones((ny, nx), np.float32) if data is None else data
+    w = band(np.empty((0, 0), np.float32)).wcs
+    w.wcs.crpix = [arr.shape[1] / 2 + 1, arr.shape[0] / 2 + 1]
+    head = w.to_header()
+    if bunit is not None:
+        head["BUNIT"] = bunit
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(arr, head)]).writeto(path)
+
+
 def test_one_band_peaks_are_blobs_and_real_sources_are_not() -> None:
     sky = gaussian(100, 100, sigma=5, amp=50) + gaussian(40, 40, sigma=1.2, amp=200)
     images = {b: sky.copy() for b in ("f115w", "f150w", "f277w")}
@@ -586,12 +615,7 @@ def test_an_interrupted_write_leaves_no_file(tmp_path: Path) -> None:
 
 def test_check_lists_missing_mosaics(tmp_path: Path) -> None:
     (tmp_path / "a_f277w.fits").touch()
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-    )
+    cfg = _cfg(tmp_path)
     want = [f"missing {tmp_path / f'a_{b}.fits'}" for b in ("f115w", "f150w", "f444w")]
     assert [p for p in report(cfg) if p.startswith("missing")] == want
     # Missing mosaics are listed with tiles too, though naming them reads the
@@ -879,17 +903,9 @@ def test_check_says_what_it_does_with_the_units(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], case: tuple[str, str]
 ) -> None:
     unit, said = case
-    for b in ("f115w", "f150w", "f277w", "f444w"):
-        head = fits.Header({"BUNIT": unit if b == "f444w" else "MJy/sr"})
-        hdu = fits.ImageHDU(np.ones((4, 4), np.float32), head)
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(tmp_path / f"a_{b}.fits")
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-    )
-    report(cfg)
+    for b in BANDS:
+        mosaic(tmp_path / f"a_{b}.fits", 4, 4, bunit=unit if b == "f444w" else "MJy/sr")
+    report(_cfg(tmp_path))
     assert said in capsys.readouterr().out
 
 
@@ -919,14 +935,10 @@ def test_flux_per_pixel_gives_the_same_flux_on_any_pixel_size(tmp_path: Path) ->
 def test_check_says_there_is_no_compact_list_without_f115w(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+    cfg = dataclasses.replace(
+        _cfg(tmp_path, fields=("a",)),
         bands=("f090w", "f150w", "f277w", "f444w"),
         colour=("f277w", "f150w", "f090w"),
-        fields=("a",),
-        device="cpu",
     )
     report(cfg)
     said = capsys.readouterr().out
@@ -985,13 +997,7 @@ def test_a_red_point_in_a_galaxys_outskirts_is_kept_and_its_nucleus_is_not(
 
 def test_a_failed_check_stops_run_before_anything_is_cut(tmp_path: Path) -> None:
     (tmp_path / "a_f277w.fits").touch()
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-    )
-    assert run(cfg, []) == 1
+    assert run(_cfg(tmp_path), []) == 1
     assert not (tmp_path / "run" / "fields").exists()
 
 
@@ -1013,18 +1019,11 @@ def test_run_writes_the_colour_list_when_the_bands_allow(
 
 
 def test_check_spots_a_mosaic_whose_download_stopped_early(tmp_path: Path) -> None:
-    for b in ("f115w", "f150w", "f277w", "f444w"):
-        hdu = fits.ImageHDU(np.ones((100, 100), np.float32))
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(tmp_path / f"a_{b}.fits")
+    for b in BANDS:
+        mosaic(tmp_path / f"a_{b}.fits", 100, 100)
     short = tmp_path / "a_f277w.fits"
     short.write_bytes(short.read_bytes()[:20000])
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-    )
-    said = [p for p in report(cfg) if "stopped early" in p]
+    said = [p for p in report(_cfg(tmp_path)) if "stopped early" in p]
     assert said == [
         f"{short} is cut short or empty, so its download probably stopped early"
     ]
@@ -1062,15 +1061,11 @@ def test_init_and_check_take_gzipped_mosaics_with_the_image_first(
     # F277W finds the sources, and the reddest remaining band is red.
     assert keys["detect"] == "f277w"
     assert keys["colour"] == ["f444w", "f277w", "f150w"]
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{keys['pattern']}",
+    cfg = dataclasses.replace(
+        _cfg(tmp_path, pattern=str(keys["pattern"]), fields=("egs-grizli-v7.2",)),
         bands=("f150w", "f277w", "f444w"),
         colour=("f444w", "f277w", "f150w"),
-        fields=("egs-grizli-v7.2",),
         hdu=0,
-        device="cpu",
     )
     assert not [p for p in report(cfg) if "stopped early" in p]
 
@@ -1096,22 +1091,10 @@ def test_init_keeps_band_names_in_capitals_when_the_files_have_them(
     assert keys["bands"] == list(BANDS)
 
 
-def mosaic(path: Path, nx: int, ny: int) -> None:
-    w = band(np.zeros((ny, nx), np.float32)).wcs
-    hdu = fits.ImageHDU(np.ones((ny, nx), np.float32), w.to_header())
-    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path)
-
-
 def tiled(tmp_path: Path, tile: int) -> Config:
     for b in BANDS:
         mosaic(tmp_path / f"a_{b}.fits", 1600, 700)
-    return Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-        tile=tile,
-    )
+    return _cfg(tmp_path, tile=tile)
 
 
 def test_tiles_overlap_so_an_object_on_a_border_is_whole(tmp_path: Path) -> None:
@@ -1140,13 +1123,7 @@ def test_a_tile_off_one_bands_image_still_reads_a_pixel_of_it(tmp_path: Path) ->
 def test_a_wrong_hdu_is_said_and_not_a_crash(tmp_path: Path) -> None:
     for b in BANDS:
         fits.PrimaryHDU(np.ones((40, 40), np.float32)).writeto(tmp_path / f"a_{b}.fits")
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        device="cpu",
-        tile=512,
-    )
+    cfg = _cfg(tmp_path, tile=512)
     assert cfg.field_names() == ["a"]
     # The files are whole, so the only problem is the config rather than a
     # stopped download.
@@ -1160,13 +1137,7 @@ def test_cut_says_a_wrong_hdu_for_each_field_and_does_not_crash(tmp_path: Path) 
             path = tmp_path / f"{f}_{b}.fits"
             fits.PrimaryHDU(np.ones((40, 40), np.float32)).writeto(path)
     for tile in (512, 0):
-        cfg = Config(
-            name="t",
-            out=tmp_path / "run",
-            pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-            device="cpu",
-            tile=tile,
-        )
+        cfg = _cfg(tmp_path, tile=tile)
         assert fitting_workers(cfg, ["a", "b"]) >= 1
         with pytest.raises(
             SystemExit, match=r"(?s)a: .* has no HDU 1.*b: .* has no HDU 1"
@@ -1206,22 +1177,15 @@ def test_check_says_what_tile_size_would_fit_in_memory(
 def test_check_sizes_a_long_mosaics_tiles_by_what_a_tile_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    w = band(np.zeros((1000, 12000), np.float32)).wcs
+    strip = np.zeros((1000, 12000), np.uint8)
     for b in BANDS:
-        strip = fits.ImageHDU(np.zeros((1000, 12000), np.uint8), w.to_header())
-        fits.HDUList([fits.PrimaryHDU(), strip]).writeto(tmp_path / f"a_{b}.fits")
+        mosaic(tmp_path / f"a_{b}.fits", data=strip)
     monkeypatch.setattr("jwst_peculiar.check.BYTES_PER_PIXEL", 1.0)
     # Give memory for half the biggest field, of which cut may use half, so a
     # quarter fits. That leaves 3,000 columns of the whole strip, or 2,000 of an
     # 8,000-pixel-wide tile.
     for tile, fits_ in ((0, 3000), (8000, 2000)):
-        cfg = Config(
-            name="t",
-            out=tmp_path / "run",
-            pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-            device="cpu",
-            tile=tile,
-        )
+        cfg = _cfg(tmp_path, tile=tile)
         half = max(cfg.pixels(n) for n in cfg.field_names()) / 2
         monkeypatch.setattr("jwst_peculiar.check.memory_size", lambda half=half: half)
         (said,) = [p for p in report(cfg) if "tile:" in p]
@@ -1706,21 +1670,14 @@ def half_blank(tmp_path: Path) -> Config:
     # Add one source too small for a stamp in the next tile along.
     sky += 30 * np.exp(-((x - 600) ** 2 + (y - 250) ** 2) / (2 * 1.5**2))
     sky[:, 700:] = 0
-    w = band(sky).wcs
     for b in BANDS:
         data = sky.copy()
         if b == "f150w":
             # Add a hot pixel in one band inside the tile with no objects.
             data[250, 640] = 5000
-        hdu = fits.ImageHDU(data, w.to_header())
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(tmp_path / f"a_{b}.fits")
-    return Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        fields=("a",),
-        gaia=False,
-        tile=500,
+        mosaic(tmp_path / f"a_{b}.fits", data=data)
+    return dataclasses.replace(
+        _cfg(tmp_path, device="auto", tile=500, fields=("a",)), gaia=False
     )
 
 
@@ -2311,7 +2268,7 @@ def test_wave_m14_rev_conflict_star_bool_and_same_site(
     port: int, listed: Config
 ) -> None:
     """Verify rev 409 guards, exported true/TRUE stars, and same-site rejection."""
-    # M4: exported CSV star values 'true' and 'TRUE' must stay True on reload.
+    # Exported CSV star values 'true' and 'TRUE' must stay True on reload.
     (listed.out / "verdicts.csv").write_text(
         "key,verdict,star,note,updated\n"
         "a:1,interesting,true,n1,2026-01-01T00:00:00Z\n"
@@ -2324,7 +2281,7 @@ def test_wave_m14_rev_conflict_star_bool_and_same_site(
     assert loaded["a:2"]["star"] is True
     assert loaded["a:3"]["star"] is False
 
-    # H1: stale rev query on tiles and stale rev on POST both return 409 Conflict.
+    # Stale rev query on tiles and stale rev on POST both return 409 Conflict.
     idx = json.loads(_ask(port, "GET", "/run/index.json")[1])
     rev = idx["run"]["rev"]
     assert _ask(port, "GET", f"/run/tiles/000000.png?v={rev}")[0] == 200
@@ -2334,7 +2291,7 @@ def test_wave_m14_rev_conflict_star_bool_and_same_site(
     bad_post = {"key": "a:3", "verdict": "interesting", "rev": "stale000"}
     assert _ask(port, "POST", "/run/api/verdict", body=bad_post)[0] == 409
 
-    # L2: cross-port localhost 'same-site' is refused on GET.
+    # Cross-port localhost 'same-site' is refused on GET.
     req = (
         f"GET /run/index.json HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n"
         "Sec-Fetch-Site: same-site\r\n\r\n"
@@ -2345,11 +2302,11 @@ def test_wave_m14_rev_conflict_star_bool_and_same_site(
 def test_wave_m18_stale_list_redo_marker_and_blank_yaml(tmp_path: Path) -> None:
     """Verify view sky-mismatch check, REDO_MARKER gating, stray files, blank YAML."""
     cfg = fake_run(tmp_path / "run", 3)
-    # L1: stray non-directory files in fields/ must not block cut_fields().
+    # Stray non-directory files in fields/ must not block cut_fields().
     (cfg.out / "fields" / ".DS_Store").write_bytes(b"")
     assert cfg.cut_fields() == ["a"]
 
-    # M2: a pending .redo marker must block downstream steps (even on empty tiles).
+    # A pending .redo marker must block downstream steps, even on empty tiles.
     redo = cfg.out / "fields" / "a" / REDO_MARKER
     redo.touch()
     with pytest.raises(SystemExit, match="hasn't been cut"):
@@ -2364,20 +2321,20 @@ def test_wave_m18_stale_list_redo_marker_and_blank_yaml(tmp_path: Path) -> None:
     (empty_tile / REDO_MARKER).unlink()
     assert cfg.cut_fields() == ["a"]
 
-    # M1: stale main list whose label moved >0.3" after a recut must be refused.
+    # A stale main list whose label moved over 0.3" after a recut must be refused.
     stale = offsets([0.0, 100.0], [0.0, 0.0]).assign(id=["a:1", "a:3"], field="a")
     stale.to_csv(cfg.out / "stale.csv", index=False)
-    with pytest.raises(SystemExit, match="rebuild this list"):
+    with pytest.raises(SystemExit, match="Rebuild this list"):
         ObjectBundle(cfg, cfg.out / "stale.csv", writable=False)
 
-    # M1 compact: when compact.csv exists, moved compact tile rows must be refused.
+    # When compact.csv exists, moved compact tile rows must be refused.
     np.save(cfg.out / "compact_stamps.npy", np.zeros((1, N, N, 3), np.uint8))
     offsets([10.0], [0.0]).assign(label=[1000001]).to_csv(
         cfg.out / "fields" / "a" / "compact.csv", index=False
     )
     bad_tile = offsets([20.0], [0.0]).assign(id=["a:1000001"], field="a", tile=[0.0])
     bad_tile.to_csv(cfg.out / "bad_tile.csv", index=False)
-    with pytest.raises(SystemExit, match="rebuild this list"):
+    with pytest.raises(SystemExit, match="Rebuild this list"):
         ObjectBundle(cfg, cfg.out / "bad_tile.csv", writable=False)
 
 
@@ -2445,7 +2402,7 @@ def test_wave_m20_cli_permission_sample_guard_and_gaia_prefetch(
 
 
 def test_wave_m29_tile_owner_and_ssh_tunnel_host(tmp_path: Path, port: int) -> None:
-    """Verify Audit T M1 compact tile ownership check and L3 SSH tunnel port check."""
+    """Verify compact tile ownership check and SSH tunnel port check."""
     from jwst_peculiar import view
 
     (tmp_path / "compact.csv").write_text("id,tile\na:1,0\na:2,1\n", encoding="utf-8")
@@ -2479,30 +2436,13 @@ def test_wave_m29_tile_owner_and_ssh_tunnel_host(tmp_path: Path, port: int) -> N
             shown, pd.Series([0]), run_dir=bad_dir, listing=bad_dir / "picks.csv"
         )
     # SSH-forwarded loopback port with matching Origin is accepted. A mismatch is 403.
-    assert (
-        _ask(
-            port,
-            "GET",
-            "/run/index.json",
-            Host="localhost:9000",
-            Origin="http://localhost:9000",
-        )[0]
-        == 200
-    )
-    assert (
-        _ask(
-            port,
-            "GET",
-            "/run/index.json",
-            Host="localhost:9000",
-            Origin="http://localhost:9001",
-        )[0]
-        == 403
-    )
+    host, idx = "localhost:9000", "/run/index.json"
+    assert _ask(port, "GET", idx, Host=host, Origin=f"http://{host}")[0] == 200
+    assert _ask(port, "GET", idx, Host=host, Origin="http://localhost:9001")[0] == 403
 
 
 def test_wave_m30_config_validation_and_brace_dir(tmp_path: Path) -> None:
-    """Verify Audit T LOW #5/#6 config validation and braced folder escaping."""
+    """Verify config validation and braced folder escaping."""
     base = "name: t\nout: run\npattern: '{field}_{band}.fits'\n"
     for i, extra in enumerate([
         "fields: 1234\n",
@@ -2541,7 +2481,7 @@ def test_wave_m30_config_validation_and_brace_dir(tmp_path: Path) -> None:
 
 
 def test_wave_m30_truthy_booleans_and_empty_listing(tmp_path: Path) -> None:
-    """Verify Audit T LOW #7/#9 hand-edited booleans and empty listing guard."""
+    """Verify hand-edited booleans and empty listing guard."""
     from jwst_peculiar import verdicts as verdicts_mod
     from jwst_peculiar import view
 

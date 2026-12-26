@@ -724,8 +724,7 @@ def _bayesian_phot_log_bf(mag_i: Floats, mag_j: Floats, cfg: DedupConfig) -> flo
     )
     log_a = math.log(1.0 - TRANSIENT_EPS_VAR) + log_like
     log_b = math.log(TRANSIENT_EPS_VAR)
-    hi = max(log_a, log_b)
-    return hi + math.log(math.exp(log_a - hi) + math.exp(log_b - hi))
+    return float(np.logaddexp(log_a, log_b))
 
 
 def _query_dedup_pairs(xyz: Floats, max_arcsec: float) -> tuple[Ints, Floats]:

@@ -19,12 +19,11 @@ from torch.utils.checkpoint import checkpoint
 from typing_extensions import override
 
 from jwst_peculiar.native_fits import pseudo_huber_wht_loss
-from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
+from jwst_peculiar.tierb.harmonize import BAND_REGISTRY, CANONICAL_F0
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-CANONICAL_F0 = 10.0
 ASINH_SNR_SCALE = 5.0
 OPT_META_DIM = 6
 STEM_DIM = 256

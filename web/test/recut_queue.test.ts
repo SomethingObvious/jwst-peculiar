@@ -1,28 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Verdicts } from '../src/lib/verdicts.svelte';
-import type { Bundle } from '../src/lib/types';
+import {
+  okResponse as ok,
+  pendingKeysIn,
+  stubLocalStorage,
+  testBundle,
+} from './helpers';
 
 const PENDING_PREFIX = 'jwst-peculiar:pending:r:';
-
-function makeBundle(opts: { rev?: string; ra?: number } = {}): Bundle {
-  return {
-    writable: true,
-    run: { name: 'r', ...(opts.rev ? { rev: opts.rev } : {}) },
-    mosaics: {},
-    tiles: [
-      {
-        key: 'a.png',
-        rank: 1,
-        mosaic: 'm',
-        ra: opts.ra ?? 1,
-        dec: 2,
-        score: 0.5,
-      },
-    ],
-  } as unknown as Bundle;
-}
-
-const ok = () => new Response(JSON.stringify({ saved: '2026-11-13T00:00:00Z' }));
+const makeBundle = (opts: { rev?: string; ra?: number } = {}) =>
+  testBundle({ single: true, ...opts });
 
 let stored: Map<string, string>;
 let failNextSet = false;
@@ -30,20 +17,12 @@ let failNextSet = false;
 beforeEach(() => {
   stored = new Map();
   failNextSet = false;
-  vi.stubGlobal('localStorage', {
-    get length() {
-      return stored.size;
-    },
-    key: (i: number) => [...stored.keys()][i] ?? null,
-    getItem: (k: string) => stored.get(k) ?? null,
-    setItem: (k: string, v: string) => {
-      if (failNextSet) {
-        failNextSet = false;
-        throw new Error('QuotaExceededError');
-      }
-      stored.set(k, v);
-    },
-    removeItem: (k: string) => stored.delete(k),
+  stubLocalStorage(stored, (k, v) => {
+    if (failNextSet) {
+      failNextSet = false;
+      throw new Error('QuotaExceededError');
+    }
+    stored.set(k, v);
   });
   vi.stubGlobal('addEventListener', () => undefined);
 });
@@ -53,10 +32,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const pendingKeys = () =>
-  [...stored.entries()]
-    .filter(([k]) => k.startsWith(PENDING_PREFIX))
-    .map(([, v]) => (JSON.parse(v) as { key: string }).key);
+const pendingKeys = () => pendingKeysIn(stored, PENDING_PREFIX);
 
 describe('recut orphan isolation and quota recovery', () => {
   it('orphans a moved recut key and keeps later edits isolated from it', async () => {
@@ -294,7 +270,7 @@ describe('quota and multi-tab recovery', () => {
     await tabA.load();
     await tabB.load();
 
-    // Outage case: A sets interesting, B sets artifact, A adds note -> artifact + note.
+    // Outage case: A sets interesting, B sets artifact, A adds note. Result is artifact + note.
     tabA.update('a.png', { verdict: 'interesting' });
     await vi.waitFor(() => {
       expect(tabA.state.kind).toBe('retrying');
@@ -318,8 +294,8 @@ describe('quota and multi-tab recovery', () => {
       note: 'arc',
     });
 
-    // Backoff case: A sets artifact offline; B comes online, saves known (clears slot);
-    // A adds note during backoff -> must send note only, not stale artifact.
+    // Backoff case: A sets artifact offline. B comes online and saves known (clears slot).
+    // A adds note during backoff and must send note only, not stale artifact.
     online = false;
     bodies.length = 0;
     tabA.update('a.png', { verdict: 'artifact' });
@@ -376,7 +352,7 @@ describe('quota and multi-tab recovery', () => {
     await vi.waitFor(() => {
       expect(tabB.state.kind).toBe('retrying');
     });
-    // 4. Online, advance 1s so A's timer fires first; no body may contain artifact.
+    // 4. Online, advance 1s so A's timer fires first. No body may contain artifact.
     online = true;
     await vi.advanceTimersByTimeAsync(1100);
     await vi.waitFor(() => {

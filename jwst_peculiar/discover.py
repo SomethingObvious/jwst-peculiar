@@ -365,8 +365,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     with written(cfg.out / OUT_NAME) as tmp:
         out.to_csv(tmp, index=False)
     print(
-        f"{len(out)} systems across {len(raw_axes)} axes ({', '.join(raw_axes)}; "
-        f"{'40/40/20 triage' if model is not None else 'pure diverse explore'}) "
+        f"{len(out)} systems across {len(raw_axes)} axes ({', '.join(raw_axes)}) using "
+        f"{'40/40/20 triage' if model is not None else 'pure diverse explore'} "
         f"in {cfg.out / OUT_NAME}"
     )
     return 0

@@ -1113,6 +1113,58 @@ def test_wave_m43_paired_band_dropout() -> None:
     assert comp["state1"].dtype == torch.uint8
 
 
+def test_wave_m45_random_band_dropout_and_optim_guard() -> None:
+    bsz = 16
+    per_obj_sid = torch.tensor([0, 0, 1, 2, 1, 2], dtype=torch.long)
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((bsz * 6, 64, 64)),
+        wht_cal=torch.ones((bsz * 6, 64, 64)),
+        m_opt=torch.tensor(
+            [
+                [-0.7, -1.0, 0, 0, 0, 0],
+                [-0.3, -1.0, 0, 0, 0, 0],
+                [0.5, -1.0, 0, 0, 0, 0],
+                [0.5, -1.0, 0, 0, 0, 1],
+                [1.0, -1.0, 0, 0, 0, 0],
+                [1.0, -1.0, 0, 0, 0, 1],
+            ],
+            dtype=torch.float32,
+        ).repeat(bsz, 1),
+        batch_idx=torch.arange(bsz).repeat_interleave(6),
+        stream_id=per_obj_sid.repeat(bsz),
+        band_slot=torch.tensor([0, 1, 2, 2, 3, 3], dtype=torch.long).repeat(bsz),
+        batch_size=bsz,
+    )
+    torch.manual_seed(0)
+    dropped_bluest = 0
+    for _ in range(40):
+        _, keep = vars(cloud_mod)["_apply_band_dropout_with_mask"](
+            packed, drop_prob=0.35
+        )
+        kept = torch.zeros(bsz).index_add_(0, packed.batch_idx, keep.float())
+        assert bool((kept > 0).all())
+        k_obj = keep.view(bsz, 6)
+        assert bool((k_obj[:, 2] == k_obj[:, 3]).all())
+        assert bool((k_obj[:, 4] == k_obj[:, 5]).all())
+        dropped_bluest += int((~k_obj[:, 0]).sum())
+    assert dropped_bluest > 0
+    validate = vars(cloud_mod)["_validate_ckpt_identity"]
+    base_st = {
+        "student": {"flux_unit_njy": torch.tensor(1)},
+        "preset": "tiny",
+        "seed": 1,
+    }
+    validate(base_st, preset="tiny", seed=1, optim="adamw")
+    with pytest.raises(ValueError, match="Checkpoint optimizer"):
+        validate(base_st, preset="tiny", seed=1, optim="adamw8bit")
+    validate(
+        {**base_st, "optim": "adamw8bit"},
+        preset="tiny",
+        seed=1,
+        optim="adamw8bit",
+    )
+
+
 def test_wave_m4_recon_stream_ema_and_nonfinite_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

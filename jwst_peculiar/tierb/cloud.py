@@ -929,25 +929,31 @@ def _slice_packed(packed: PackedBandInputs, keep: torch.Tensor) -> PackedBandInp
     )
 
 
-def _apply_band_dropout(
+def _apply_band_dropout_with_mask(
     packed: PackedBandInputs, *, drop_prob: float = 0.35
-) -> PackedBandInputs:
+) -> tuple[PackedBandInputs, torch.Tensor]:
     n_valid = packed.flux_ref.shape[0]
-    if n_valid <= packed.batch_size or drop_prob <= 0.0:
-        return packed
     dev = packed.flux_ref.device
+    if n_valid <= packed.batch_size or drop_prob <= 0.0:
+        return packed, torch.ones(n_valid, device=dev, dtype=torch.bool)
     # LW core and wide records of one filter share a draw so neither leaks the other.
     key = torch.cat([packed.batch_idx[:, None].float(), packed.m_opt[:, :2].float()], 1)
     filt = torch.unique(key, dim=0, return_inverse=True)[1]
-    keep = (torch.rand(int(filt.max()) + 1, device=dev) >= drop_prob)[filt]
-    # Always preserve at least one filter (and its wide twin) per object.
-    first_pos = torch.zeros(packed.batch_size, device=dev, dtype=torch.long)
-    order = torch.arange(n_valid, device=dev)
-    first_pos.scatter_reduce_(
-        0, packed.batch_idx, order, reduce="amin", include_self=False
+    n_filt = int(filt.max()) + 1
+    keep = (torch.rand(n_filt, device=dev) >= drop_prob)[filt]
+    # Protect one filter per object, drawn per filter so the bluest can also drop.
+    rank = torch.rand(n_filt, device=dev)[filt]
+    top = torch.zeros(packed.batch_size, device=dev).scatter_reduce_(
+        0, packed.batch_idx, rank, reduce="amax", include_self=False
     )
-    keep |= filt == filt[first_pos][packed.batch_idx]
-    return _slice_packed(packed, keep)
+    keep |= rank == top[packed.batch_idx]
+    return _slice_packed(packed, keep), keep
+
+
+def _apply_band_dropout(
+    packed: PackedBandInputs, *, drop_prob: float = 0.35
+) -> PackedBandInputs:
+    return _apply_band_dropout_with_mask(packed, drop_prob=drop_prob)[0]
 
 
 def _dense_patch_health(
@@ -987,8 +993,13 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
     band_drop_weight: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     nbt = student.cfg.num_band_tokens
-    sp_mask = _sample_jepa_spatial_mask(packed, device)
-    s_packed = _apply_band_dropout(packed) if student.training else packed
+    if student.training:
+        s_packed, keep_rec = _apply_band_dropout_with_mask(packed)
+    else:
+        s_packed = packed
+        keep_rec = torch.ones(packed.flux_ref.shape[0], device=device, dtype=torch.bool)
+    # Masking the only arm that survived dropout would leave the student no pixels.
+    sp_mask = _sample_jepa_spatial_mask(s_packed, device)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
@@ -1020,7 +1031,13 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
             target_flux_wht=(
                 packed.flux_ref[tgt_idx],
                 packed.wht_cal[tgt_idx],
-                _expand_stream_pix_mask(sp_mask, tgt_stream)[packed.batch_idx[tgt_idx]],
+                torch.where(
+                    (~keep_rec[tgt_idx])[:, None, None],
+                    1.0,
+                    _expand_stream_pix_mask(sp_mask, tgt_stream)[
+                        packed.batch_idx[tgt_idx]
+                    ].float(),
+                ),
             ),
             pad_valid=pad_valid,
             s_pred=student.predict_jepa(s_tok, sp_mask, pad_valid),
@@ -1135,6 +1152,7 @@ def _make_state_writer(
         payload: dict[str, Any] = {
             "step": step,
             "preset": state.preset,
+            "optim": type(state.opt).__name__.lower(),
             "student": student_sd,
             "opt": opt_sd,
             "ema_shadow": state.ema.state_dict(),
@@ -1224,7 +1242,7 @@ def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
 
 
 def _validate_ckpt_identity(
-    st: dict[str, Any], *, preset: str, seed: int | None
+    st: dict[str, Any], *, preset: str, seed: int | None, optim: str | None = None
 ) -> None:
     if "flux_unit_njy" not in st.get("student", {}):
         msg = (
@@ -1240,6 +1258,11 @@ def _validate_ckpt_identity(
     saved_seed = st.get("seed")
     if seed is not None and saved_seed is not None and int(saved_seed) != seed:
         msg = f"Checkpoint seed {saved_seed} does not match requested seed {seed}."
+        raise ValueError(msg)
+    # A checkpoint with no optimizer key came from AdamW.
+    saved_optim = str(st.get("optim", "adamw"))
+    if optim is not None and saved_optim != optim:
+        msg = f"Checkpoint optimizer {saved_optim!r} does not match {optim!r}."
         raise ValueError(msg)
 
 
@@ -1272,7 +1295,12 @@ def _build_optimizer(
         except ImportError as exc:
             msg = "optim='adamw8bit' requires bitsandbytes to be installed."
             raise RuntimeError(msg) from exc
-        return cast("torch.optim.Optimizer", bnb.optim.AdamW8bit(groups, lr=lr))
+        return cast(
+            "torch.optim.Optimizer",
+            bnb.optim.AdamW8bit(
+                groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, min_8bit_size=16384
+            ),
+        )
     msg = f"Unknown optimizer {optim!r}; expected one of {OPTIMIZER_CHOICES}."
     raise ValueError(msg)
 
@@ -1299,7 +1327,7 @@ def _init_training_state(  # noqa: PLR0913 Init-weights, seed, and optim are key
     ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
     if ckpt.exists():
         st = torch.load(ckpt, map_location="cpu", weights_only=True)
-        _validate_ckpt_identity(st, preset=preset, seed=seed)
+        _validate_ckpt_identity(st, preset=preset, seed=seed, optim=optim)
         student.load_state_dict({
             k: v.float() if v.is_floating_point() else v
             for k, v in st["student"].items()

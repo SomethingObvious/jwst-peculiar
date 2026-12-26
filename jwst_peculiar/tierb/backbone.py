@@ -764,8 +764,11 @@ class FP32MasterEMA:
         dst: list[torch.Tensor] = []
         src: list[torch.Tensor] = []
         for name, param in raw.named_parameters():
+            sh = self.shadow[name]
+            if param.data_ptr() == sh.data_ptr() and param.dtype == sh.dtype:
+                continue
             dst.append(param)
-            src.append(self.shadow[name].to(dtype=param.dtype, device=param.device))
+            src.append(sh.to(dtype=param.dtype, device=param.device))
         if not dst:
             return
         torch._foreach_copy_(dst, src)  # pyright: ignore[reportPrivateUsage,reportPrivateImportUsage]

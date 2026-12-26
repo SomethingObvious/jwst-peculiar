@@ -40,14 +40,16 @@ class LaptopDeployConfig:
 
 
 def configure_cuda_runtime() -> None:
-    """Enable TF32, BF16 reductions, cuDNN benchmark, and Blackwell/Ada SDPA kernels."""
+    """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
-    if hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"):
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
     if torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
+        # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
+        if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        # Ragged band counts change the batch shape every step.
+        torch.backends.cudnn.benchmark = False
         for fn_name in (
             "enable_cudnn_sdp",
             "enable_flash_sdp",

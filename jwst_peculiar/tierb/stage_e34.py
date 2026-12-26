@@ -2106,7 +2106,7 @@ def _steer_archives(
 
 def _cohort_field_masks(
     ref_names: list[str], blind_names: list[str]
-) -> tuple[Ints, Ints, Ints, Ints]:
+) -> tuple[Ints, npt.NDArray[np.uint64], Ints, npt.NDArray[np.uint64]]:
     """Compute field IDs and same-programme masks, stripping _v6 suffixes."""
     ref_f = [f.removesuffix("_v6") for f in ref_names]
     bl_f = [f.removesuffix("_v6") for f in blind_names]

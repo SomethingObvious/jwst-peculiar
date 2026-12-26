@@ -125,6 +125,8 @@ if TYPE_CHECKING:
 
 MAX_BANDS_PER_STEP = 64
 NUM_C4_VIEWS = 4
+NUM_D4_VIEWS = 8
+ALLOWED_TTA_VIEWS = frozenset({NUM_C4_VIEWS, NUM_D4_VIEWS})
 MEDIUM_BAND_LOG_BW = -2.0
 INFER_BATCH_SIZE = 32
 TARGET_MATCH_ARCSEC = 0.50
@@ -314,6 +316,7 @@ class ExtractOptions:
     split: str = "train"
     max_objects: int = 0
     compute_e3c: bool = False
+    tta_views: int = NUM_C4_VIEWS
 
 
 def _build_het_step_inputs(
@@ -1324,11 +1327,18 @@ def _embed_view(models: Models, packed: PackedBandInputs) -> dict[str, torch.Ten
 
 @torch.no_grad()
 def _embed_batch_c4(
-    models: Models, samples: list[Sample], dev: torch.device
+    models: Models,
+    samples: list[Sample],
+    dev: torch.device,
+    *,
+    tta_views: int = NUM_C4_VIEWS,
 ) -> dict[str, Float32s]:
-    """Average every embedding over the four C4 rotations."""
+    """Average every embedding over C4 (4) or full dihedral D4 (8) symmetries."""
+    if tta_views not in ALLOWED_TTA_VIEWS:
+        msg = f"tta_views must be one of {sorted(ALLOWED_TTA_VIEWS)}, got {tta_views}."
+        raise ValueError(msg)
     views: list[dict[str, torch.Tensor]] = []
-    for k in range(NUM_C4_VIEWS):
+    for k in range(tta_views):
         rotated = collate_packed([
             {
                 **s,
@@ -1403,6 +1413,7 @@ def _extract_shard(
     models: Models,
     *,
     field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
+    tta_views: int = NUM_C4_VIEWS,
 ) -> ExtractedArchive:
     rows = _read_tar_records(tar_path)
     if not rows:
@@ -1424,7 +1435,9 @@ def _extract_shard(
     cov = [_sample_u_obs_and_phot(s) for s in samples]
     structure = [_sample_structure(s) for s in samples]
     chunks = [
-        _embed_batch_c4(models, samples[st : st + INFER_BATCH_SIZE], dev)
+        _embed_batch_c4(
+            models, samples[st : st + INFER_BATCH_SIZE], dev, tta_views=tta_views
+        )
         for st in range(0, len(samples), INFER_BATCH_SIZE)
     ]
     emb = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
@@ -1735,6 +1748,8 @@ def _shard_cache_paths(
         f"{CACHE_VERSION}|{models[0].cfg.num_band_tokens}|"
         f"{_model_fingerprint(models)}|{opts.compute_e3c}|{ac_digest}"
     )
+    if opts.tta_views != NUM_C4_VIEWS:
+        tag = f"{tag}|tta={opts.tta_views}"
     return [
         cache_dir
         / (
@@ -1795,6 +1810,7 @@ def extract_archive_features(
                     next(stream),
                     models,
                     field_autocorr=field_autocorr,
+                    tta_views=opts.tta_views,
                 )
                 _save_archive(part, dst)
             parts.append(part)

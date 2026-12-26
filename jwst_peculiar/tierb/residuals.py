@@ -80,6 +80,11 @@ RESIDUAL_PRESETS: dict[str, ResidualUNetConfig] = {
         ch_mults=(1, 2, 4, 8),
         blocks_per_stage=3,
     ),
+    "het_75m": ResidualUNetConfig(
+        base_ch=160,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=4,
+    ),
 }
 
 

@@ -897,6 +897,16 @@ def test_ensemble_ranks_consensus_and_flags_seed_splits() -> None:
     assert int(np.argmax(combined)) == 0
     assert int(np.argmax(ood)) == 1
     assert ood[2] == 0.0
+    # Three-seed ensembles preserve consensus and multi-seed disagreement.
+    comps3 = np.concatenate([comps, comps[:1]], axis=0)
+    rho3 = np.concatenate([rho, np.zeros((1, 400))], axis=0)
+    comb3, ood3, z3 = lw_mod.ensemble(
+        comps3, rho3, np.zeros(400), fids=same, strata=same
+    )
+    assert z3.shape == (3, 7, 400)
+    assert int(np.argmax(comb3)) == 0
+    assert int(np.argmax(ood3)) == 1
+    assert ood3[2] == 0.0
 
 
 def test_laptop_worker_guards(tmp_path: Path) -> None:
@@ -1008,11 +1018,47 @@ def test_laptop_worker_output_writer_excludes_single_seed_artefacts(
 
 def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
     assert BACKBONE_PRESETS["jwst_vit_1b"].num_band_tokens == 36
+    assert RESIDUAL_PRESETS["het_75m"].base_ch == 160
+    assert RESIDUAL_PRESETS["het_75m"].blocks_per_stage == 4
     model = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
     st_path = export_inference_safetensors(
         model, tmp_path / "tiny_bf16.safetensors", preset="tiny"
     )
     assert read_safetensors_metadata(st_path)["preset"] == "tiny"
+    b0, b1, b2, u0 = (
+        tmp_path / f
+        for f in (
+            "s0.safetensors",
+            "s1.safetensors",
+            "s2.safetensors",
+            "u0.safetensors",
+        )
+    )
+    for idx, p in enumerate((b0, b1, b2), start=1):
+        save_file(
+            {"w": torch.full((1,), float(idx))},
+            str(p),
+            metadata={"seed": str(idx), "flux_unit": "nJy"},
+        )
+    save_file(
+        {"w": torch.zeros(1)},
+        str(u0),
+        metadata={"flux_unit": "nJy", "c1_gate": "pass"},
+    )
+    validate = vars(lw_mod)["_validate_spec"]
+    spec3 = {
+        "ref": "r.json",
+        "blind": "b.json",
+        "backbones": [str(b0), str(b1), str(b2)],
+        "unets": [str(u0)],
+        "unet_preset": "het_75m",
+        "tta_views": 8,
+    }
+    validate(spec3)
+    with pytest.raises(ValueError, match="Unknown unet_preset"):
+        validate({**spec3, "unet_preset": "nope"})
+    with pytest.raises(ValueError, match="Unsupported tta_views"):
+        validate({**spec3, "tta_views": 6})
     with pytest.raises(ValueError, match="exported for preset"):
         load_backbone_checkpoint(model, st_path, preset="vit_l_plus_36")
     load_backbone_checkpoint(model, st_path, preset="tiny")

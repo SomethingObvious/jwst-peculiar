@@ -1,4 +1,4 @@
-"""Run one deploy_laptop pass of the two-backbone, multi-U-Net ensemble."""
+"""Run one deploy_laptop pass of the multi-backbone, multi-U-Net ensemble."""
 # Sibling module reuses stage_e34 internals to avoid widening its public API.
 # ruff: noqa: SLF001
 # pyright: reportPrivateUsage=false
@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     Sample = dict[str, torch.Tensor]
 
 SEED_AXES = [0, 1, 2, 6]  # Only cohort, midpc, patch, and SAE depend on the seed.
-NUM_BACKBONES = 2
+MIN_BACKBONES = 2
 MU_CLAMP = 25.0
 STEP_BACKBONE, STEP_RESIDUALS, STEP_TRIAGE = PASS_NAMES
 
@@ -76,6 +76,7 @@ def _archives(
     ctx: _RunCtx, seed: int
 ) -> tuple[e34.ExtractedArchive, e34.ExtractedArchive]:
     preset = str(ctx.spec.get("preset", "vit_l_plus_36"))
+    tta_views = int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS))
     model, _ = e34._load_backbone_and_readout(
         preset, Path(ctx.spec["backbones"][seed]), e2_ckpt=None, dev=ctx.dev
     )
@@ -84,14 +85,16 @@ def _archives(
         model,
         None,
         opts=e34.ExtractOptions(
-            work_dir=ctx.work, max_objects=int(ctx.spec.get("max_ref", 0))
+            work_dir=ctx.work,
+            max_objects=int(ctx.spec.get("max_ref", 0)),
+            tta_views=tta_views,
         ),
     )
     blind = e34.extract_archive_features(
         Path(ctx.spec["blind"]),
         model,
         None,
-        opts=e34.ExtractOptions(work_dir=ctx.work, max_objects=0),
+        opts=e34.ExtractOptions(work_dir=ctx.work, max_objects=0, tta_views=tta_views),
     )
     return ref, blind
 
@@ -170,11 +173,11 @@ def _unet_rows(
 
 
 def _load_unets(
-    paths: list[str], dev: torch.device
+    paths: list[str], dev: torch.device, *, preset: str = "het_35m"
 ) -> list[HeteroscedasticResidualUNet]:
     nets: list[HeteroscedasticResidualUNet] = []
     for path in paths:
-        net = HeteroscedasticResidualUNet(RESIDUAL_PRESETS["het_35m"])
+        net = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset])
         net.load_state_dict(load_file(str(path), device="cpu"), strict=True)
         nets.append(net.to(dev).eval())
     return nets
@@ -216,7 +219,8 @@ def _run_unet_shard(
 
 
 def _unet_pass(ctx: _RunCtx) -> None:
-    nets = _load_unets(list(ctx.spec["unets"]), ctx.dev)
+    unet_preset = str(ctx.spec.get("unet_preset", "het_35m"))
+    nets = _load_unets(list(ctx.spec["unets"]), ctx.dev, preset=unet_preset)
     raw = make_guarded_checkerboard_masks()
     masks = (torch.from_numpy(raw[0]).to(ctx.dev), torch.from_numpy(raw[1]).to(ctx.dev))
     blind_path = Path(ctx.spec["blind"])
@@ -251,7 +255,7 @@ def ensemble(
     fids: Ints,
     strata: Ints,
 ) -> tuple[Floats, Floats, Floats]:
-    """Fuse (2, K, N) components into the consensus score, seed OOD, and z."""
+    """Fuse (M, K, N) components into the consensus score, seed OOD, and z."""
     c_arr = np.asarray(comps, dtype=np.float64)
     rho_raw = np.asarray(rho, dtype=np.float64)
     rho_mean = rho_raw.mean(axis=0)
@@ -268,7 +272,7 @@ def ensemble(
         weights=e34.FAMILY_WEIGHTS,
         strata=strata,
     ) * (1.0 - e34.ART_RHO_PENALTY * rho_mean)
-    d2 = (z[0] - z[1])[SEED_AXES] ** 2
+    d2 = z[:, SEED_AXES].var(axis=0)
     d2 /= np.maximum(d2.mean(axis=1, keepdims=True), 1e-12)
     ood = e34._fuse_components_by_field(
         np.stack([d2.mean(axis=0), np.asarray(u_unet, dtype=np.float64)]),
@@ -339,6 +343,7 @@ def _score_one_seed(
     dst = ctx.work / f"score_s{seed}"
     seed_prov: dict[str, Any] = {
         "git_sha": git_sha(),
+        "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
         "backbone_sha256": file_sha256(Path(ctx.spec["backbones"][seed])),
         "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
         "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
@@ -439,6 +444,8 @@ def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
             "git_sha": git_sha(),
             "cache_version": e34.CACHE_VERSION,
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
+            "unet_preset": str(ctx.spec.get("unet_preset", "het_35m")),
+            "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
             "max_ref": int(ctx.spec.get("max_ref") or 0),
             "strict_blind": bool(ctx.spec.get("strict_blind", False)),
             "ref_disjoint_status": (
@@ -460,7 +467,7 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
     ids, unet = _load_unet_shards(ctx.out, n)
     scored = [
         _score_one_seed(ctx, seed, unet_e3c=unet[:, :4], ids=ids)
-        for seed in range(NUM_BACKBONES)
+        for seed in range(len(ctx.spec["backbones"]))
     ]
     blinds = [s[0] for s in scored]
     runs = [s[1] for s in scored]
@@ -557,20 +564,35 @@ def _check_distinct_seeds(paths: list[str], *, kind: str) -> None:
         raise ValueError(msg)
 
 
+def _validate_runtime_options(spec: dict[str, Any]) -> None:
+    unet_preset = str(spec.get("unet_preset", "het_35m"))
+    if unet_preset not in RESIDUAL_PRESETS:
+        msg = f"Unknown unet_preset {unet_preset!r} in ensemble.json."
+        raise ValueError(msg)
+    tta_views = int(spec.get("tta_views", e34.NUM_D4_VIEWS))
+    if tta_views not in e34.ALLOWED_TTA_VIEWS:
+        msg = f"Unsupported tta_views {tta_views!r} in ensemble.json."
+        raise ValueError(msg)
+
+
 def _validate_spec(spec: dict[str, Any]) -> None:
     for key in ("ref", "blind"):
         if not spec.get(key):
             msg = f"ensemble.json requires a non-empty {key!r} manifest path."
             raise ValueError(msg)
     backbones = list(spec.get("backbones", []))
-    if len(backbones) != NUM_BACKBONES:
-        msg = f"ensemble.json requires exactly {NUM_BACKBONES} backbone checkpoints."
+    if len(backbones) < MIN_BACKBONES:
+        msg = f"ensemble.json requires at least {MIN_BACKBONES} backbone checkpoints."
         raise ValueError(msg)
-    if len({file_sha256(Path(p)) for p in backbones}) != NUM_BACKBONES:
-        msg = "ensemble.json backbones must have two distinct checkpoint weights."
+    if len({file_sha256(Path(p)) for p in backbones}) != len(backbones):
+        msg = (
+            "ensemble.json backbones must have at least two distinct "
+            "checkpoint weights."
+        )
         raise ValueError(msg)
     _check_backbones(backbones, str(spec.get("preset", "vit_l_plus_36")))
     _check_distinct_seeds(backbones, kind="backbones")
+    _validate_runtime_options(spec)
     unets = list(spec.get("unets", []))
     if not unets:
         msg = "ensemble.json requires at least one U-Net checkpoint."
@@ -608,6 +630,7 @@ def _resolve_n_objects(args: argparse.Namespace) -> int:
 def _unet_cache_dir(work: Path, spec: dict[str, Any]) -> Path:
     parts = [
         str(e34.CACHE_VERSION),
+        str(spec.get("unet_preset", "het_35m")),
         file_sha256(Path(spec["blind"])),
         *(file_sha256(Path(p)) for p in spec["unets"]),
     ]
@@ -630,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
     stage = str(args.pass_name)
     if stage == STEP_BACKBONE:
         strict_blind = bool(spec.get("strict_blind", False))
-        for seed in range(NUM_BACKBONES):
+        for seed in range(len(spec["backbones"])):
             ref, blind = _archives(ctx, seed)
             if len(blind.sample_ids) != n:
                 got_n = len(blind.sample_ids)

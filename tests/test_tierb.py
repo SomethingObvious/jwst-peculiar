@@ -1931,6 +1931,13 @@ def test_brown_dwarf_template_keeps_the_j_band_peak() -> None:
     cold, hot = (float(np.divide(*template(lam, 1000.0, h))) for h in (1.0, 1.6))
     assert cold < 0.02
     assert 0.2 < hot < 1.0
+    # F162M sits on the H-band peak while F182M sits in the CH4/H2O trough.
+    h_vals = template(np.array([1.626, 1.845]), 750.0, 1.6)
+    assert float(h_vals[0]) > 2.2 * float(h_vals[1])
+    # Non-equilibrium CO absorption selectively depresses F460M relative to F444W.
+    co_eq = template(np.array([4.421, 4.630]), 750.0, 1.0, co_depth=0.0)
+    co_mix = template(np.array([4.421, 4.630]), 750.0, 1.0, co_depth=0.65)
+    assert float(co_mix[1] / co_mix[0]) < 0.55 * float(co_eq[1] / co_eq[0])
 
 
 def test_oiii_halpha_comb_lights_both_lines() -> None:

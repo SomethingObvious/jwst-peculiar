@@ -36,7 +36,18 @@ HEII_Z_MIN = 5.0
 HEII_Z_MAX = 15.0
 LYA_1216_REST_UM = 0.1216
 BALMER_BREAK_REST_UM = 0.3646
-BD_TROUGH_CENTERS_UM = (1.40, 1.68, 1.90, 2.30, 2.70, 3.30)
+# (center_um, sigma_um) for H2O/CH4 troughs. Placing 1.82 um keeps F162M at the H peak.
+BD_TROUGHS = (
+    (1.40, 0.11),
+    (1.82, 0.11),
+    (2.30, 0.15),
+    (2.70, 0.15),
+    (3.30, 0.15),
+)
+# Non-equilibrium 4.63 um CO absorption (F460M) is deep in mixed dwarfs, weak in eq. Y.
+BD_CO_CENTER_UM = 4.63
+BD_CO_SIGMA_UM = 0.14
+BD_CO_DEPTHS = (0.0, 0.65)
 BD_TEFF_GRID_K = (500.0, 750.0, 1000.0, 1300.0)
 # J-band light escapes from layers near 1.6 Teff, so a Teff blackbody alone is too red.
 BD_J_HEATING = (1.0, 1.6)
@@ -428,12 +439,18 @@ def nonparametric_nirspec_retrieval(
     return out_idx, out_sim, out_ood
 
 
-def _brown_dwarf_template(lam_um: Floats, teff_k: float, heating: float) -> Floats:
+def _brown_dwarf_template(
+    lam_um: Floats, teff_k: float, heating: float, *, co_depth: float = 0.0
+) -> Floats:
     t_bright = teff_k * np.interp(lam_um, (1.3, 4.0), (heating, 1.0))
     x_bb = np.clip(14388.0 / (lam_um * t_bright), 0.1, 40.0)
     base = 1.0 / (np.power(lam_um, 3.0) * np.expm1(x_bb))
-    for c_trough in BD_TROUGH_CENTERS_UM:
-        base *= 1.0 - 0.80 * np.exp(-0.5 * ((lam_um - c_trough) / 0.15) ** 2)
+    for c_trough, w_trough in BD_TROUGHS:
+        base *= 1.0 - 0.80 * np.exp(-0.5 * ((lam_um - c_trough) / w_trough) ** 2)
+    if co_depth > 0.0:
+        base *= 1.0 - co_depth * np.exp(
+            -0.5 * ((lam_um - BD_CO_CENTER_UM) / BD_CO_SIGMA_UM) ** 2
+        )
     scale = max(float(np.max(base)), 1e-12)
     return np.asarray(np.maximum(base / scale, 1e-4), dtype=np.float64)
 
@@ -623,9 +640,10 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         "null_lya": null_lya,
         "null_lya_hi": null_lya_hi,
         "brown_dwarf": np.vstack([
-            _brown_dwarf_template(lam, t_eff, heating)
+            _brown_dwarf_template(lam, t_eff, heating, co_depth=co_depth)
             for t_eff in BD_TEFF_GRID_K
             for heating in BD_J_HEATING
+            for co_depth in BD_CO_DEPTHS
         ]),
         "lrd": _break_templates(
             lam,

@@ -10,6 +10,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,6 +93,8 @@ CEILING_ZHULONG_MAX_RANK = 2.0
 CEILING_EFF_RATIO_MIN = 0.50
 CEILING_RECALL_1PCT_MIN = 0.20
 ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
+OPTIMIZER_CHOICES = ("adamw", "adamw8bit")
+_OPT_MOMENT_KEYS = frozenset({"exp_avg", "exp_avg_sq"})
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,7 @@ class TrainOptions:
     init_weights: Path | None = None
     seed: int | None = None
     manifest_sha256: str = ""
+    optim: str = "adamw"
 
 
 def resume_seed(seed: int, step: int) -> int:
@@ -1136,7 +1140,8 @@ def _cast_opt_state(opt_sd: dict[str, Any], *, to_bf16: bool) -> dict[str, Any]:
         new_state[k] = {
             sk: (
                 (sv.to("cpu", dtype=dtype) if to_bf16 else sv.to(dtype=dtype))
-                if isinstance(sv, torch.Tensor)
+                if sk in _OPT_MOMENT_KEYS
+                and isinstance(sv, torch.Tensor)
                 and sv.is_floating_point()
                 and sv.ndim > 0
                 else (sv.cpu() if to_bf16 and isinstance(sv, torch.Tensor) else sv)
@@ -1268,7 +1273,41 @@ def _validate_ckpt_identity(
         raise ValueError(msg)
 
 
-def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-only.
+def _build_optimizer(
+    student: JWSTFoundationBackbone,
+    *,
+    lr: float,
+    device: torch.device,
+    optim: str = "adamw",
+) -> torch.optim.Optimizer:
+    groups = [
+        {
+            "params": [
+                p for p in student.parameters() if p.requires_grad and p.ndim > 1
+            ],
+            "weight_decay": 0.05,
+        },
+        {
+            "params": [
+                p for p in student.parameters() if p.requires_grad and p.ndim <= 1
+            ],
+            "weight_decay": 0.0,
+        },
+    ]
+    if optim == "adamw":
+        return torch.optim.AdamW(groups, lr=lr, fused=(device.type == "cuda"))
+    if optim == "adamw8bit":
+        try:
+            bnb: Any = importlib.import_module("bitsandbytes")
+        except ImportError as exc:
+            msg = "optim='adamw8bit' requires bitsandbytes to be installed."
+            raise RuntimeError(msg) from exc
+        return cast("torch.optim.Optimizer", bnb.optim.AdamW8bit(groups, lr=lr))
+    msg = f"Unknown optimizer {optim!r}; expected one of {OPTIMIZER_CHOICES}."
+    raise ValueError(msg)
+
+
+def _init_training_state(  # noqa: PLR0913 Init-weights, seed, and optim are keyword-only.
     preset: str,
     *,
     work_dir: Path,
@@ -1277,22 +1316,14 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
     grad_checkpointing: bool = False,
     init_weights: Path | None = None,
     seed: int | None = None,
+    optim: str = "adamw",
 ) -> _TrainState:
     _configure_cuda_tf32(device)
     cfg = replace(BACKBONE_PRESETS[preset], grad_checkpointing=grad_checkpointing)
     student = JWSTFoundationBackbone(cfg).to(device)
     teacher = JWSTFoundationBackbone(cfg).to(device)
     teacher.eval().requires_grad_(requires_grad=False)
-    decay_p = [p for p in student.parameters() if p.requires_grad and p.ndim > 1]
-    no_decay_p = [p for p in student.parameters() if p.requires_grad and p.ndim <= 1]
-    opt = torch.optim.AdamW(
-        [
-            {"params": decay_p, "weight_decay": 0.05},
-            {"params": no_decay_p, "weight_decay": 0.0},
-        ],
-        lr=lr,
-        fused=(device.type == "cuda"),
-    )
+    opt = _build_optimizer(student, lr=lr, device=device, optim=optim)
     start_step = 0
     ema_state: dict[str, Any] | None = None
     ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
@@ -1669,6 +1700,7 @@ def train_steps(
             grad_checkpointing=opts.grad_checkpointing,
             init_weights=opts.init_weights,
             seed=opts.seed,
+            optim=opts.optim,
         )
         if opts.compile_trunk and device.type == "cuda":
             state.student.compile_blocks()
@@ -1755,6 +1787,7 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--band-drop-weight", type=float, default=0.25)
     parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--optim", choices=OPTIMIZER_CHOICES, default="adamw")
     parser.add_argument("--unassign", action="store_true")
     return parser.parse_args(argv)
 
@@ -1805,6 +1838,7 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             init_weights=args.init_weights,
             seed=args.seed,
             manifest_sha256=file_sha256(manifest_p),
+            optim=args.optim,
         )
         out = train_steps(
             preset=args.preset,

@@ -1096,6 +1096,21 @@ def test_wave_m43_paired_band_dropout() -> None:
         slots = drop_fn(packed, drop_prob=0.5).band_slot.tolist()
         assert slots.count(0) in {0, 2}
         assert slots.count(1) in {0, 2}
+    cast_fn = vars(cloud_mod)["_cast_opt_state"]
+    opt_sd = {
+        "state": {
+            0: {
+                "exp_avg": torch.ones(4, dtype=torch.float32),
+                "absmax1": torch.ones(4, dtype=torch.float32),
+                "state1": torch.ones(4, dtype=torch.uint8),
+            }
+        },
+        "param_groups": [],
+    }
+    comp = cast_fn(opt_sd, to_bf16=True)["state"][0]
+    assert comp["exp_avg"].dtype == torch.bfloat16
+    assert comp["absmax1"].dtype == torch.float32
+    assert comp["state1"].dtype == torch.uint8
 
 
 def test_wave_m4_recon_stream_ema_and_nonfinite_guards(

@@ -1093,7 +1093,7 @@ def test_wave_m43_paired_band_dropout() -> None:
     drop_fn = vars(cloud_mod)["_apply_band_dropout"]
     torch.manual_seed(0)
     for _ in range(10):
-        slots = drop_fn(packed, drop_prob=0.5).band_slot.tolist()
+        slots = drop_fn(packed, drop_prob=0.5)[0].band_slot.tolist()
         assert slots.count(0) in {0, 2}
         assert slots.count(1) in {0, 2}
     cast_fn = vars(cloud_mod)["_cast_opt_state"]
@@ -1138,9 +1138,7 @@ def test_wave_m45_random_band_dropout_and_optim_guard() -> None:
     torch.manual_seed(0)
     dropped_bluest = 0
     for _ in range(40):
-        _, keep = vars(cloud_mod)["_apply_band_dropout_with_mask"](
-            packed, drop_prob=0.35
-        )
+        _, keep = vars(cloud_mod)["_apply_band_dropout"](packed, drop_prob=0.35)
         kept = torch.zeros(bsz).index_add_(0, packed.batch_idx, keep.float())
         assert bool((kept > 0).all())
         k_obj = keep.view(bsz, 6)

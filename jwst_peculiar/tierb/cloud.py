@@ -929,7 +929,7 @@ def _slice_packed(packed: PackedBandInputs, keep: torch.Tensor) -> PackedBandInp
     )
 
 
-def _apply_band_dropout_with_mask(
+def _apply_band_dropout(
     packed: PackedBandInputs, *, drop_prob: float = 0.35
 ) -> tuple[PackedBandInputs, torch.Tensor]:
     n_valid = packed.flux_ref.shape[0]
@@ -948,12 +948,6 @@ def _apply_band_dropout_with_mask(
     )
     keep |= rank == top[packed.batch_idx]
     return _slice_packed(packed, keep), keep
-
-
-def _apply_band_dropout(
-    packed: PackedBandInputs, *, drop_prob: float = 0.35
-) -> PackedBandInputs:
-    return _apply_band_dropout_with_mask(packed, drop_prob=drop_prob)[0]
 
 
 def _dense_patch_health(
@@ -994,7 +988,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     nbt = student.cfg.num_band_tokens
     if student.training:
-        s_packed, keep_rec = _apply_band_dropout_with_mask(packed)
+        s_packed, keep_rec = _apply_band_dropout(packed)
     else:
         s_packed = packed
         keep_rec = torch.ones(packed.flux_ref.shape[0], device=device, dtype=torch.bool)

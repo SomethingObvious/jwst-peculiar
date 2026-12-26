@@ -139,6 +139,9 @@ function parseCsv(text: string): string[][] {
       cell += ch;
     }
   }
+  if (quoted) {
+    throw new Error('The CSV has an unclosed quote.');
+  }
   return [...rows, [...row, cell]];
 }
 
@@ -185,10 +188,15 @@ function csvRecords(text: string): [string, Record<string, string>][] {
     if (!rawKey) {
       return [];
     }
-    const vals = cols.map((f): [string, string] => {
-      const raw = r[head.indexOf(f)] ?? '';
-      return [f, f === 'note' ? csvUnescape(raw) : raw];
-    });
+    const vals: [string, string][] = [];
+    for (const f of cols) {
+      const idx = head.indexOf(f);
+      if (idx >= r.length) {
+        continue;
+      }
+      const raw = r[idx] ?? '';
+      vals.push([f, f === 'note' ? csvUnescape(raw) : raw]);
+    }
     return [[csvUnescape(rawKey), Object.fromEntries(vals)]];
   });
 }

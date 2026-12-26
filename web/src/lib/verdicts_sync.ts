@@ -341,6 +341,15 @@ export function shouldClearSlot(
   );
 }
 
+export const FETCH_TIMEOUT_MS = 15_000;
+
+export function fetchVerdicts(url: string): Promise<Response> {
+  return fetch(url, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+}
+
 export async function postVerdict(
   base: string,
   rev: string | undefined,
@@ -363,6 +372,7 @@ export async function postVerdict(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     if (res.status === 400) {

@@ -16,6 +16,7 @@ export class TileFrame {
   readonly wcs: Tan | null;
   readonly width: number;
   readonly height: number;
+  readonly panels: number;
   readonly scaleX: number;
   readonly scaleY: number;
   constructor(
@@ -30,25 +31,31 @@ export class TileFrame {
     this.wcs = wcs;
     this.width = width;
     this.height = height;
-    this.scaleX = tile.size / width;
-    this.scaleY = tile.size / height;
+    this.panels = Math.max(1, tile.panels ?? (tile.compact ? 2 : 1));
+    this.scaleX = (tile.size * this.panels) / width;
+    this.scaleY = (tile.size * this.panels) / height;
   }
 
   /**
    * This converts a continuous image position (0 to width or height) to a 0-based
-   * mosaic pixel.
+   * mosaic pixel, folding multi-panel tiles into their panel frame.
    */
   toMosaic(ix: number, iy: number): [number, number] {
+    const panelW = this.width / this.panels;
+    const panelH = this.height / this.panels;
+    const px = this.panels > 1 ? ((ix % panelW) + panelW) % panelW : ix;
+    const py = this.panels > 1 ? ((iy % panelH) + panelH) % panelH : iy;
     return [
-      this.tile.x0 + ix * this.scaleX,
-      this.tile.y0 + (this.height - iy) * this.scaleY,
+      this.tile.x0 + px * this.scaleX,
+      this.tile.y0 + (panelH - py) * this.scaleY,
     ];
   }
 
   fromMosaic(x: number, y: number): [number, number] {
+    const panelH = this.height / this.panels;
     return [
       (x - this.tile.x0) / this.scaleX,
-      this.height - (y - this.tile.y0) / this.scaleY,
+      panelH - (y - this.tile.y0) / this.scaleY,
     ];
   }
 
@@ -66,9 +73,7 @@ export class TileFrame {
   }
 
   get arcsecPerPx(): number {
-    // A compact tile packs panels on a grid, so one panel spans width / panels.
-    const panels = this.tile.panels ?? (this.tile.compact ? 2 : 1);
-    return this.mosaic.pixel_scale_arcsec * this.scaleX * panels;
+    return this.mosaic.pixel_scale_arcsec * this.scaleX;
   }
 
   /** This returns unit vectors on screen toward north and east at the image centre. */

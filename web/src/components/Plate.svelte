@@ -203,7 +203,7 @@
     }
     if (was && down.size === 2) {
       pinch(e, was);
-    } else if (drag) {
+    } else if (was && drag) {
       centreAt(
         drag.cfx - (e.clientX - drag.x) / zoom / W,
         drag.cfy - (e.clientY - drag.y) / zoom / H,

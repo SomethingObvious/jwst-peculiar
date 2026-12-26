@@ -27,10 +27,10 @@
   const PREFS = 'jwst-peculiar:prefs';
   const saved = (() => {
     try {
-      return JSON.parse(localStorage.getItem(PREFS) ?? '{}') as {
-        theme?: Theme;
-        advance?: boolean;
-      };
+      const parsed: unknown = JSON.parse(localStorage.getItem(PREFS) ?? '{}');
+      return parsed && typeof parsed === 'object'
+        ? (parsed as { theme?: Theme; advance?: boolean })
+        : {};
     } catch {
       return {};
     }
@@ -446,6 +446,7 @@
         goto = null;
       }
       if (typing || el.classList.contains('readout')) {
+        e.preventDefault();
         el.blur();
       }
       return;

@@ -173,8 +173,16 @@
   });
   $effect(() => {
     // A tab closed inside the pause would lose what was typed.
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (dirty) {
+        commitNote();
+        e.preventDefault();
+      }
+    };
+    addEventListener('beforeunload', onBeforeUnload);
     addEventListener('pagehide', commitNote);
     return () => {
+      removeEventListener('beforeunload', onBeforeUnload);
       removeEventListener('pagehide', commitNote);
       commitNote();
       if (copyTimer) {
@@ -236,6 +244,7 @@
   // browser.
   let importMsg = $state('');
   function exportCsv() {
+    commitNote();
     const blob = new Blob([verdicts.toCsv(bundle)], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);

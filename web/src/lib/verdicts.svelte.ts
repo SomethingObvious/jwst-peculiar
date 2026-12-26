@@ -95,7 +95,7 @@ export class Verdicts {
     }
     const startEpoch = this.editEpoch;
     try {
-      const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
+      const res = await sync.fetchVerdicts(this.verdictsUrl());
       if (res.ok) {
         this.applyServerSnapshot(
           (await res.json()) as Record<string, sync.Incoming>,
@@ -141,7 +141,7 @@ export class Verdicts {
 
   async load(): Promise<void> {
     try {
-      const res = await fetch(this.verdictsUrl(), { cache: 'no-store' });
+      const res = await sync.fetchVerdicts(this.verdictsUrl());
       if (res.ok) {
         this.applyServerSnapshot((await res.json()) as Record<string, sync.Incoming>);
       } else if (this.writable) {

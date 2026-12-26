@@ -107,6 +107,17 @@ describe('TileFrame', () => {
     } as TileInfo;
     const cf = new TileFrame(compact, mosaic, wcs, 224, 224);
     expect(cf.arcsecPerPx * 112).toBeCloseTo(2.4, 10);
+    // Each panel centre maps to the tile's mosaic centre (100, 200) rather than off by 2x.
+    const wantSky = wcs.pix2world(101, 201);
+    for (const [cx, cy] of [
+      [56, 56],
+      [168, 168],
+    ] as const) {
+      expect(cf.toMosaic(cx, cy)).toEqual([100, 200]);
+      const sky = cf.toSky(cx, cy);
+      expect(sky?.[0]).toBeCloseTo(wantSky[0], 10);
+      expect(sky?.[1]).toBeCloseTo(wantSky[1], 10);
+    }
     const sheet = new TileFrame({ ...compact, panels: 3 }, mosaic, wcs, 384, 384);
     expect(sheet.arcsecPerPx * 128).toBeCloseTo(2.4, 10);
   });

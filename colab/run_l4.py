@@ -14,7 +14,11 @@ import timm
 import torch
 
 from jwst_peculiar.embed import ENCODERS
-from jwst_peculiar.patch_ood import musc_patch_scores, source_patch_mask
+from jwst_peculiar.patch_ood import (
+    MAX_BANK_PATCHES,
+    musc_patch_scores,
+    source_patch_mask,
+)
 
 MIN_COHORT = 8
 COHORT_SIZE = 128
@@ -86,16 +90,29 @@ def _field_tokens(
     device = first_param.device if first_param is not None else torch.device("cpu")
     stamps = np.load(sf, mmap_mode="r")
     batches: list[np.ndarray] = []
+    mask_batches: list[np.ndarray] = []
     for start in range(0, len(stamps), batch_size):
-        raw = torch.from_numpy(np.array(stamps[start : start + batch_size]))
-        x = raw.permute(0, 3, 1, 2).to(device, non_blocking=True).float()
+        chunk = np.array(stamps[start : start + batch_size])
+        x = (
+            torch
+            .from_numpy(chunk)
+            .permute(0, 3, 1, 2)
+            .to(device, non_blocking=True)
+            .float()
+        )
         feat, side = _strip_cls(net.forward_features(x / 255.0))  # type: ignore[operator]
         if patch_size is None and side > 0:
             patch_size = int(stamps.shape[1]) // side
         batches.append(feat.float().cpu().numpy().astype(np.float16))
-    ps = patch_size or DEFAULT_PATCH_SIZE
-    mask = source_patch_mask(np.asarray(stamps), patch_size=ps)
-    return np.concatenate(batches, axis=0), mask, patch_size
+        # Mask each batch to avoid materializing the full field as float64 on host RAM.
+        mask_batches.append(
+            source_patch_mask(chunk, patch_size=patch_size or DEFAULT_PATCH_SIZE)
+        )
+    return (
+        np.concatenate(batches, axis=0),
+        np.concatenate(mask_batches, axis=0),
+        patch_size,
+    )
 
 
 def _extract_tokens(
@@ -135,23 +152,31 @@ def _extract_tokens(
 
 
 def _score_cohorts(tokens: np.ndarray, masks: np.ndarray) -> np.ndarray:
-    """Run MuSc patch scoring in shuffled 128-object cohorts to bound memory."""
+    """Run MuSc patch scoring in shuffled bounded cohorts to stay within bank limits."""
     if len(tokens) < 2:  # noqa: PLR2004 MuSc needs at least two objects to compare.
         return np.zeros(len(tokens), dtype=np.float32)
+    cohort_size = min(
+        COHORT_SIZE, max(MIN_COHORT, MAX_BANK_PATCHES // max(1, int(tokens.shape[1])))
+    )
     rng = np.random.default_rng(0)
     perm = rng.permutation(len(tokens))
     scores = np.zeros(len(tokens), dtype=np.float32)
-    for start in range(0, len(perm), COHORT_SIZE):
-        idx = perm[start : start + COHORT_SIZE]
-        if len(idx) < MIN_COHORT:
-            idx = perm[-COHORT_SIZE:]
+    for start in range(0, len(perm), cohort_size):
+        idx = perm[start : start + cohort_size]
+        short_tail = len(idx) < MIN_COHORT and start > 0
+        if short_tail:
+            idx = perm[-cohort_size:]
         sc, _ = musc_patch_scores(
             tokens[idx].astype(np.float32),
             masks=masks[idx],
             k=5,
             top_q=3,
         )
-        scores[idx] = sc.astype(np.float32)
+        if short_tail:
+            tail = len(perm) - start
+            scores[perm[start:]] = sc[-tail:].astype(np.float32)
+        else:
+            scores[idx] = sc.astype(np.float32)
     return scores
 
 

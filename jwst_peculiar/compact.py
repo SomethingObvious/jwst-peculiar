@@ -670,19 +670,18 @@ def features(t: pd.DataFrame, *, s: Settings = DEFAULT) -> tuple[Floats, Floats]
 
 
 def _fit_gmm(x: Floats, n: int, seed: int) -> Any:  # noqa: ANN401 scikit-learn has no types
-    last_err: ValueError | None = None
-    for reg in (1e-6, 1e-4, 1e-2):
+    regs = (1e-6, 1e-4, 1e-2)
+    for idx, reg in enumerate(regs):
         mix: Any = GaussianMixture(
             n, covariance_type="full", reg_covar=reg, random_state=seed, max_iter=500
         )
         try:
             mix.fit(x)
-        except ValueError as err:
-            last_err = err
+        except ValueError:
+            if idx == len(regs) - 1:
+                raise
         else:
             return mix
-    if last_err is not None:
-        raise last_err
     msg = "Failed to fit GaussianMixture."
     raise RuntimeError(msg)
 

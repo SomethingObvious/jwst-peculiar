@@ -28,7 +28,7 @@ from safetensors.torch import save_file
 from scipy.ndimage import gaussian_filter, label, maximum_filter
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
-from scipy.stats import chi2, norm, rankdata
+from scipy.stats import binom, chi2, norm, rankdata
 import torch
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 
@@ -61,6 +61,7 @@ from jwst_peculiar.tierb.harmonize import (
     MIN_SKY_PIX,
     MJY_SR_TO_NJY_PIX,
     calibrate_sky_noise,
+    chord_from_arcsec,
     drizzle_noise_scale,
     effective_mosaic_fwhm_arcsec,
     identity_autocorr,
@@ -141,7 +142,7 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 18
+CACHE_VERSION = 19
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -205,6 +206,13 @@ SPIKE_FLAG_MIN = 0.5
 MORPH_FWHM_PX = 6.0
 MORPH_SEG_SIGMA = 2.0
 MORPH_FALLBACK_RADIUS_PX = 6.0
+BD_MAX_LOG_R_HALF = math.log(MORPH_FWHM_PX)
+BD_MAX_ELLIPTICITY = 0.45
+ARC_CORE_EMPTY_MAX = 0.5
+BURST_RADIUS_ARCSEC = 30.0
+BURST_TOP_FRAC = 0.01
+BURST_MIN_HITS = 8
+BURST_FWER = 0.01
 FWHM_TO_SIGMA = 1.0 / 2.354820045
 MAD_TO_SIGMA = 1.4826
 MIN_BEAM_COVER = 0.9
@@ -1100,6 +1108,15 @@ def _center_het_host(flux: AnyFloats, host: AnyFloats, wht: AnyFloats) -> Floats
     return out
 
 
+def _has_core_flux(flux: AnyFloats, wht: AnyFloats) -> bool:
+    valid_c = (wht > 0.0) & np.isfinite(flux)
+    band_snr = np.where(valid_c, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
+    return (
+        _min_band_empty_score(band_snr, valid_c, core_radius_px=E3C_CHROM_INNER_PX)
+        < ARC_CORE_EMPTY_MAX
+    )
+
+
 def _quick_e3c_max_scores(
     sample: dict[str, torch.Tensor],
     autocorr_9x9: Floats | None = None,
@@ -1152,28 +1169,31 @@ def _quick_e3c_max_scores(
     off_chrom = float(
         np.max(np.abs(maps["s_chrom"][near & (rad >= E3C_CHROM_INNER_PX)]))
     )
-    phot = _band_photometry(sample) if band_phot is None else band_phot
     # Compare against the arc bank's local +/-10 px isotropic minimum response so
     # round stars and resolved round galaxies of any size cannot dominate s_arc.
+    arc_gated = np.where(
+        maps["s_arc"]
+        > ARC_ISO_RATIO
+        * maximum_filter(
+            maps["s_arc_iso"],
+            size=(1, ARC_PT_MASK_SIZE, ARC_PT_MASK_SIZE),
+        ),
+        maps["s_arc"],
+        0.0,
+    )
     return np.array(
         [
             float(np.max(np.abs(maps["s_pt"][:, near]))),
             float(
-                np.max(
-                    np.where(
-                        maps["s_arc"]
-                        > ARC_ISO_RATIO
-                        * maximum_filter(
-                            maps["s_arc_iso"],
-                            size=(1, ARC_PT_MASK_SIZE, ARC_PT_MASK_SIZE),
-                        ),
-                        maps["s_arc"],
-                        0.0,
-                    )
-                )
+                np.max(arc_gated if _has_core_flux(flux, wht) else arc_gated[:, near])
             ),
             float(np.max(maps["z_chi2"][:, near])),
-            max(off_chrom, _beam_chromatic_excess(phot)),
+            max(
+                off_chrom,
+                _beam_chromatic_excess(
+                    _band_photometry(sample) if band_phot is None else band_phot
+                ),
+            ),
         ],
         dtype=np.float32,
     )
@@ -2210,9 +2230,31 @@ def _tension_scores(
     return model.score(m_bl, bl_phot), model.oof_predict_r2
 
 
-def _sed_bayes_table(band_phot: AnyFloats | None, n: int) -> tuple[Floats, Float32s]:
+def _mask_extended_brown_dwarf(bf_bd: Floats, achrom_morph: AnyFloats | None) -> Floats:
+    if achrom_morph is None:
+        return bf_bd
+    if len(achrom_morph) != len(bf_bd):
+        msg = (
+            f"achrom_morph length {len(achrom_morph)} != band_phot length {len(bf_bd)}."
+        )
+        raise ValueError(msg)
+    log_r = np.asarray(achrom_morph[:, 0], dtype=np.float64)
+    ell = np.asarray(achrom_morph[:, 5], dtype=np.float64)
+    extended = (log_r > 0.0) & (
+        (log_r > BD_MAX_LOG_R_HALF) | (ell > BD_MAX_ELLIPTICITY)
+    )
+    return np.asarray(np.where(extended, np.nan, bf_bd), dtype=np.float64)
+
+
+def _sed_bayes_table(
+    band_phot: AnyFloats | None,
+    n: int,
+    *,
+    achrom_morph: AnyFloats | None = None,
+) -> tuple[Floats, Float32s]:
     """Return rare-class EVT surprise and the (N, 7) SED log Bayes factor table."""
-    # ponytail: no compactness cut, add one if red extended galaxies fill the list.
+    # ponytail: a bright neighbour 10-20 px away merges the 2-sigma core isophote
+    # and masks crowded brown dwarfs. Upgrade to a fixed r<=3/r<=6 flux ratio if needed.
     table = np.full((n, len(SED_CLASS_KEYS)), np.nan, dtype=np.float32)
     if band_phot is None:
         return np.zeros(n, dtype=np.float64), table
@@ -2238,6 +2280,9 @@ def _sed_bayes_table(band_phot: AnyFloats | None, n: int) -> tuple[Floats, Float
             # emitters while leaving LRD (real LRDs can carry breaks) untouched.
             vals = sub[k] - balm_pos if k in ("oiii", "pop3_heii") else sub[k]
             bf_all[k][rows] = vals
+    bf_all["brown_dwarf"] = _mask_extended_brown_dwarf(
+        bf_all["brown_dwarf"], achrom_morph
+    )
     for col_i, k in enumerate(SED_CLASS_KEYS):
         table[:, col_i] = bf_all[k].astype(np.float32)
     surp = np.asarray(
@@ -2660,6 +2705,72 @@ def _coverage_strata(blind_arch: ExtractedArchive) -> Ints:
     return np.asarray(has_sw * 8 + has_lw * 4 + has_med * 2 + has_miri, dtype=np.intp)
 
 
+def _flag_field_bursts(
+    xyz: Floats,
+    rows: Ints,
+    *,
+    clean_mask: Bools,
+    is_top: Bools,
+    rho_art: Floats,
+) -> list[int]:
+    tree = cKDTree(xyz)
+    chord = chord_from_arcsec(BURST_RADIUS_ARCSEC)
+    p_crit = BURST_FWER / float(len(rows))
+    p_hit = max(BURST_TOP_FRAC, float(np.mean(is_top[clean_mask])))
+    rho_q75 = float(np.nanquantile(rho_art[rows[clean_mask]], 0.75))
+    flagged: list[int] = []
+    for loc in np.flatnonzero(is_top).tolist():
+        nbrs = np.asarray(tree.query_ball_point(xyz[loc], r=chord), dtype=np.intp)
+        hit_nbrs = nbrs[is_top[nbrs]]
+        k_hit = len(hit_nbrs)
+        n_other = int(np.sum(clean_mask[nbrs])) - 1
+        if (
+            k_hit >= BURST_MIN_HITS
+            and n_other > 0
+            and float(binom.sf(k_hit - 2, n_other, p_hit)) < p_crit
+            and float(np.nanmedian(rho_art[rows[hit_nbrs]])) > rho_q75
+        ):
+            flagged.append(int(rows[loc]))
+    return flagged
+
+
+def _spatial_burst_quarantine(
+    blind_arch: ExtractedArchive,
+    *,
+    fids: Ints,
+    combined: Floats,
+    rho_art: Floats,
+    quarantine: Bools,
+) -> Bools:
+    """Flag 30-arcsec bursts of top-1% hits carrying elevated rho_art."""
+    # ponytail: skips fields with <800 clean finite rows. Add Gaia G<14 harvest masking.
+    out = quarantine.copy()
+    min_clean = int(BURST_MIN_HITS / BURST_TOP_FRAC)
+    finite_sky = (
+        np.isfinite(blind_arch.ra_deg)
+        & np.isfinite(blind_arch.dec_deg)
+        & np.isfinite(combined)
+    )
+    for fid in np.unique(fids):
+        rows = np.flatnonzero((fids == fid) & finite_sky)
+        clean_mask = ~quarantine[rows]
+        if int(np.sum(clean_mask)) < min_clean:
+            continue
+        top_cut = float(
+            np.nanquantile(combined[rows[clean_mask]], 1.0 - BURST_TOP_FRAC)
+        )
+        is_top = clean_mask & (combined[rows] >= top_cut)
+        if int(np.sum(is_top)) < BURST_MIN_HITS:
+            continue
+        xyz = sky_xyz(blind_arch.ra_deg[rows], blind_arch.dec_deg[rows])
+        out[
+            _flag_field_bursts(
+                xyz, rows, clean_mask=clean_mask, is_top=is_top, rho_art=rho_art
+            )
+        ] = True
+    return out
+
+
 def _assemble_scores(
     blind_arch: ExtractedArchive,
     steer: _SteeredArchives,
@@ -2684,7 +2795,13 @@ def _assemble_scores(
         weights=FAMILY_WEIGHTS,
         strata=_coverage_strata(blind_arch),
     ) * (1.0 - ART_RHO_PENALTY * rho_art)
-    quarantine = steer.blind.quarantine.numpy().astype(np.bool_)
+    quarantine = _spatial_burst_quarantine(
+        blind_arch,
+        fids=fids,
+        combined=combined,
+        rho_art=rho_art,
+        quarantine=steer.blind.quarantine.numpy().astype(np.bool_),
+    )
     return _BlindScores(
         ax1=np.maximum(evt_surprise(components[0]), components[1]),
         ax2=components[3],
@@ -2755,7 +2872,9 @@ def _score_blind(
     spec, gallery = _spectral_ood(blind_arch, nirspec_gallery_path)
     tension, phot_ood, tension_r2 = _learned_tension_bundle(ref_arch, blind_arch)
     cohort, cohort_nan = _cohort_ood(ref_arch, blind_arch, steer)
-    sed_surp, sed_lnb = _sed_bayes_table(blind_arch.band_phot, n)
+    sed_surp, sed_lnb = _sed_bayes_table(
+        blind_arch.band_phot, n, achrom_morph=blind_arch.achrom_morph
+    )
     # Separate calibration per map stops z_chi2 from drowning out the other three.
     components = np.stack([
         cohort,

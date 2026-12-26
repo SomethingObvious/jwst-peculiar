@@ -742,16 +742,16 @@ def _band_whitened_maps(
         k_size=PREWHITEN_KERNEL_SIZE,
         fft_shape=fft_shape,
     )
-    s_pt, pt_ok, full_ok = _apply_pt_variance_mask(
-        resp[0], valid_band, filt, fwhm_q=fwhm_q
-    )
+    s_pt, _, full_ok = _apply_pt_variance_mask(resp[0], valid_band, filt, fwhm_q=fwhm_q)
     pad = (PREWHITEN_KERNEL_SIZE - filt.pk.shape[0]) // 2
     unit = float(np.sum(filt.w_pt[pad:-pad, pad:-pad] * filt.pk)) / filt.sig_pt
     return (
         s_pt,
-        np.where(pt_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
         np.where(
-            pt_ok,
+            full_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0
+        ),
+        np.where(
+            full_ok,
             np.maximum((np.min(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
             0.0,
         ),

@@ -1838,7 +1838,7 @@ def test_point_source_score_ignores_distant_neighbours() -> None:
     assert np.all(offset[compact] > 5.0 * sky[compact])
     # A distant round neighbour must not trigger s_arc, while a distant arc does.
     assert neighbour[1] < 2.0 * max(float(sky[1]), 1.0)
-    arc_samp = _core_sample(0.005)
+    arc_samp = _core_sample(0.005, 0.0)
     y, x = np.mgrid[:64, :64]
     arc = np.sum(
         [
@@ -1849,7 +1849,7 @@ def test_point_source_score_ignores_distant_neighbours() -> None:
     )
     arc_samp["flux"][0] += torch.from_numpy(arc.astype(np.float32))
     arc_sc = score(arc_samp)
-    assert np.allclose(arc_sc[compact], sky[compact], rtol=1e-3)
+    assert np.allclose(arc_sc[compact], centre[compact], rtol=1e-3)
     assert arc_sc[1] > 50.0 * sky[1]
 
 
@@ -3667,7 +3667,8 @@ def test_wave_m19_arc_mask_and_chunked_cohort() -> None:
     y, x = np.mgrid[:64, :64]
     star = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 1.2**2)
     gal = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 2.0**2)
-    arc = np.sum(
+    deflector = 20.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 32.0) ** 2) / 2.0**2)
+    arc = deflector + np.sum(
         [
             15.0 * np.exp(-0.5 * ((y - (32.0 + dy)) ** 2 + (x - 54.0) ** 2) / 1.0**2)
             for dy in np.linspace(-6.0, 6.0, 13)
@@ -4383,7 +4384,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 18
+    assert stage_e34.CACHE_VERSION == 19
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -4765,3 +4766,102 @@ def test_wave_m38_diagnostics_and_viewer_balmer(tmp_path: Path) -> None:
     _, text = vars(view_run)["_sed"](bb_phot)
     assert "[O III]" not in text
     assert "He II" not in text
+
+
+def test_wave_m40_arc_and_sed_guards() -> None:
+    """Verify full_ok border s_arc clipping, empty-center arc guard, and CR veto."""
+    y, x = np.mgrid[:64, :64]
+    bare_arc = np.sum(
+        [
+            15.0 * np.exp(-0.5 * ((y - (32.0 + dy)) ** 2 + (x - 54.0) ** 2) / 1.0**2)
+            for dy in np.linspace(-6.0, 6.0, 13)
+        ],
+        axis=0,
+    )
+    meta = {
+        "wht": torch.ones((1, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [[0.0, 0.0, math.log(2.5), 0.0, 0.0, 0.0]], dtype=torch.float32
+        ),
+    }
+    assert (
+        float(
+            vars(stage_e34)["_quick_e3c_max_scores"]({
+                **meta,
+                "flux": torch.from_numpy(bare_arc[None].astype(np.float32)),
+            })[1]
+        )
+        < 4.0
+    )
+    z_edge = np.zeros((1, 64, 64), dtype=np.float64)
+    z_edge[0, :, :2] = 40.0
+    maps = whitened_localization_maps(
+        z_edge,
+        np.zeros_like(z_edge),
+        np.ones_like(z_edge),
+        ctx=LocalizationContext(
+            autocorr_9x9=identity_autocorr(), fwhm_px=np.array([2.5])
+        ),
+    )
+    assert np.all(maps["s_arc"][0, :, :6] == 0.0)
+
+    lam = np.array([0.9, 1.15, 1.5, 2.0, 2.77, 3.56, 4.1, 4.44])
+    dlam = np.array([0.2, 0.23, 0.32, 0.46, 0.68, 0.78, 0.44, 1.02])
+    cr_f = np.array([[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0, 0.0]])
+    eelg_f = np.array([[1.2, 1.2, 1.2, 1.2, 18.0, 1.2, 1.2, 1.2]])
+    bf_cr = spectral_mod.analytical_sed_bayes_factors(
+        cr_f, np.ones_like(cr_f), lam_um=lam, dlam_um=dlam
+    )
+    bf_eelg = spectral_mod.analytical_sed_bayes_factors(
+        eelg_f, np.ones_like(eelg_f), lam_um=lam, dlam_um=dlam
+    )
+    assert bf_cr["oiii"][0] == 0.0
+    assert bf_cr["pop3_heii"][0] == 0.0
+    assert bf_eelg["oiii"][0] > 5.0
+
+
+def test_wave_m40_bd_compactness() -> None:
+    """Verify brown-dwarf compactness gating keeps compact sources and masks disks."""
+    bd_idx = spectral_mod.SED_CLASS_KEYS.index("brown_dwarf")
+    phot = np.full((2, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    cols = [0, 1, 2, 4, 8, 12, 17, 22]
+    bd_sed = 20.0 * vars(spectral_mod)["_brown_dwarf_template"](
+        stage_e34.SED_LAM_UM[cols], 750.0, 1.6
+    )
+    phot[:, cols, 0] = bd_sed.astype(np.float32)
+    phot[:, cols, 1] = 0.2
+    morph = np.array(
+        [
+            [math.log(4.5), 0.0, 0.0, 0.0, 0.0, 0.1],
+            [math.log(8.0), 0.0, 0.0, 0.0, 0.0, 0.1],
+        ],
+        dtype=np.float32,
+    )
+    _, sed_lnb = vars(stage_e34)["_sed_bayes_table"](phot, 2, achrom_morph=morph)
+    assert np.isfinite(sed_lnb[0, bd_idx])
+    assert sed_lnb[0, bd_idx] > 5.0
+    assert np.isnan(sed_lnb[1, bd_idx])
+
+
+def test_wave_m40_burst_quarantine() -> None:
+    """Verify spatial-burst quarantine spares clean clusters and flags halo bursts."""
+    rng = np.random.default_rng(40)
+    ra = rng.uniform(150.0, 150.3, size=1000)
+    dec = rng.uniform(2.0, 2.3, size=1000)
+    ra[:15] = 150.15 + rng.uniform(-0.002, 0.002, size=15)
+    dec[:15] = 2.15 + rng.uniform(-0.002, 0.002, size=15)
+    arch = replace(_blind_archive(1000), ra_deg=ra, dec_deg=dec)
+    comb = np.linspace(0.0, 1.0, 1000)
+    comb[:15] = 10.0
+    rho = np.full(1000, 0.1)
+    burst_fn = vars(stage_e34)["_spatial_burst_quarantine"]
+    fids = np.zeros(1000, dtype=np.intp)
+    q0 = np.zeros(1000, dtype=np.bool_)
+    assert not np.any(
+        burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
+    )
+    rho[:15] = 0.8
+    q_art = burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
+    assert int(np.sum(q_art[:15])) == 15
+    assert not np.any(q_art[15:])

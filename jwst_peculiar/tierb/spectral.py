@@ -56,6 +56,8 @@ SIGLIP_INIT_BIAS = -5.0
 MIN_CHI2_DENOM = 1e-24
 MIN_VEC_NORM = 1e-12
 MIN_SED_BANDS = 3
+LINE_CONT_SNR_MIN = 3.0
+LINE_MIN_DET_BANDS = 2
 MAX_READOUT_HEADS = 16
 MAX_READOUT_HEAD_DIM = 96
 MIN_READOUT_HEAD_DIM = 16
@@ -830,6 +832,23 @@ def _break_bf(
     return _safe_log_bf(z_alt, z_base, eligible)
 
 
+def _line_support_mask(ctx: _SedChunkContext) -> npt.NDArray[np.bool_]:
+    """Require >=2 3-sigma bands or >=3-sigma continuum outside the peak band."""
+    # ponytail: suppresses extreme single-band continuum-free emitters (<3-sigma
+    # continuum) to veto hot pixels and cosmic rays. Revisit with _cal dither checks.
+    snr_b = np.where(ctx.ivar > 0.0, ctx.safe_f * np.sqrt(ctx.ivar), -np.inf)
+    n_det = np.sum(snr_b >= LINE_CONT_SNR_MIN, axis=1)
+    peak_col = np.argmax(np.where(ctx.ivar > 0.0, snr_b, -1e9), axis=1)
+    iv_other = ctx.ivar.copy()
+    iv_other[np.arange(len(ctx.y2)), peak_col] = 0.0
+    snr_excl = np.sum(ctx.safe_f * iv_other, axis=1) / np.sqrt(
+        np.maximum(np.sum(iv_other, axis=1), MIN_CHI2_DENOM)
+    )
+    return np.asarray(
+        (n_det >= LINE_MIN_DET_BANDS) | (snr_excl >= LINE_CONT_SNR_MIN), dtype=np.bool_
+    )
+
+
 def _score_sed_chunk(
     f_chunk: Floats, e_chunk: Floats, bank: dict[str, Floats]
 ) -> dict[str, Floats]:
@@ -848,6 +867,7 @@ def _score_sed_chunk(
     z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
     z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
     has_lrd = len(bank["lrd"]) > 0
+    line_eligible = eligible & _line_support_mask(ctx)
     return {
         "lrd": _break_bf(z_lrd, z_null, eligible=eligible, has_templates=has_lrd),
         "brown_dwarf": _safe_log_bf(z_bd, z_null, eligible),
@@ -865,12 +885,12 @@ def _score_sed_chunk(
             has_templates=len(bank["balmer_break"]) > 0,
         ),
         "oiii": _line_log_bf(
-            ctx, bank, "oiii_lines", z_null=z_null_line, eligible=eligible
+            ctx, bank, "oiii_lines", z_null=z_null_line, eligible=line_eligible
         ),
         "pop3_heii": _break_bf(
             _paired_two_param_log_evidence(ctx, bank["heii_cont"], bank["heii_lines"]),
             np.maximum(z_null_line, _one_param_log_evidence(ctx, bank["heii_null"])),
-            eligible=eligible,
+            eligible=line_eligible,
             has_templates=len(bank["heii_lines"]) > 0,
         ),
     }

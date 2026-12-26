@@ -20,7 +20,6 @@ from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 WDDM_VRAM_FRACTION = 0.88
 MAX_VRAM_FRACTION = 0.92
 MIN_VRAM_FRACTION = 0.1
-BYTES_PER_GIB = float(1024**3)
 DEFAULT_ALLOC_CONF = "max_split_size_mb:128"
 PASS_NAMES = (
     "pass1_backbone",

@@ -28,7 +28,7 @@ TOKENS_3D = 3
 
 @dataclass(frozen=True)
 class RunConfig:
-    """This configuration holds paths and hyperparameters for one Colab L4 run."""
+    """Hold paths and options for one Colab L4 run."""
 
     drive_dir: Path
     stamps_tar: str = "primer_stamps.tar"
@@ -103,7 +103,7 @@ def _field_tokens(
         if patch_size is None and side > 0:
             patch_size = int(stamps.shape[1]) // side
         batches.append(feat.float().cpu().numpy().astype(np.float16))
-        # Mask each batch to avoid materializing the full field as float64 on host RAM.
+        # Mask each batch to avoid materialising the full field as float64 on host RAM.
         mask_batches.append(
             source_patch_mask(chunk, patch_size=patch_size or DEFAULT_PATCH_SIZE)
         )

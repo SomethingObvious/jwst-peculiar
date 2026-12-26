@@ -1459,7 +1459,7 @@ def _extract_shard(
         u_obs=np.stack([c[0] for c in cov]),
         e3c_scores=e3c_scores,
         phot_vec=np.stack([c[1] for c in cov]),
-        # Half precision keeps 275k reference objects near 3.5 GB of RAM.
+        # Half precision halves host RAM for large reference archives.
         z_layers=emb["z_layers"].astype(np.float16),
         z_band=emb["z_band"].astype(np.float16),
         z_patch=emb["z_patch"].astype(np.float16),

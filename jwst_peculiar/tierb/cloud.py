@@ -1749,9 +1749,8 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help=(
-            "0 drops each band at 35%% with no consistency loss. Above 0, this is "
-            "the chance that an object with 4 or more bands loses 1 or 2 of them, "
-            "and it adds the consistency loss."
+            "Training always applies 35%% paired filter dropout. Any value above 0 "
+            "adds the CLS consistency loss between dropped and full-band views."
         ),
     )
     parser.add_argument("--band-drop-weight", type=float, default=0.25)

@@ -10,6 +10,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,6 +78,8 @@ SW_NUM_TOKENS = 64
 PATCH_SIDE = 8
 CROSS_ARM_SW_PROB = 0.15
 CROSS_ARM_TOTAL_PROB = 0.30
+# NIRCam ends at 5 um and m_opt stores ln(wavelength / 2 um).
+LOG_NIRCAM_MAX = math.log(5.0 / 2.0)
 CEILING_PT_KS_MAX = 0.10
 CEILING_ARC_KS_MAX = 0.12
 CEILING_NULL_STD_TOL = 0.10
@@ -92,6 +95,8 @@ CEILING_ZHULONG_MAX_RANK = 2.0
 CEILING_EFF_RATIO_MIN = 0.50
 CEILING_RECALL_1PCT_MIN = 0.20
 ALL_STAGE0_GATES = frozenset({"0.2", "0.3", "0.4", "0.5"})
+OPTIMIZER_CHOICES = ("adamw", "adamw8bit")
+_OPT_MOMENT_KEYS = frozenset({"exp_avg", "exp_avg_sq"})
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,7 @@ class TrainOptions:
     init_weights: Path | None = None
     seed: int | None = None
     manifest_sha256: str = ""
+    optim: str = "adamw"
 
 
 def resume_seed(seed: int, step: int) -> int:
@@ -927,54 +933,33 @@ def _slice_packed(packed: PackedBandInputs, keep: torch.Tensor) -> PackedBandInp
 
 def _apply_band_dropout(
     packed: PackedBandInputs, *, drop_prob: float = 0.35
-) -> PackedBandInputs:
+) -> tuple[PackedBandInputs, torch.Tensor]:
     n_valid = packed.flux_ref.shape[0]
-    if n_valid <= packed.batch_size or drop_prob <= 0.0:
-        return packed
-    keep = torch.rand(n_valid, device=packed.flux_ref.device) >= drop_prob
-    # Always preserve at least one band per object.
-    first_pos = torch.zeros(
-        packed.batch_size, device=packed.flux_ref.device, dtype=torch.long
-    )
-    order = torch.arange(n_valid, device=packed.flux_ref.device)
-    first_pos.scatter_reduce_(
-        0, packed.batch_idx, order, reduce="amin", include_self=False
-    )
-    keep[first_pos] = True
-    return _slice_packed(packed, keep)
-
-
-_MIN_BANDS_FOR_DROP = 4
-
-
-def _apply_band_consistency_dropout(
-    packed: PackedBandInputs,
-    *,
-    drop_prob: float,
-) -> PackedBandInputs:
-    """Drop 1-2 bands per eligible sample, never below 3 valid bands."""
-    if drop_prob <= 0.0:
-        return packed
     dev = packed.flux_ref.device
-    n = packed.flux_ref.shape[0]
-    counts = torch.zeros(packed.batch_size, device=dev, dtype=torch.long)
-    counts.scatter_add_(
-        0,
-        packed.batch_idx,
-        torch.ones(n, device=dev, dtype=torch.long),
+    if n_valid <= packed.batch_size or drop_prob <= 0.0:
+        return packed, torch.ones(n_valid, device=dev, dtype=torch.bool)
+    # LW core and wide records of one filter share a draw so neither leaks the other.
+    key = torch.cat([packed.batch_idx[:, None].float(), packed.m_opt[:, :2].float()], 1)
+    filt = torch.unique(key, dim=0, return_inverse=True)[1]
+    n_filt = int(filt.max()) + 1
+    keep = (torch.rand(n_filt, device=dev) >= drop_prob)[filt]
+    # Protect one filter per object, drawn per filter so the bluest can also drop.
+    rank = torch.rand(n_filt, device=dev)[filt]
+    top = torch.zeros(packed.batch_size, device=dev).scatter_reduce_(
+        0, packed.batch_idx, rank, reduce="amax", include_self=False
     )
-    coin = torch.rand(packed.batch_size, device=dev)
-    keep = torch.ones(n, device=dev, dtype=torch.bool)
-    for b in range(packed.batch_size):
-        bc = int(counts[b].item())
-        if bc < _MIN_BANDS_FOR_DROP or float(coin[b]) >= drop_prob:
-            continue
-        max_drop = min(2, bc - 3)
-        n_drop = int(torch.randint(1, max_drop + 1, ()).item())
-        idx = torch.nonzero(packed.batch_idx == b, as_tuple=False).flatten()
-        perm = torch.randperm(len(idx), device=dev)[:n_drop]
-        keep[idx[perm]] = False
-    return _slice_packed(packed, keep)
+    keep |= rank == top[packed.batch_idx]
+    return _slice_packed(packed, keep), keep
+
+
+def _drop_leaking_twins(
+    packed: PackedBandInputs, sp_mask: torch.Tensor
+) -> PackedBandInputs:
+    """Hide the wide twins of NIRCam LW filters for objects whose LW arm is masked."""
+    # The wide stamp covers the same source, so it would reveal the masked target.
+    lw_hidden = sp_mask[:, SW_NUM_TOKENS : 2 * SW_NUM_TOKENS].all(dim=1)
+    is_twin = (packed.stream_id == 2) & (packed.m_opt[:, 0] < LOG_NIRCAM_MAX)  # noqa: PLR2004 Stream 2 is wide.
+    return _slice_packed(packed, ~(lw_hidden[packed.batch_idx] & is_twin))
 
 
 def _dense_patch_health(
@@ -1014,14 +999,14 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
     band_drop_weight: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     nbt = student.cfg.num_band_tokens
-    sp_mask = _sample_jepa_spatial_mask(packed, device)
-    if band_drop_prob > 0.0 and student.training:
-        s_packed = _apply_band_consistency_dropout(
-            packed,
-            drop_prob=band_drop_prob,
-        )
+    if student.training:
+        s_packed, keep_rec = _apply_band_dropout(packed)
     else:
-        s_packed = _apply_band_dropout(packed) if student.training else packed
+        s_packed = packed
+        keep_rec = torch.ones(packed.flux_ref.shape[0], device=device, dtype=torch.bool)
+    # Masking the only arm that survived dropout would leave the student no pixels.
+    sp_mask = _sample_jepa_spatial_mask(s_packed, device)
+    s_packed = _drop_leaking_twins(s_packed, sp_mask)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
@@ -1053,7 +1038,13 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
             target_flux_wht=(
                 packed.flux_ref[tgt_idx],
                 packed.wht_cal[tgt_idx],
-                _expand_stream_pix_mask(sp_mask, tgt_stream)[packed.batch_idx[tgt_idx]],
+                torch.where(
+                    (~keep_rec[tgt_idx])[:, None, None],
+                    1.0,
+                    _expand_stream_pix_mask(sp_mask, tgt_stream)[
+                        packed.batch_idx[tgt_idx]
+                    ].float(),
+                ),
             ),
             pad_valid=pad_valid,
             s_pred=student.predict_jepa(s_tok, sp_mask, pad_valid),
@@ -1139,11 +1130,12 @@ def _cast_opt_state(opt_sd: dict[str, Any], *, to_bf16: bool) -> dict[str, Any]:
     for k, entry in opt_sd.get("state", {}).items():
         new_state[k] = {
             sk: (
-                sv.to(dtype=dtype)
-                if isinstance(sv, torch.Tensor)
+                (sv.to("cpu", dtype=dtype) if to_bf16 else sv.to(dtype=dtype))
+                if sk in _OPT_MOMENT_KEYS
+                and isinstance(sv, torch.Tensor)
                 and sv.is_floating_point()
                 and sv.ndim > 0
-                else sv
+                else (sv.cpu() if to_bf16 and isinstance(sv, torch.Tensor) else sv)
             )
             for sk, sv in entry.items()
         }
@@ -1158,13 +1150,16 @@ def _make_state_writer(
         opt_sd = state.opt.state_dict()
         if compact:
             student_sd = {
-                k: v.to(dtype=torch.bfloat16) if v.is_floating_point() else v
+                k: v.to("cpu", dtype=torch.bfloat16)
+                if v.is_floating_point()
+                else v.cpu()
                 for k, v in student_sd.items()
             }
             opt_sd = _cast_opt_state(opt_sd, to_bf16=True)
         payload: dict[str, Any] = {
             "step": step,
             "preset": state.preset,
+            "optim": type(state.opt).__name__.lower(),
             "student": student_sd,
             "opt": opt_sd,
             "ema_shadow": state.ema.state_dict(),
@@ -1178,15 +1173,18 @@ def _make_state_writer(
 
 def _configure_cuda_tf32(device: torch.device) -> None:
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle with stage_e34.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
 
 
 def scheduled_lr(step: int, max_steps: int, base_lr: float) -> float:
     """Compute the stateless linear-warmup and cosine-decay learning rate."""
     if max_steps <= 1:
         return base_lr
-    warmup = min(100, max(1, max_steps // 10))
+    warmup = min(2000, max(1, max_steps // 20))
     if step < warmup:
         return base_lr * (0.1 + 0.9 * float(step + 1) / float(warmup))
     progress = min(1.0, float(step - warmup) / float(max(1, max_steps - warmup)))
@@ -1251,7 +1249,7 @@ def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
 
 
 def _validate_ckpt_identity(
-    st: dict[str, Any], *, preset: str, seed: int | None
+    st: dict[str, Any], *, preset: str, seed: int | None, optim: str | None = None
 ) -> None:
     if "flux_unit_njy" not in st.get("student", {}):
         msg = (
@@ -1268,9 +1266,53 @@ def _validate_ckpt_identity(
     if seed is not None and saved_seed is not None and int(saved_seed) != seed:
         msg = f"Checkpoint seed {saved_seed} does not match requested seed {seed}."
         raise ValueError(msg)
+    # A checkpoint with no optimizer key came from AdamW.
+    saved_optim = str(st.get("optim", "adamw"))
+    if optim is not None and saved_optim != optim:
+        msg = f"Checkpoint optimizer {saved_optim!r} does not match {optim!r}."
+        raise ValueError(msg)
 
 
-def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-only.
+def _build_optimizer(
+    student: JWSTFoundationBackbone,
+    *,
+    lr: float,
+    device: torch.device,
+    optim: str = "adamw",
+) -> torch.optim.Optimizer:
+    groups = [
+        {
+            "params": [
+                p for p in student.parameters() if p.requires_grad and p.ndim > 1
+            ],
+            "weight_decay": 0.05,
+        },
+        {
+            "params": [
+                p for p in student.parameters() if p.requires_grad and p.ndim <= 1
+            ],
+            "weight_decay": 0.0,
+        },
+    ]
+    if optim == "adamw":
+        return torch.optim.AdamW(groups, lr=lr, fused=(device.type == "cuda"))
+    if optim == "adamw8bit":
+        try:
+            bnb: Any = importlib.import_module("bitsandbytes")
+        except ImportError as exc:
+            msg = "optim='adamw8bit' requires bitsandbytes to be installed."
+            raise RuntimeError(msg) from exc
+        return cast(
+            "torch.optim.Optimizer",
+            bnb.optim.AdamW8bit(
+                groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, min_8bit_size=16384
+            ),
+        )
+    msg = f"Unknown optimizer {optim!r}; expected one of {OPTIMIZER_CHOICES}."
+    raise ValueError(msg)
+
+
+def _init_training_state(  # noqa: PLR0913 Init-weights, seed, and optim are keyword-only.
     preset: str,
     *,
     work_dir: Path,
@@ -1279,21 +1321,20 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
     grad_checkpointing: bool = False,
     init_weights: Path | None = None,
     seed: int | None = None,
+    optim: str = "adamw",
 ) -> _TrainState:
     _configure_cuda_tf32(device)
     cfg = replace(BACKBONE_PRESETS[preset], grad_checkpointing=grad_checkpointing)
     student = JWSTFoundationBackbone(cfg).to(device)
     teacher = JWSTFoundationBackbone(cfg).to(device)
     teacher.eval().requires_grad_(requires_grad=False)
-    opt = torch.optim.AdamW(
-        student.parameters(), lr=lr, weight_decay=0.05, fused=(device.type == "cuda")
-    )
+    opt = _build_optimizer(student, lr=lr, device=device, optim=optim)
     start_step = 0
     ema_state: dict[str, Any] | None = None
     ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
     if ckpt.exists():
         st = torch.load(ckpt, map_location="cpu", weights_only=True)
-        _validate_ckpt_identity(st, preset=preset, seed=seed)
+        _validate_ckpt_identity(st, preset=preset, seed=seed, optim=optim)
         student.load_state_dict({
             k: v.float() if v.is_floating_point() else v
             for k, v in st["student"].items()
@@ -1313,6 +1354,9 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
     if ema_state is not None:
         ema.load_state_dict(ema_state)
         ema.to(device)
+    # Share teacher storage with FP32 EMA shadow to save ~3.9 GiB on 1B backbones.
+    for name, param in teacher.named_parameters():
+        param.data = ema.shadow[name]
     ema.copy_to(teacher)
     ramp_ema = (
         start_step == 0 and init_weights is None
@@ -1661,6 +1705,7 @@ def train_steps(
             grad_checkpointing=opts.grad_checkpointing,
             init_weights=opts.init_weights,
             seed=opts.seed,
+            optim=opts.optim,
         )
         if opts.compile_trunk and device.type == "cuda":
             state.student.compile_blocks()
@@ -1739,14 +1784,14 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help=(
-            "0 drops each band at 35%% with no consistency loss. Above 0, this is "
-            "the chance that an object with 4 or more bands loses 1 or 2 of them, "
-            "and it adds the consistency loss."
+            "Training always applies 35%% paired filter dropout. Any value above 0 "
+            "adds the CLS consistency loss between dropped and full-band views."
         ),
     )
     parser.add_argument("--band-drop-weight", type=float, default=0.25)
     parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--optim", choices=OPTIMIZER_CHOICES, default="adamw")
     parser.add_argument("--unassign", action="store_true")
     return parser.parse_args(argv)
 
@@ -1797,6 +1842,7 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             init_weights=args.init_weights,
             seed=args.seed,
             manifest_sha256=file_sha256(manifest_p),
+            optim=args.optim,
         )
         out = train_steps(
             preset=args.preset,

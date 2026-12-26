@@ -897,6 +897,36 @@ def test_ensemble_ranks_consensus_and_flags_seed_splits() -> None:
     assert int(np.argmax(combined)) == 0
     assert int(np.argmax(ood)) == 1
     assert ood[2] == 0.0
+    # Three-seed ensembles preserve consensus and multi-seed disagreement.
+    comps3 = np.concatenate([comps, comps[:1]], axis=0)
+    rho3 = np.concatenate([rho, np.zeros((1, 400))], axis=0)
+    comb3, ood3, z3 = lw_mod.ensemble(
+        comps3, rho3, np.zeros(400), fids=same, strata=same
+    )
+    assert z3.shape == (3, 7, 400)
+    assert int(np.argmax(comb3)) == 0
+    assert int(np.argmax(ood3)) == 1
+    assert ood3[2] == 0.0
+
+
+def test_exploit_lane_ignores_axes_that_cannot_lead(tmp_path: Path) -> None:
+    arch = replace(_blind_archive(20), z_cls=np.eye(20, dtype=np.float32))
+    z = np.zeros((1, len(stage_e34.COMPONENT_NAMES), 20), dtype=np.float32)
+    z[0, stage_e34.COMPONENT_NAMES.index("ax1_patch"), 18] = 9.0
+    z[0, stage_e34.COMPONENT_NAMES.index("ax2_e3c"), 19] = 5.0
+    payload = {
+        "sample_id": np.array(arch.sample_ids),
+        "combined": np.arange(20.0, 0.0, -1.0),
+        "ood": np.zeros(20),
+        "rho_art": np.zeros(20),
+        "z": z,
+        "quarantine_seeds": np.zeros((1, 20), dtype=bool),
+    }
+    vars(lw_mod)["_write_ensemble_outputs"](
+        tmp_path, [arch], payload=payload, fids=np.zeros(20, dtype=np.intp)
+    )
+    q = pd.read_csv(tmp_path / "ensemble_queue.csv")
+    assert q.loc[q["lane"] == "exploit", "sample_id"].iloc[0] == "b19"
 
 
 def test_laptop_worker_guards(tmp_path: Path) -> None:
@@ -1008,6 +1038,8 @@ def test_laptop_worker_output_writer_excludes_single_seed_artefacts(
 
 def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
     assert BACKBONE_PRESETS["jwst_vit_1b"].num_band_tokens == 36
+    assert RESIDUAL_PRESETS["het_75m"].base_ch == 160
+    assert RESIDUAL_PRESETS["het_75m"].blocks_per_stage == 4
     model = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny"])
     st_path = export_inference_safetensors(
         model, tmp_path / "tiny_bf16.safetensors", preset="tiny"
@@ -1026,6 +1058,151 @@ def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
     tbl.writeto(phot_p)
     ra, _ = vars(harvest_mod)["_read_phot_catalog"](phot_p, max_sources=0, seed=0)
     assert ra.tolist() == [10.0, 10.1]
+
+
+def test_wave_m43_multi_seed_and_c1_gate(tmp_path: Path) -> None:
+    bbs = [tmp_path / f"s{i}.safetensors" for i in range(1, 4)]
+    for idx, p in enumerate(bbs, start=1):
+        save_file(
+            {"w": torch.full((1,), float(idx))},
+            str(p),
+            metadata={"seed": str(idx), "flux_unit": "nJy"},
+        )
+    u0, u_nogate = tmp_path / "u0.safetensors", tmp_path / "u_nogate.safetensors"
+    save_file(
+        {"w": torch.zeros(1)}, str(u0), metadata={"flux_unit": "nJy", "c1_gate": "pass"}
+    )
+    save_file({"w": torch.zeros(1)}, str(u_nogate), metadata={"flux_unit": "nJy"})
+    validate = vars(lw_mod)["_validate_spec"]
+    spec3 = {
+        "ref": "r.json",
+        "blind": "b.json",
+        "backbones": [str(p) for p in bbs],
+        "unets": [str(u0)],
+        "unet_preset": "het_75m",
+        "tta_views": 8,
+    }
+    validate(spec3)
+    with pytest.raises(ValueError, match="Unknown unet_preset"):
+        validate({**spec3, "unet_preset": "nope"})
+    with pytest.raises(ValueError, match="Unsupported tta_views"):
+        validate({**spec3, "tta_views": 6})
+    with pytest.raises(RuntimeError, match="c1_gate"):
+        validate({**spec3, "unets": [str(u_nogate)]})
+
+
+def test_wave_m43_paired_band_dropout() -> None:
+    m_opt = torch.tensor(
+        [
+            [0.5, -1.0, 0, 0, 0, 0],
+            [0.5, -1.0, 0, 0, 0, 1],
+            [1.0, -1.0, 0, 0, 0, 0],
+            [1.0, -1.0, 0, 0, 0, 1],
+        ],
+        dtype=torch.float32,
+    )
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((4, 64, 64)),
+        wht_cal=torch.ones((4, 64, 64)),
+        m_opt=m_opt,
+        batch_idx=torch.zeros(4, dtype=torch.long),
+        stream_id=torch.tensor([1, 2, 1, 2], dtype=torch.long),
+        band_slot=torch.tensor([0, 0, 1, 1], dtype=torch.long),
+        batch_size=1,
+    )
+    drop_fn = vars(cloud_mod)["_apply_band_dropout"]
+    torch.manual_seed(0)
+    for _ in range(10):
+        slots = drop_fn(packed, drop_prob=0.5)[0].band_slot.tolist()
+        assert slots.count(0) in {0, 2}
+        assert slots.count(1) in {0, 2}
+    cast_fn = vars(cloud_mod)["_cast_opt_state"]
+    opt_sd = {
+        "state": {
+            0: {
+                "exp_avg": torch.ones(4, dtype=torch.float32),
+                "absmax1": torch.ones(4, dtype=torch.float32),
+                "state1": torch.ones(4, dtype=torch.uint8),
+            }
+        },
+        "param_groups": [],
+    }
+    comp = cast_fn(opt_sd, to_bf16=True)["state"][0]
+    assert comp["exp_avg"].dtype == torch.bfloat16
+    assert comp["absmax1"].dtype == torch.float32
+    assert comp["state1"].dtype == torch.uint8
+
+
+def test_wave_m45_random_band_dropout_and_optim_guard() -> None:
+    bsz = 16
+    per_obj_sid = torch.tensor([0, 0, 1, 2, 1, 2], dtype=torch.long)
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((bsz * 6, 64, 64)),
+        wht_cal=torch.ones((bsz * 6, 64, 64)),
+        m_opt=torch.tensor(
+            [
+                [-0.7, -1.0, 0, 0, 0, 0],
+                [-0.3, -1.0, 0, 0, 0, 0],
+                [0.5, -1.0, 0, 0, 0, 0],
+                [0.5, -1.0, 0, 0, 0, 1],
+                [1.0, -1.0, 0, 0, 0, 0],
+                [1.0, -1.0, 0, 0, 0, 1],
+            ],
+            dtype=torch.float32,
+        ).repeat(bsz, 1),
+        batch_idx=torch.arange(bsz).repeat_interleave(6),
+        stream_id=per_obj_sid.repeat(bsz),
+        band_slot=torch.tensor([0, 1, 2, 2, 3, 3], dtype=torch.long).repeat(bsz),
+        batch_size=bsz,
+    )
+    torch.manual_seed(0)
+    dropped_bluest = 0
+    for _ in range(40):
+        _, keep = vars(cloud_mod)["_apply_band_dropout"](packed, drop_prob=0.35)
+        kept = torch.zeros(bsz).index_add_(0, packed.batch_idx, keep.float())
+        assert bool((kept > 0).all())
+        k_obj = keep.view(bsz, 6)
+        assert bool((k_obj[:, 2] == k_obj[:, 3]).all())
+        assert bool((k_obj[:, 4] == k_obj[:, 5]).all())
+        dropped_bluest += int((~k_obj[:, 0]).sum())
+    assert dropped_bluest > 0
+    validate = vars(cloud_mod)["_validate_ckpt_identity"]
+    base_st = {
+        "student": {"flux_unit_njy": torch.tensor(1)},
+        "preset": "tiny",
+        "seed": 1,
+    }
+    validate(base_st, preset="tiny", seed=1, optim="adamw")
+    with pytest.raises(ValueError, match="Checkpoint optimizer"):
+        validate(base_st, preset="tiny", seed=1, optim="adamw8bit")
+    validate(
+        {**base_st, "optim": "adamw8bit"},
+        preset="tiny",
+        seed=1,
+        optim="adamw8bit",
+    )
+
+
+def test_wide_twins_are_hidden_with_their_lw_arm() -> None:
+    m_opt = torch.zeros((4, 6))
+    m_opt[:, 0] = torch.log(torch.tensor([4.4, 4.4, 7.7, 4.4]) / 2.0)
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((4, 64, 64)),
+        wht_cal=torch.ones((4, 64, 64)),
+        m_opt=m_opt,
+        batch_idx=torch.tensor([0, 0, 0, 1]),
+        stream_id=torch.tensor([1, 2, 2, 2]),
+        band_slot=torch.arange(4),
+        batch_size=2,
+    )
+    n_arm = cloud_mod.SW_NUM_TOKENS
+    sp_mask = torch.zeros((2, 3 * n_arm), dtype=torch.bool)
+    sp_mask[0, n_arm : 2 * n_arm] = True
+    drop = vars(cloud_mod)["_drop_leaking_twins"]
+    # Only the F444W twin of the object with a hidden LW arm goes. MIRI stays.
+    assert drop(packed, sp_mask).band_slot.tolist() == [0, 2, 3]
+    kept = drop(packed, torch.zeros_like(sp_mask))
+    assert kept.band_slot.tolist() == [0, 1, 2, 3]
 
 
 def test_wave_m4_recon_stream_ema_and_nonfinite_guards(
@@ -1436,20 +1613,6 @@ def test_band_drop_consistency_training(tmp_path: Path) -> None:
         ),
     )
     assert math.isfinite(float(tr["last_loss"]))
-    dropout_fn = vars(cloud_mod)["_apply_band_consistency_dropout"]
-    floor_packed = _packed_inputs(
-        [0, 0, 0, 0, 1, 1, 1], [0] * 7, list(range(7)), m_opt=torch.randn(7, 6)
-    )
-    for _ in range(50):
-        result = dropout_fn(floor_packed, drop_prob=1.0)
-        counts = torch.zeros(2, dtype=torch.long)
-        counts.scatter_add_(
-            0,
-            result.batch_idx,
-            torch.ones_like(result.batch_idx),
-        )
-        assert int(counts[0]) >= 3
-        assert int(counts[1]) == 3
 
 
 def _write_tar_shards(
@@ -1838,7 +2001,7 @@ def test_point_source_score_ignores_distant_neighbours() -> None:
     assert np.all(offset[compact] > 5.0 * sky[compact])
     # A distant round neighbour must not trigger s_arc, while a distant arc does.
     assert neighbour[1] < 2.0 * max(float(sky[1]), 1.0)
-    arc_samp = _core_sample(0.005)
+    arc_samp = _core_sample(0.005, 0.0)
     y, x = np.mgrid[:64, :64]
     arc = np.sum(
         [
@@ -1849,7 +2012,7 @@ def test_point_source_score_ignores_distant_neighbours() -> None:
     )
     arc_samp["flux"][0] += torch.from_numpy(arc.astype(np.float32))
     arc_sc = score(arc_samp)
-    assert np.allclose(arc_sc[compact], sky[compact], rtol=1e-3)
+    assert np.allclose(arc_sc[compact], centre[compact], rtol=1e-3)
     assert arc_sc[1] > 50.0 * sky[1]
 
 
@@ -1931,6 +2094,13 @@ def test_brown_dwarf_template_keeps_the_j_band_peak() -> None:
     cold, hot = (float(np.divide(*template(lam, 1000.0, h))) for h in (1.0, 1.6))
     assert cold < 0.02
     assert 0.2 < hot < 1.0
+    # F162M sits on the H-band peak while F182M sits in the CH4/H2O trough.
+    h_vals = template(np.array([1.626, 1.845]), 750.0, 1.6)
+    assert float(h_vals[0]) > 2.2 * float(h_vals[1])
+    # Non-equilibrium CO absorption selectively depresses F460M relative to F444W.
+    co_eq = template(np.array([4.421, 4.630]), 750.0, 1.0, co_depth=0.0)
+    co_mix = template(np.array([4.421, 4.630]), 750.0, 1.0, co_depth=0.65)
+    assert float(co_mix[1] / co_mix[0]) < 0.55 * float(co_eq[1] / co_eq[0])
 
 
 def test_oiii_halpha_comb_lights_both_lines() -> None:
@@ -3048,6 +3218,26 @@ def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
     assert summary["recall_top_1pct"] == pytest.approx(0.5)
 
 
+def test_blind_queue_gives_residual_and_tension_their_own_lanes(
+    tmp_path: Path,
+) -> None:
+    comps = np.zeros((len(stage_e34.COMPONENT_NAMES), 20))
+    for name, row in (("ax1_patch", 17), ("ax2_e3c", 18), ("ax4_tension", 19)):
+        comps[stage_e34.COMPONENT_NAMES.index(name), row] = 9.0
+    scores = _stub_blind_scores(
+        20, components=comps, ax1=comps[2], combined=np.arange(20.0, 0.0, -1.0)
+    )
+    vars(stage_e34)["_write_blind_outputs"](
+        tmp_path, _blind_archive(20), scores=scores, summary={}, gold_catalog_path=None
+    )
+    report = json.loads((tmp_path / "blind_discovery_report.json").read_text())
+    first: dict[str, str] = {}
+    for row in report["top200_shortlist"]:
+        first.setdefault(row["lane"], row["sample_id"])
+    assert first["exploit"] == "b18"
+    assert first["disagree"] == "b19"
+
+
 def test_wave_m11_sae_eval_sky_alpha_and_harvest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3660,7 +3850,8 @@ def test_wave_m19_arc_mask_and_chunked_cohort() -> None:
     y, x = np.mgrid[:64, :64]
     star = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 1.2**2)
     gal = 60.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 54.0) ** 2) / 2.0**2)
-    arc = np.sum(
+    deflector = 20.0 * np.exp(-0.5 * ((y - 32.0) ** 2 + (x - 32.0) ** 2) / 2.0**2)
+    arc = deflector + np.sum(
         [
             15.0 * np.exp(-0.5 * ((y - (32.0 + dy)) ** 2 + (x - 54.0) ** 2) / 1.0**2)
             for dy in np.linspace(-6.0, 6.0, 13)
@@ -4376,7 +4567,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 18
+    assert stage_e34.CACHE_VERSION == 19
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -4758,3 +4949,102 @@ def test_wave_m38_diagnostics_and_viewer_balmer(tmp_path: Path) -> None:
     _, text = vars(view_run)["_sed"](bb_phot)
     assert "[O III]" not in text
     assert "He II" not in text
+
+
+def test_wave_m40_arc_and_sed_guards() -> None:
+    """Verify full_ok border s_arc clipping, empty-center arc guard, and CR veto."""
+    y, x = np.mgrid[:64, :64]
+    bare_arc = np.sum(
+        [
+            15.0 * np.exp(-0.5 * ((y - (32.0 + dy)) ** 2 + (x - 54.0) ** 2) / 1.0**2)
+            for dy in np.linspace(-6.0, 6.0, 13)
+        ],
+        axis=0,
+    )
+    meta = {
+        "wht": torch.ones((1, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [[0.0, 0.0, math.log(2.5), 0.0, 0.0, 0.0]], dtype=torch.float32
+        ),
+    }
+    assert (
+        float(
+            vars(stage_e34)["_quick_e3c_max_scores"]({
+                **meta,
+                "flux": torch.from_numpy(bare_arc[None].astype(np.float32)),
+            })[1]
+        )
+        < 4.0
+    )
+    z_edge = np.zeros((1, 64, 64), dtype=np.float64)
+    z_edge[0, :, :2] = 40.0
+    maps = whitened_localization_maps(
+        z_edge,
+        np.zeros_like(z_edge),
+        np.ones_like(z_edge),
+        ctx=LocalizationContext(
+            autocorr_9x9=identity_autocorr(), fwhm_px=np.array([2.5])
+        ),
+    )
+    assert np.all(maps["s_arc"][0, :, :6] == 0.0)
+
+    lam = np.array([0.9, 1.15, 1.5, 2.0, 2.77, 3.56, 4.1, 4.44])
+    dlam = np.array([0.2, 0.23, 0.32, 0.46, 0.68, 0.78, 0.44, 1.02])
+    cr_f = np.array([[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0, 0.0]])
+    eelg_f = np.array([[1.2, 1.2, 1.2, 1.2, 18.0, 1.2, 1.2, 1.2]])
+    bf_cr = spectral_mod.analytical_sed_bayes_factors(
+        cr_f, np.ones_like(cr_f), lam_um=lam, dlam_um=dlam
+    )
+    bf_eelg = spectral_mod.analytical_sed_bayes_factors(
+        eelg_f, np.ones_like(eelg_f), lam_um=lam, dlam_um=dlam
+    )
+    assert bf_cr["oiii"][0] == 0.0
+    assert bf_cr["pop3_heii"][0] == 0.0
+    assert bf_eelg["oiii"][0] > 5.0
+
+
+def test_wave_m40_bd_compactness() -> None:
+    """Verify brown-dwarf compactness gating keeps compact sources and masks disks."""
+    bd_idx = spectral_mod.SED_CLASS_KEYS.index("brown_dwarf")
+    phot = np.full((2, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    cols = [0, 1, 2, 4, 8, 12, 17, 22]
+    bd_sed = 20.0 * vars(spectral_mod)["_brown_dwarf_template"](
+        stage_e34.SED_LAM_UM[cols], 750.0, 1.6
+    )
+    phot[:, cols, 0] = bd_sed.astype(np.float32)
+    phot[:, cols, 1] = 0.2
+    morph = np.array(
+        [
+            [math.log(4.5), 0.0, 0.0, 0.0, 0.0, 0.1],
+            [math.log(8.0), 0.0, 0.0, 0.0, 0.0, 0.1],
+        ],
+        dtype=np.float32,
+    )
+    _, sed_lnb = vars(stage_e34)["_sed_bayes_table"](phot, 2, achrom_morph=morph)
+    assert np.isfinite(sed_lnb[0, bd_idx])
+    assert sed_lnb[0, bd_idx] > 5.0
+    assert np.isnan(sed_lnb[1, bd_idx])
+
+
+def test_wave_m40_burst_quarantine() -> None:
+    """Verify spatial-burst quarantine spares clean clusters and flags halo bursts."""
+    rng = np.random.default_rng(40)
+    ra = rng.uniform(150.0, 150.3, size=1000)
+    dec = rng.uniform(2.0, 2.3, size=1000)
+    ra[:15] = 150.15 + rng.uniform(-0.002, 0.002, size=15)
+    dec[:15] = 2.15 + rng.uniform(-0.002, 0.002, size=15)
+    arch = replace(_blind_archive(1000), ra_deg=ra, dec_deg=dec)
+    comb = np.linspace(0.0, 1.0, 1000)
+    comb[:15] = 10.0
+    rho = np.full(1000, 0.1)
+    burst_fn = vars(stage_e34)["_spatial_burst_quarantine"]
+    fids = np.zeros(1000, dtype=np.intp)
+    q0 = np.zeros(1000, dtype=np.bool_)
+    assert not np.any(
+        burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
+    )
+    rho[:15] = 0.8
+    q_art = burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
+    assert int(np.sum(q_art[:15])) == 15
+    assert not np.any(q_art[15:])

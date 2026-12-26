@@ -17,10 +17,9 @@ import torch
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
-WDDM_VRAM_FRACTION = 0.75
-HARD_VRAM_CAP_GB = 6.0
+WDDM_VRAM_FRACTION = 0.88
+MAX_VRAM_FRACTION = 0.92
 MIN_VRAM_FRACTION = 0.1
-BYTES_PER_GIB = float(1024**3)
 DEFAULT_ALLOC_CONF = "max_split_size_mb:128"
 PASS_NAMES = (
     "pass1_backbone",
@@ -40,18 +39,36 @@ class LaptopDeployConfig:
     vram_fraction: float = WDDM_VRAM_FRACTION
 
 
-def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
-    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
+def configure_cuda_runtime() -> None:
+    """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    if torch.cuda.is_available():
+        # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
+        if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        # Ragged band counts change the batch shape every step.
+        torch.backends.cudnn.benchmark = False
+        for fn_name in (
+            "enable_cudnn_sdp",
+            "enable_flash_sdp",
+            "enable_mem_efficient_sdp",
+        ):
+            fn = getattr(torch.backends.cuda, fn_name, None)
+            if callable(fn):
+                fn(True)  # noqa: FBT003 PyTorch SDP toggles take a positional bool.
+
+
+def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
+    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
+    configure_cuda_runtime()
     if not torch.cuda.is_available():
         return "cpu"
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         msg = "CUDA device does not support native BF16 execution."
         raise RuntimeError(msg)
-    total_gb = float(torch.cuda.get_device_properties(0).total_memory) / BYTES_PER_GIB
-    cap_frac = min(WDDM_VRAM_FRACTION, HARD_VRAM_CAP_GB / max(total_gb, 1e-6))
-    frac = min(max(float(vram_fraction), MIN_VRAM_FRACTION), cap_frac)
+    frac = min(max(float(vram_fraction), MIN_VRAM_FRACTION), MAX_VRAM_FRACTION)
     torch.cuda.set_per_process_memory_fraction(frac, device=0)
     return "cuda:0"
 

@@ -159,8 +159,12 @@ def tie_local_anchors(
         if xy.shape != arr.shape:
             msg = f"xy_arcsec must match offsets_mas shape {arr.shape}, got {xy.shape}."
             raise ValueError(msg)
-        se, sn, re, rn, shear = _fit_affine_plane(xy[mask], arr[mask])
-        return AnchorTie(se, sn, re, rn, n_used, shear, used_affine=True)
+        aff_mask = mask & np.isfinite(xy[:, 0]) & np.isfinite(xy[:, 1])
+        if int(aff_mask.sum()) >= max(min_anchors, MIN_AFFINE_ANCHORS):
+            se, sn, re, rn, shear = _fit_affine_plane(xy[aff_mask], arr[aff_mask])
+            return AnchorTie(
+                se, sn, re, rn, int(aff_mask.sum()), shear, used_affine=True
+            )
     se = float(np.median(arr[mask, 0]))
     sn = float(np.median(arr[mask, 1]))
     re = MAD_TO_SIGMA * float(np.median(np.abs(arr[mask, 0] - se)))
@@ -191,12 +195,12 @@ def _pair_snr(series: MotionSeries, sig: Floats) -> float:
     return math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9))
 
 
-def _lopo_snr(series: MotionSeries, snr_raw: float) -> float:
-    """Compute minimum proper-motion SNR when dropping each observing programme."""
+def _lopo_snr(series: MotionSeries, sig_fl: Floats, snr_floor: float) -> float:
+    """Compute minimum floored proper-motion SNR when dropping each programme."""
     if series.programs is None or len(set(series.programs)) < MIN_EPOCHS:
-        return snr_raw
+        return snr_floor
     prog_arr = np.asarray(series.programs)
-    lopo = snr_raw
+    lopo = snr_floor
     for prog in sorted(set(series.programs)):
         keep = prog_arr != prog
         if (
@@ -207,14 +211,14 @@ def _lopo_snr(series: MotionSeries, snr_raw: float) -> float:
                 series.epochs_yr[keep],
                 series.d_east_mas[keep],
                 series.d_north_mas[keep],
-                series.sig_mas[keep],
+                sig_fl[keep],
             )
             lopo = min(lopo, _pair_snr(sub, sub.sig_mas))
     return lopo
 
 
 def _validate_series(series: MotionSeries) -> MotionSeries:
-    """Validate and cast a MotionSeries to matching 1D float64 arrays."""
+    """Validate and cast a MotionSeries to matching finite 1D float64 arrays."""
     t = np.asarray(series.epochs_yr, dtype=np.float64)
     de = np.asarray(series.d_east_mas, dtype=np.float64)
     dn = np.asarray(series.d_north_mas, dtype=np.float64)
@@ -224,6 +228,18 @@ def _validate_series(series: MotionSeries) -> MotionSeries:
         raise ValueError(msg)
     if t.size < MIN_EPOCHS:
         msg = f"Need at least {MIN_EPOCHS} epochs, got {t.size}."
+        raise ValueError(msg)
+    if not (
+        np.all(np.isfinite(t))
+        and np.all(np.isfinite(de))
+        and np.all(np.isfinite(dn))
+        and np.all(np.isfinite(sig))
+        and np.all(sig > 0.0)
+    ):
+        msg = "MotionSeries arrays must be finite with strictly positive sig_mas."
+        raise ValueError(msg)
+    if series.programs is not None and len(series.programs) != t.size:
+        msg = f"programs length {len(series.programs)} does not match {t.size} epochs."
         raise ValueError(msg)
     return MotionSeries(t, de, dn, sig, series.programs)
 
@@ -239,6 +255,7 @@ def fit_proper_motion(
     mn, sn, cn = _wls_slope(clean.epochs_yr, clean.d_north_mas, clean.sig_mas)
     snr_raw = math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9))
     sig_fl = np.hypot(clean.sig_mas, max(0.0, float(floor_mas)))
+    snr_floor = _pair_snr(clean, sig_fl)
     return MotionResult(
         mu_e_mas_yr=me,
         mu_n_mas_yr=mn,
@@ -246,8 +263,8 @@ def fit_proper_motion(
         sig_n_mas_yr=sn,
         mu_tot_mas_yr=math.hypot(me, mn),
         snr_raw=snr_raw,
-        snr_floor=_pair_snr(clean, sig_fl),
-        lopo_min_snr=_lopo_snr(clean, snr_raw),
+        snr_floor=snr_floor,
+        lopo_min_snr=_lopo_snr(clean, sig_fl, snr_floor),
         chi2=ce + cn,
         dof=max(0, PAIR_DIM * int(clean.epochs_yr.size) - 4),
     )
@@ -274,10 +291,17 @@ def estimate_fixed_aperture_dimming_mag(
     return float(-2.5 * math.log10(min(frac, 1.0)))
 
 
-def vet_dual_band_transient(cand: TransientCandidate) -> TransientVerdict:
-    """Vet a dual-band difference candidate against dipoles, mimics, and drift."""
+def _hard_transient_veto(cand: TransientCandidate) -> TransientVerdict | None:
+    metrics = (cand.sw_snr, cand.lw_snr, cand.sep_arcsec, cand.dipole_ratio)
+    if not all(math.isfinite(v) for v in metrics) or (
+        cand.dither_drift_as_hr is not None
+        and not math.isfinite(cand.dither_drift_as_hr)
+    ):
+        return TransientVerdict(
+            status="INVALID_METRICS", passed=False, reasons=("non_finite_metric",)
+        )
     sw_s, lw_s = cand.sw_diff_sign, cand.lw_diff_sign
-    if sw_s is not None and lw_s is not None and lw_s not in {0, sw_s}:
+    if sw_s is not None and lw_s is not None and sw_s != lw_s:
         return TransientVerdict(
             status="FILTER_MISMATCH_EMISSION_LINE",
             passed=False,
@@ -292,6 +316,13 @@ def vet_dual_band_transient(cand: TransientCandidate) -> TransientVerdict:
             passed=False,
             reasons=("excess_dither_drift",),
         )
+    return None
+
+
+def vet_dual_band_transient(cand: TransientCandidate) -> TransientVerdict:
+    """Vet a dual-band difference candidate against dipoles, mimics, and drift."""
+    if veto := _hard_transient_veto(cand):
+        return veto
     reasons = [
         tag
         for flag, tag in (

@@ -129,6 +129,59 @@ def test_vet_dual_band_transient_checks() -> None:
     assert not dip.passed
     assert "dipole_residual" in dip.reasons
 
+    nan_cand = vet_dual_band_transient(
+        TransientCandidate(
+            sw_snr=float("nan"),
+            lw_snr=float("nan"),
+            sep_arcsec=float("nan"),
+            dipole_ratio=float("nan"),
+        )
+    )
+    assert not nan_cand.passed
+    assert nan_cand.status == "INVALID_METRICS"
+
+    rev_mimic = vet_dual_band_transient(
+        TransientCandidate(
+            sw_snr=20.0,
+            lw_snr=1.0,
+            sep_arcsec=0.02,
+            dipole_ratio=0.0,
+            sw_diff_sign=1,
+            lw_diff_sign=0,
+        )
+    )
+    assert not rev_mimic.passed
+    assert rev_mimic.status == "FILTER_MISMATCH_EMISSION_LINE"
+
+
+def test_multi_epoch_rejects_nonfinite_inputs_and_floors_lopo() -> None:
+    rng = np.random.default_rng(7)
+    xy = rng.uniform(-30.0, 30.0, size=(20, 2))
+    offsets = np.column_stack([10.0 + 0.2 * xy[:, 0], -5.0 + 0.1 * xy[:, 1]])
+    xy[0, 0] = float("nan")
+    tie = tie_local_anchors(offsets, xy, affine=True, min_anchors=8)
+    assert tie.used_affine
+    assert tie.n_used == 19
+
+    bad = MotionSeries(
+        epochs_yr=np.array([2023.0, 2025.0]),
+        d_east_mas=np.array([0.0, 40.0]),
+        d_north_mas=np.array([0.0, 0.0]),
+        sig_mas=np.array([0.0, 2.0]),
+    )
+    with pytest.raises(ValueError, match="strictly positive"):
+        fit_proper_motion(bad)
+
+    prog_series = MotionSeries(
+        epochs_yr=np.array([2023.0, 2024.0, 2025.0, 2026.0]),
+        d_east_mas=np.array([0.0, 10.0, 20.0, 30.0]),
+        d_north_mas=np.zeros(4),
+        sig_mas=np.full(4, 1.0),
+        programs=("P1", "P1", "P2", "P2"),
+    )
+    res = fit_proper_motion(prog_series, floor_mas=5.0)
+    assert res.lopo_min_snr <= res.snr_floor + 1e-9
+
 
 def test_vram_fraction_lifts_six_gb_ceiling() -> None:
     assert deploy_laptop.WDDM_VRAM_FRACTION >= 0.85

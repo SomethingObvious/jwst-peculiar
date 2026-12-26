@@ -909,6 +909,26 @@ def test_ensemble_ranks_consensus_and_flags_seed_splits() -> None:
     assert ood3[2] == 0.0
 
 
+def test_exploit_lane_ignores_axes_that_cannot_lead(tmp_path: Path) -> None:
+    arch = replace(_blind_archive(20), z_cls=np.eye(20, dtype=np.float32))
+    z = np.zeros((1, len(stage_e34.COMPONENT_NAMES), 20), dtype=np.float32)
+    z[0, stage_e34.COMPONENT_NAMES.index("ax1_patch"), 18] = 9.0
+    z[0, stage_e34.COMPONENT_NAMES.index("ax2_e3c"), 19] = 5.0
+    payload = {
+        "sample_id": np.array(arch.sample_ids),
+        "combined": np.arange(20.0, 0.0, -1.0),
+        "ood": np.zeros(20),
+        "rho_art": np.zeros(20),
+        "z": z,
+        "quarantine_seeds": np.zeros((1, 20), dtype=bool),
+    }
+    vars(lw_mod)["_write_ensemble_outputs"](
+        tmp_path, [arch], payload=payload, fids=np.zeros(20, dtype=np.intp)
+    )
+    q = pd.read_csv(tmp_path / "ensemble_queue.csv")
+    assert q.loc[q["lane"] == "exploit", "sample_id"].iloc[0] == "b19"
+
+
 def test_laptop_worker_guards(tmp_path: Path) -> None:
     b0, b1, b0_copy, b_same = (
         tmp_path / f
@@ -1161,6 +1181,28 @@ def test_wave_m45_random_band_dropout_and_optim_guard() -> None:
         seed=1,
         optim="adamw8bit",
     )
+
+
+def test_wide_twins_are_hidden_with_their_lw_arm() -> None:
+    m_opt = torch.zeros((4, 6))
+    m_opt[:, 0] = torch.log(torch.tensor([4.4, 4.4, 7.7, 4.4]) / 2.0)
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((4, 64, 64)),
+        wht_cal=torch.ones((4, 64, 64)),
+        m_opt=m_opt,
+        batch_idx=torch.tensor([0, 0, 0, 1]),
+        stream_id=torch.tensor([1, 2, 2, 2]),
+        band_slot=torch.arange(4),
+        batch_size=2,
+    )
+    n_arm = cloud_mod.SW_NUM_TOKENS
+    sp_mask = torch.zeros((2, 3 * n_arm), dtype=torch.bool)
+    sp_mask[0, n_arm : 2 * n_arm] = True
+    drop = vars(cloud_mod)["_drop_leaking_twins"]
+    # Only the F444W twin of the object with a hidden LW arm goes. MIRI stays.
+    assert drop(packed, sp_mask).band_slot.tolist() == [0, 2, 3]
+    kept = drop(packed, torch.zeros_like(sp_mask))
+    assert kept.band_slot.tolist() == [0, 1, 2, 3]
 
 
 def test_wave_m4_recon_stream_ema_and_nonfinite_guards(
@@ -3174,6 +3216,26 @@ def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
     assert summary["n_flagged"] == 1
     assert summary["recall_top_200"] == pytest.approx(0.5)
     assert summary["recall_top_1pct"] == pytest.approx(0.5)
+
+
+def test_blind_queue_gives_residual_and_tension_their_own_lanes(
+    tmp_path: Path,
+) -> None:
+    comps = np.zeros((len(stage_e34.COMPONENT_NAMES), 20))
+    for name, row in (("ax1_patch", 17), ("ax2_e3c", 18), ("ax4_tension", 19)):
+        comps[stage_e34.COMPONENT_NAMES.index(name), row] = 9.0
+    scores = _stub_blind_scores(
+        20, components=comps, ax1=comps[2], combined=np.arange(20.0, 0.0, -1.0)
+    )
+    vars(stage_e34)["_write_blind_outputs"](
+        tmp_path, _blind_archive(20), scores=scores, summary={}, gold_catalog_path=None
+    )
+    report = json.loads((tmp_path / "blind_discovery_report.json").read_text())
+    first: dict[str, str] = {}
+    for row in report["top200_shortlist"]:
+        first.setdefault(row["lane"], row["sample_id"])
+    assert first["exploit"] == "b18"
+    assert first["disagree"] == "b19"
 
 
 def test_wave_m11_sae_eval_sky_alpha_and_harvest(

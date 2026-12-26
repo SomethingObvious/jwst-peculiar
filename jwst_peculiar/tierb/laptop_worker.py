@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     Ints = npt.NDArray[np.intp]
     Sample = dict[str, torch.Tensor]
 
+LEAD_AXES = [3, 5]  # Engine 3C and tension can each find a rare source alone.
 SEED_AXES = [0, 1, 2, 6]  # Only cohort, midpc, patch, and SAE depend on the seed.
 MIN_BACKBONES = 2
 MU_CLAMP = 25.0
@@ -404,13 +405,11 @@ def _write_ensemble_outputs(
     flags = payload["quarantine_seeds"]
     quar_all = flags.sum(axis=0) * 2 > len(flags)
     score = np.where(quar_all, -np.inf, payload["combined"])
-    z_fused = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[
-        list(e34.FUSED_COMPONENTS)
-    ]
+    z_lead = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[LEAD_AXES]
     penalty = 1.0 - e34.ART_RHO_PENALTY * np.asarray(
         payload["rho_art"], dtype=np.float64
     )
-    exploit = np.where(quar_all, -np.inf, np.max(z_fused, axis=0) * penalty)
+    exploit = np.where(quar_all, -np.inf, np.max(z_lead, axis=0) * penalty)
     # Exclude single-seed artefacts from the disagreement lane so steering
     # asymmetry between seeds cannot fill the queue.
     split = np.where(flags.any(axis=0), -np.inf, payload["ood"])

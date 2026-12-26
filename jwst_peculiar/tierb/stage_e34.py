@@ -146,7 +146,8 @@ SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
 CACHE_VERSION = 19
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
-FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
+# The backbone and SAE axes rank injected sources near chance when used alone.
+FAMILY_WEIGHTS = np.array([1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 1.0, 1.0, 0.0])
 MIN_STRATUM_ROWS = 32
 STRATA_SLOTS = 16
 MIN_SURVIVING_REF_ROWS = 200
@@ -3031,12 +3032,15 @@ def _write_blind_outputs(
     penalty = 1.0 - ART_RHO_PENALTY * scores.rho_art
     clean = ~scores.quarantine
     q_combined = np.where(clean, scores.combined, -np.inf)
-    q_ax1 = np.where(clean, scores.ax1 * penalty, -np.inf)
-    q_ax4 = np.where(clean, scores.ax4 * penalty, -np.inf)
+    # Each of these axes finds rare sources that the fused score ranks too low.
+    q_e3c, q_tension = (
+        np.where(clean, scores.components[COMPONENT_NAMES.index(k)] * penalty, -np.inf)
+        for k in ("ax2_e3c", "ax4_tension")
+    )
     q = split_budget_queue(
         q_combined,
-        q_ax1,
-        q_ax4,
+        q_e3c,
+        q_tension,
         blind_arch.z_cls,
         total=min(TOP_SHORTLIST, len(blind_arch.sample_ids)),
         group_ids=scores.fids,

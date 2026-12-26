@@ -78,6 +78,8 @@ SW_NUM_TOKENS = 64
 PATCH_SIDE = 8
 CROSS_ARM_SW_PROB = 0.15
 CROSS_ARM_TOTAL_PROB = 0.30
+# NIRCam ends at 5 um and m_opt stores ln(wavelength / 2 um).
+LOG_NIRCAM_MAX = math.log(5.0 / 2.0)
 CEILING_PT_KS_MAX = 0.10
 CEILING_ARC_KS_MAX = 0.12
 CEILING_NULL_STD_TOL = 0.10
@@ -950,6 +952,16 @@ def _apply_band_dropout(
     return _slice_packed(packed, keep), keep
 
 
+def _drop_leaking_twins(
+    packed: PackedBandInputs, sp_mask: torch.Tensor
+) -> PackedBandInputs:
+    """Hide the wide twins of NIRCam LW filters for objects whose LW arm is masked."""
+    # The wide stamp covers the same source, so it would reveal the masked target.
+    lw_hidden = sp_mask[:, SW_NUM_TOKENS : 2 * SW_NUM_TOKENS].all(dim=1)
+    is_twin = (packed.stream_id == 2) & (packed.m_opt[:, 0] < LOG_NIRCAM_MAX)  # noqa: PLR2004 Stream 2 is wide.
+    return _slice_packed(packed, ~(lw_hidden[packed.batch_idx] & is_twin))
+
+
 def _dense_patch_health(
     t_tok: torch.Tensor,
     pad_valid: torch.Tensor,
@@ -994,6 +1006,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
         keep_rec = torch.ones(packed.flux_ref.shape[0], device=device, dtype=torch.bool)
     # Masking the only arm that survived dropout would leave the student no pixels.
     sp_mask = _sample_jepa_spatial_mask(s_packed, device)
+    s_packed = _drop_leaking_twins(s_packed, sp_mask)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(

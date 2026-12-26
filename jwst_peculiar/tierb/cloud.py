@@ -176,18 +176,32 @@ def file_sha256(path: Path) -> str:
 
 
 def git_sha() -> str:
-    """Return the current git commit SHA, or 'unknown' outside a git checkout."""
+    """Return the current git commit SHA (with '-dirty' if modified), or 'unknown'."""
+    repo_dir = Path(__file__).parent
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "HEAD"],  # noqa: S607 The git executable is on PATH.
-            cwd=Path(__file__).parent,
+            cwd=repo_dir,
             capture_output=True,
             text=True,
             check=True,
         )
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
-    return proc.stdout.strip()
+    sha = proc.stdout.strip()
+    try:
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],  # noqa: S607 The git executable is on PATH.
+            cwd=repo_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return sha
+    return f"{sha}-dirty" if dirty.stdout.strip() else sha
 
 
 def _hf_owner_from_url(url: str) -> str:

@@ -49,23 +49,6 @@
       ]
     },
     {
-      "id": "stage0_gate04_jwst_vit_1b",
-      "requires_gpu": true,
-      "min_vram_gb": 70,
-      "cmd": [
-        "-m",
-        "jwst_peculiar.tierb.cloud",
-        "stage0",
-        "--preset",
-        "jwst_vit_1b",
-        "--gates",
-        "0.4",
-        "--grad-checkpointing",
-        "--work-dir",
-        "/content/tierb_stage0_1b"
-      ]
-    },
-    {
       "id": "stage1_vit_l_plus_36_njy_29000",
       "requires_gpu": true,
       "min_vram_gb": 20,

@@ -621,8 +621,9 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
         else np.arange(n, dtype=np.intp)
     )
     excess = np.zeros(n, float)
-    raw_near: Any = cKDTree(xy).query_ball_point(xy, OVERDENSITY_MAX_ARCSEC)
-    for i, near in enumerate(raw_near):
+    tree: Any = cKDTree(xy)
+    for i in range(n):
+        near: Any = tree.query_ball_point(xy[i], OVERDENSITY_MAX_ARCSEC)
         if len(near) <= 1:
             continue
         nb = np.asarray(near, dtype=np.intp)
@@ -635,8 +636,10 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
                 else _overdensity_excess(colours, i, nb, bg_idx=bg_idx)
             )
     med = float(np.median(excess))
-    mad = max(MAD_TO_SIGMA * float(np.median(np.abs(excess - med))), 1e-6)
-    return np.asarray((excess - med) / mad, dtype=np.float64)
+    # Sparse or edge tiles can leave over half the rows at zero (MAD = 0), so
+    # floor the scale at 1.0 instead of 1e-6 while keeping MAD robust to clusters.
+    scale = max(MAD_TO_SIGMA * float(np.median(np.abs(excess - med))), 1.0)
+    return np.asarray((excess - med) / scale, dtype=np.float64)
 
 
 def _node_straightness(

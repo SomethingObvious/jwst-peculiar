@@ -241,7 +241,15 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if star is not KEEP and not isinstance(star, bool):
             msg = f"star has to be true or false, not {star!r}"
             raise TypeError(msg)
-        note = str(body["note"] or "") if "note" in body else KEEP
+        raw_note = body.get("note", KEEP)
+        if (
+            raw_note is not KEEP
+            and raw_note is not None
+            and not isinstance(raw_note, str)
+        ):
+            msg = f"note has to be text or null, not {raw_note!r}"
+            raise TypeError(msg)
+        note = "" if raw_note is None else raw_note
         with self.lock:
             stale = self.bundle.stale_reason(key)
             if stale is not None:

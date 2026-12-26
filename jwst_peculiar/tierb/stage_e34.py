@@ -1471,9 +1471,7 @@ def _model_fingerprint(models: Models) -> str:
 
 
 def _ordered_shard_urls(manifest_path: Path, opts: ExtractOptions) -> list[str]:
-    urls: list[str] = list(
-        json.loads(manifest_path.read_text(encoding="utf-8")).get(opts.split, [])
-    )
+    urls: list[str] = list(json.loads(manifest_path.read_bytes()).get(opts.split, []))
     if opts.max_objects <= 0:
         return urls
     # Shards sort by field name, so a capped read in order would drop whole fields.
@@ -1591,7 +1589,7 @@ def _save_autocorr_cache(
 
 
 def _read_shard_digests(manifest_path: Path) -> dict[str, str]:
-    raw = json.loads(manifest_path.read_text(encoding="utf-8")).get("shard_sha256", {})
+    raw = json.loads(manifest_path.read_bytes()).get("shard_sha256", {})
     if not isinstance(raw, dict):
         return {}
     return {Path(str(k)).name: str(v) for k, v in raw.items()}

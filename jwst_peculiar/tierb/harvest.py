@@ -1022,7 +1022,7 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
         RuntimeError: If a full pass over the split yields no readable sample, or if
             any training sample falls inside a blind holdout cone.
     """
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_bytes())
     urls: list[str] = list(manifest.get(split, []))
     if manifest.get("blind") or any(
         "_blind_" in _url_basename(u).lower() for u in urls

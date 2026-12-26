@@ -8,7 +8,7 @@ On 148 COSMOS-Web fields (185,811 stamps), cutting took 2 hours 10 minutes on a 
 
 ## How Well It Works
 
-Each test was scored once against goals that were set before the run, using lists that were labelled blind. On 21 held-out COSMOS-Web observations, the main top 100 had 27 objects worth a look and 5 artefacts. On 17 fresh fields from the DAWN JWST Archive, 23% to 70% of the main list's top 100 (or top 5% on small fields) was worth a look. The compact list recovers most published little red dots, though faint stars still crowd it on cluster fields, leaving 4 to 41 artefacts in its top 100 once the artefact models were added. Four of the 17 fields met every goal. When run on PRIMER-COSMOS and checked only afterwards, the lists placed six published objects in their first 233 entries, ranging from a cool brown dwarf to a pair of colliding ring galaxies. These scored counts predate version 0.20 (which widened the compact list, changed several tests, and replaced the artefact models); each test is recorded in [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md).
+Each test was scored once against goals that were set before the run, using lists that were labelled blind. On 21 held-out COSMOS-Web observations, the main top 100 had 27 objects worth a look (against a goal of 50) and 5 artefacts, so neither COSMOS-Web block met every goal. On 17 fresh fields from the DAWN JWST Archive, 23% to 70% of the main list's top 100 (or top 5% on small fields) was worth a look. The compact list recovers most published little red dots, though faint stars still crowd it on cluster fields, leaving 4 to 41 artefacts in its top 100 once the artefact models were added. Four of the 17 fields met every goal. When run on PRIMER-COSMOS and checked only afterwards, the lists placed six published objects in their first 233 entries, ranging from a cool brown dwarf to a pair of colliding ring galaxies. These scored counts predate version 0.20 (which widened the compact list, changed several tests, and replaced the artefact models), and each test is recorded in [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md).
 
 The label and artefact models are hosted on [Hugging Face](https://huggingface.co/hoyporti/jwst-peculiar-artefacts). `init` writes the artefact models into the config when F115W, F150W, F277W, and F444W are present, and writes the label model when the stamp colours are F277W, F150W, and F115W (if F090W is also present, `init` uses F090W as the blue channel and omits `label_model`). Both download on first use.
 
@@ -18,7 +18,7 @@ The label and artefact models are hosted on [Hugging Face](https://huggingface.c
 pip install git+https://github.com/SomethingObvious/jwst-peculiar
 ```
 
-Python 3.11 or newer is required. On Windows, pip installs CPU-only PyTorch, so if you have an NVIDIA GPU, install the CUDA builds of torch and torchvision from [pytorch.org](https://pytorch.org/get-started/locally/) first. Running `jwst-peculiar check` reports which device will be used.
+Python 3.11 or newer is required. On Windows, pip installs CPU-only PyTorch, so if you have an NVIDIA GPU, install the CUDA builds of torch and torchvision from [pytorch.org](https://pytorch.org/get-started/locally/) first. Running `jwst-peculiar check survey.yaml` reports which device will be used.
 
 ```
 jwst-peculiar init mosaics survey.yaml   # write a config from the mosaic file names
@@ -30,7 +30,7 @@ jwst-peculiar label survey.yaml          # fit the classifier to your verdicts
 
 [Usage](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/usage.md) describes the config and each command.
 
-[Tier B](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/tierb.md) is a separate pipeline for surveys with many bands, such as MINERVA, and it reads up to 24 NIRCam and 9 harvestable MIRI filters (34 registered entries). It has not had a scored test like those in [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md), so none of the numbers above describe it.
+[Tier B](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/tierb.md) is a separate pipeline for surveys with many bands, such as MINERVA, and it reads up to 24 NIRCam and 9 harvestable MIRI filters (34 registered entries, since `f2550wr` aliases `f2550w`). It has not had a scored test like those in [results.md](https://github.com/SomethingObvious/jwst-peculiar/blob/main/docs/results.md), so none of the numbers above describe it.
 
 ## Try It on Public Data
 

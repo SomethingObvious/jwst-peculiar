@@ -41,14 +41,11 @@ class LaptopDeployConfig:
 
 
 def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
-    """Set the Windows WDDM VRAM cap and native PyTorch BF16 and cuDNN SDPA defaults."""
+    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     if not torch.cuda.is_available():
         return "cpu"
-    torch.backends.cuda.enable_flash_sdp(enabled=True)
-    torch.backends.cuda.enable_mem_efficient_sdp(enabled=True)
-    torch.backends.cuda.enable_math_sdp(enabled=True)
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         msg = "CUDA device does not support native BF16 execution."
         raise RuntimeError(msg)
@@ -223,7 +220,7 @@ def _parse_worker_map(items: list[str]) -> dict[str, str]:
     worker_map: dict[str, str] = {}
     for item in items:
         if "=" not in item:
-            msg = f"Invalid --worker spec {item!r}; expected pass_name=module.entry."
+            msg = f"Invalid --worker spec {item!r}, expected pass_name=module.entry."
             raise ValueError(msg)
         key, val = item.split("=", 1)
         worker_map[key.strip()] = val.strip()

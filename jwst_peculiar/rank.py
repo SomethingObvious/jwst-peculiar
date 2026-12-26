@@ -95,8 +95,15 @@ def load(cfg: Config, encoder: str = "nano", *, embedded: bool = True) -> Object
         # A tile with no objects reads back untyped, which would turn every column into
         # Python objects.
         if len(cat):
+            emb = np.load(folder / name) if embedded else np.zeros((len(cat), 0))
+            if len(emb) != len(cat):
+                msg = (
+                    f"{field} has {len(emb)} rows in {name} but {len(cat)} in "
+                    "objects.csv. Run jwst-peculiar embed again."
+                )
+                raise SystemExit(msg)
             cats.append(cat)
-            embs.append(np.load(folder / name) if embedded else np.zeros((len(cat), 0)))
+            embs.append(emb)
     if not cats:
         msg = "No field has any objects."
         raise SystemExit(msg)
@@ -264,7 +271,8 @@ def load_label_model(cfg: Config) -> dict[str, Any] | None:
         if not path.is_file():
             msg = f"The config names a label model at {path}, but there's none."
             raise SystemExit(msg)
-    return dict(np.load(path))
+    with np.load(path) as z:
+        return dict(z)
 
 
 def scores(

@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Any, TypeAlias
 import warnings
@@ -456,9 +457,11 @@ _REPLACE_TRIES = 25
 @contextmanager
 def written(path: Path) -> Generator[Path]:
     """Yield a path beside `path` to write to and move it onto `path` once done."""
-    # The process ID keeps parallel workers from colliding when they write the
-    # same shared file.
-    tmp = path.with_name(f"{path.stem}.part-{os.getpid()}{path.suffix}")
+    # The process and thread IDs keep parallel workers and threads from
+    # colliding when they write the same shared file.
+    tmp = path.with_name(
+        f"{path.stem}.part-{os.getpid()}-{threading.get_ident()}{path.suffix}"
+    )
     try:
         yield tmp
         # Windows can briefly refuse a rename while a reader or scanner holds dst.

@@ -1,6 +1,6 @@
 # Usage
 
-Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs; see [discovery.md](discovery.md) for multi-axis EVT discovery (`discover`) and [tierb.md](tierb.md) for the Tier B multi-engine architecture. Setting `detect: chi2` in the config detects on an inverse-variance multi-band NIRCam chi2 stack, unioned with native-grid detections from any MIRI bands.
+Each step is a `jwst-peculiar` subcommand that accepts `--help`. [results.md](results.md) records how well the pipeline performs. See [discovery.md](discovery.md) for multi-axis EVT discovery (`discover`) and [tierb.md](tierb.md) for the Tier B multi-engine architecture. Setting `detect: chi2` in the config detects on an inverse-variance multi-band NIRCam chi2 stack, unioned with native-grid detections from any MIRI bands.
 
 ## Config
 
@@ -81,7 +81,7 @@ Until a run fits its own classifier, `rank` uses the config's `label_model`, whi
 
 Neither `one_band` nor `pixel` flags a point source that looks like a cold brown dwarf, because a brown dwarf near 400 K shows up in F444W alone. That means S/N 8 in F444W and under 2 sigma in F115W and F150W, with 31% to 41% of its 0.1" flux inside 0.05" and 50% to 80% of its 0.25" flux inside 0.1", where no segment 0.15" to 1.5" away contributes more than 4 times its own 0.1" flux divided by distance squared in arcsec.
 
-With `artefacts:` set, two fine-tuned Zoobot models also drop artefacts that the tests miss. `compact` scores candidates in batches until `-n` survive (or the pool ends), each drawn both as the contact sheets show it and by signal to noise, with each candidate's artefact probability in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with the earlier artefact pair (before version 0.20 widened the compact list and retrained the models; see [results.md](results.md)), 4 to 41 of the top 100 were artefacts, mostly faint stars.
+With `artefacts:` set, two fine-tuned Zoobot models also drop artefacts that the tests miss. `compact` scores candidates in batches until `-n` survive (or the pool ends), each drawn both as the contact sheets show it and by signal to noise, with each candidate's artefact probability in an `artefact` column. `artefacts: hub` downloads the published pair on first use. On the fresh fields run with the earlier artefact pair (before version 0.20 widened the compact list and retrained the models, as recorded in [results.md](results.md)), 4 to 41 of the top 100 were artefacts, mostly faint stars.
 
 ## Settings
 

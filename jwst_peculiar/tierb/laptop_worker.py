@@ -184,8 +184,8 @@ def _field_kernel(rk: dict[str, Floats], sid: str) -> Floats:
     field = sid.rsplit("_", 1)[0].removesuffix("_gold")
     if field not in rk:
         msg = (
-            f"Sky autocorrelation kernel missing for field {field!r}; "
-            "blind manifest must include non-gold shards for every field."
+            f"Sky autocorrelation kernel missing for field {field!r}. "
+            "The blind manifest must include non-gold shards for every field."
         )
         raise ValueError(msg)
     return rk[field]
@@ -220,7 +220,7 @@ def _unet_pass(ctx: _RunCtx) -> None:
     raw = make_guarded_checkerboard_masks()
     masks = (torch.from_numpy(raw[0]).to(ctx.dev), torch.from_numpy(raw[1]).to(ctx.dev))
     blind_path = Path(ctx.spec["blind"])
-    urls: list[str] = list(json.loads(blind_path.read_text(encoding="utf-8"))["train"])
+    urls: list[str] = list(json.loads(blind_path.read_bytes())["train"])
     rk = {
         k: v[0]
         for k, v in e34._measure_manifest_autocorr(
@@ -282,7 +282,7 @@ def ensemble(
 def _load_unet_shards(out: Path, n: int) -> tuple[list[str], npt.NDArray[np.float32]]:
     paths = sorted(out.glob("?????.npz"))
     if not paths:
-        msg = f"No U-Net shard caches found in {out}; run {STEP_RESIDUALS} first."
+        msg = f"No U-Net shard caches found in {out}. Run {STEP_RESIDUALS} first."
         raise ValueError(msg)
     id_parts: list[list[str]] = []
     row_parts: list[npt.NDArray[np.float32]] = []
@@ -428,7 +428,9 @@ def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
     return json.dumps(
         {
             "git_sha": git_sha(),
+            "cache_version": e34.CACHE_VERSION,
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
+            "max_ref": int(ctx.spec.get("max_ref") or 0),
             "strict_blind": bool(ctx.spec.get("strict_blind", False)),
             "ref_disjoint_status": (
                 "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
@@ -492,12 +494,13 @@ def _check_backbones(backbones: list[str], preset: str) -> None:
             meta = read_safetensors_metadata(path)
             unit = meta.get("flux_unit")
             if unit != "nJy":
-                msg = f"{path} has flux_unit={unit!r}; expected 'nJy'."
+                msg = f"{path} has flux_unit={unit!r}, expected 'nJy'."
                 raise RuntimeError(msg)
             got_p = meta.get("preset")
             if got_p and got_p != preset:
                 msg = (
-                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
+                    f"{path} has preset={got_p!r}, but ensemble.json requested "
+                    f"{preset!r}."
                 )
                 raise ValueError(msg)
         elif path.suffix in {".pt", ".pth"}:
@@ -505,7 +508,8 @@ def _check_backbones(backbones: list[str], preset: str) -> None:
             got_p = raw.get("preset") if isinstance(raw, dict) else None
             if got_p and str(got_p) != preset:
                 msg = (
-                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
+                    f"{path} has preset={got_p!r}, but ensemble.json requested "
+                    f"{preset!r}."
                 )
                 raise ValueError(msg)
 
@@ -516,14 +520,19 @@ def _check_unet_units(unets: list[str]) -> None:
         unit = meta.get("flux_unit")
         if unit != "nJy":
             msg = (
-                f"{path} has flux_unit={unit!r}; expected 'nJy'. "
+                f"{path} has flux_unit={unit!r}, expected 'nJy'. "
                 "Retrain Engine 3 in canonical nJy units."
             )
             raise RuntimeError(msg)
         gate = meta.get("c1_gate")
-        if gate is not None and gate != "pass":
+        if gate is None:
+            sys.stderr.write(
+                f"[laptop_worker] {path} records no c1_gate metadata. "
+                "Skipping calibration gate check.\n"
+            )
+        elif gate != "pass":
             msg = (
-                f"{path} has c1_gate={gate!r}; expected 'pass'. "
+                f"{path} has c1_gate={gate!r}, expected 'pass'. "
                 "Refusing U-Net weights with a non-passing c1_gate metadata flag."
             )
             raise RuntimeError(msg)
@@ -545,7 +554,7 @@ def _check_distinct_seeds(paths: list[str], *, kind: str) -> None:
         seed = _checkpoint_seed(Path(p))
         if not seed:
             sys.stderr.write(
-                f"[laptop_worker] {p} records no seed metadata; skipping seed check.\n"
+                f"[laptop_worker] {p} records no seed metadata. Skipping seed check.\n"
             )
         else:
             seeds.append(seed)

@@ -149,9 +149,7 @@ def _iter_tar_spec_records(tar_path: Path) -> list[SpecRecord]:
 
 
 def _shuffled_shard_urls(manifest_path: Path, split: str) -> list[str]:
-    urls: list[str] = list(
-        json.loads(manifest_path.read_text(encoding="utf-8")).get(split, [])
-    )
+    urls: list[str] = list(json.loads(manifest_path.read_bytes()).get(split, []))
     if len(urls) <= 1:
         return urls
     # Shards sort by field name, so a capped read in order would drop whole fields.

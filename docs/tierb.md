@@ -4,43 +4,43 @@
 
 ## Architecture
 
-1. **Radiometric Harmonisation and Zero-Leakage Splits (`jwst_peculiar.tierb.harmonize`)**
-   - 34-entry static optical registry covering 24 NIRCam SW/LW and 9 harvestable MIRI imaging filters (`f2550w` and `f2550wr` share identical optical constants).
-   - ROI-sliced rotated-subcell affine resampling (`resample_affine_area`) with repeated-source-pixel variance multiplicity.
-   - Depth-quartile sky-noise calibration (`calibrate_sky_noise`) and 9x9 empirical drizzle autocorrelation $\hat{R}_k$.
-   - Sanitised FP24+BF16 storage codec (`pack_sanitized_pair` and `unpack_sanitized_pair`); shards store `MJy/sr` and unpack to canonical `nJy` per 0.03-arcsec pixel with recomputed `m_opt[4]` depth.
-   - `SplitManifest` holding out four sky cones from Tier B training (PRIMER-COSMOS, Abell 2744, WHL0137 / Sunrise, and SMACS 0723, all previously examined by Tier A) with 60-arcsec lockout dead zones and 10-arcsec train/val boundary exclusion (`constrained_dedup` is available as a helper for multi-survey catalogues).
+1. **Radiometric Harmonization and Zero-Leakage Splits (`jwst_peculiar.tierb.harmonize`)**
+   - A 34-entry static optical registry covers 24 NIRCam SW/LW and 9 harvestable MIRI imaging filters (`f2550w` and `f2550wr` share identical optical constants).
+   - `resample_affine_area` performs ROI-sliced rotated-subcell affine resampling with repeated-source-pixel variance multiplicity.
+   - `calibrate_sky_noise` computes depth-quartile sky-noise calibration and the 9x9 empirical drizzle autocorrelation $\hat{R}_k$.
+   - `pack_sanitized_pair` and `unpack_sanitized_pair` implement the sanitized FP24+BF16 storage codec. Shards store `MJy/sr` and unpack to canonical `nJy` per 0.03-arcsec pixel with recomputed `m_opt[4]` depth.
+   - `SplitManifest` holds out four sky cones from Tier B training (PRIMER-COSMOS, Abell 2744, WHL0137 / Sunrise, and SMACS 0723, all previously examined by Tier A) with 60-arcsec lockout dead zones and 10-arcsec train/val boundary exclusion (`constrained_dedup` is available as a helper for multi-survey catalogues).
 
 2. **Engine 1: Variable-Band Foundation Backbone (`jwst_peculiar.tierb.backbone`)**
-   - `PackedFilmDofaStem` with a non-overlapping 2x2 stride-2 stem, 2D physical Axial RoPE at a unified 0.24-arcsec cadence (`T = 224` for `vit_l_plus`, `T = 236` for `vit_l_plus_36` and `jwst_vit_1b`), leak-free visible band pooling, and mask-token spatial occlusion.
-   - `JWSTFoundationBackbone` with pre-RMSNorm SwiGLU blocks, QK-RMSNorm, LayerScale, optional gradient checkpointing, an asymmetric `JEPAPredictor`, a masked `PixelReconstructionDecoder`, and a frozen `flux_unit_njy` marker that rejects legacy `MJy/sr` checkpoints.
-   - `FP32MasterEMA` storing serializable FP32 master shadow weights so BF16 EMA updates do not freeze at $\tau = 0.9998$.
-   - `engine1_total_loss` combining JEPA latent prediction, depth-invariant `pseudo_huber_wht_loss`, and LeJEPA trapezoidal `sigreg_loss`.
+   - `PackedFilmDofaStem` pairs a non-overlapping 2x2 stride-2 stem with 2D physical Axial RoPE at a unified 0.24-arcsec cadence (`T = 224` for `vit_l_plus`, `T = 236` for `vit_l_plus_36` and `jwst_vit_1b`), leak-free visible band pooling, and mask-token spatial occlusion.
+   - `JWSTFoundationBackbone` uses pre-RMSNorm SwiGLU blocks, QK-RMSNorm, LayerScale, optional gradient checkpointing, an asymmetric `JEPAPredictor`, a masked `PixelReconstructionDecoder`, and a frozen `flux_unit_njy` marker that rejects legacy `MJy/sr` checkpoints.
+   - `FP32MasterEMA` stores serializable FP32 master shadow weights so BF16 EMA updates do not freeze at $\tau = 0.9998$.
+   - `engine1_total_loss` combines JEPA latent prediction, depth-invariant `pseudo_huber_wht_loss`, and LeJEPA trapezoidal `sigreg_loss`.
 
 3. **Engine 2: Frozen Spectral Readout and Analytical SED Bayes Factors (`jwst_peculiar.tierb.spectral`)**
-   - `OmniSpectraEncoder` with continuous $\log \lambda$-RoPE (`[1, 3000]` frequency bank) over inverse-variance rebinned NIRSpec spectra (up to 512 bins in `stage_e2`).
-   - `FrozenInlineSpectralReadout` using multi-head attentive pooling over detached backbone layers with zero gradient flow into Engine 1.
-   - `nonparametric_nirspec_retrieval` for chunked float32 Top-K cosine retrieval.
-   - `analytical_sed_bayes_factors` computing vectorised BIC/Laplace marginal Bayes factors for LRDs, 500 to 1300 K brown dwarfs, $z > 10$ dropouts, Balmer breaks, `[O III]`, and He II 1640 photometric excess with exact $1/\Delta\lambda$ line-excess KKT fits.
+   - `OmniSpectraEncoder` applies continuous $\log \lambda$-RoPE (`[1, 3000]` frequency bank) over inverse-variance rebinned NIRSpec spectra (up to 512 bins in `stage_e2`).
+   - `FrozenInlineSpectralReadout` uses multi-head attentive pooling over detached backbone layers with zero gradient flow into Engine 1.
+   - `nonparametric_nirspec_retrieval` runs chunked float32 Top-K cosine retrieval.
+   - `analytical_sed_bayes_factors` computes vectorized BIC/Laplace marginal Bayes factors for LRDs, 500 to 1300 K brown dwarfs, $z > 10$ dropouts, Balmer breaks, `[O III]`, and He II 1640 photometric excess with exact $1/\Delta\lambda$ line-excess KKT fits.
 
 4. **Engine 3: Host Subtraction, Heteroscedastic U-Net, and Pre-Whitened 3C Maps (`jwst_peculiar.tierb.residuals`)**
-   - `azimuthal_host_subtract`, an $O(C H W)$ radial-median host estimator with inner-core extrapolation that partly preserves short-wavelength (e.g. F115W) nuclear transients.
-   - `HeteroscedasticResidualUNet`, a 4-stage ConvNeXt-U-Net (`het_35m`, ~21.0M parameters) trained with 2-pixel PSF-guarded checkerboard masking in canonical `nJy`.
-   - `whitened_localization_maps` providing Fourier-domain pre-whitened matched filters for point transients (`s_pt`) and 8-angle Einstein arcs (`s_arc`), Cholesky inter-angle null calibration, Bartlett finite-box Satterthwaite `z_chi2`, and studentised log-linear chromatic excess (`s_chrom`).
+   - `azimuthal_host_subtract` is an $O(C H W)$ radial-median host estimator with inner-core extrapolation that partly preserves short-wavelength (e.g. F115W) nuclear transients.
+   - `HeteroscedasticResidualUNet` is a 4-stage ConvNeXt-U-Net (`het_35m`, ~21.0M parameters) trained with 2-pixel PSF-guarded checkerboard masking in canonical `nJy`.
+   - `whitened_localization_maps` provides Fourier-domain pre-whitened matched filters for point transients (`s_pt`) and 8-angle Einstein arcs (`s_arc`), Cholesky inter-angle null calibration, Bartlett finite-box Satterthwaite `z_chi2`, and studentized log-linear chromatic excess (`s_chrom`).
 
 5. **Engine 4: Artefact Steering, SAE, and Deconfounded Manifold (`jwst_peculiar.tierb.manifold`)**
-   - `BatchTopKSAE` with unit-norm decoder columns, dead-latent AuxK revival, residual-preserving `rho_art`, and sparse top-k steering.
-   - `ConceptPairSurprisal` using sparse-matrix co-occurrence and exact hypergeometric tail filtering for cross-regime rarities.
-   - `DeconfoundedReferenceIndex`, `MidPCResidualModel`, and grouped `NonCircularTensionMLP` (the MIRI morphology-colour tension axis uses matched-beam `F770W`/`F444W` at 0.36 arcsec, since `F770W` is the standard MIRI band across DJA reference fields).
+   - `BatchTopKSAE` trains unit-norm decoder columns with dead-latent AuxK revival, residual-preserving `rho_art`, and sparse top-k steering.
+   - `ConceptPairSurprisal` uses sparse-matrix co-occurrence and exact hypergeometric tail filtering for cross-regime rarities.
+   - `DeconfoundedReferenceIndex`, `MidPCResidualModel`, and grouped `NonCircularTensionMLP` score cross-survey novelty and colour-morphology tension (the MIRI tension axis uses matched-beam `F770W`/`F444W` at 0.36 arcsec, since `F770W` is the standard MIRI band across DJA reference fields).
 
 ## Hosted Colab and Laptop Runners
 
 ### Stage 0 Smoke Gates
 
-Run [tierb_stage0_smoke.ipynb](../colab/tierb/tierb_stage0_smoke.ipynb) or:
+Run [tierb_stage0_smoke.ipynb](../colab/tierb/tierb_stage0_smoke.ipynb) or (gate `0.4` requires a CUDA GPU, and GPUs below 70 GiB VRAM need `--grad-checkpointing`):
 
 ```
-python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 0.2,0.3,0.4,0.5
+python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 0.2,0.3,0.4,0.5 --grad-checkpointing
 ```
 
 ### Stage 0 DJA v7 and Local Mosaic Harvester (CPU High-RAM)
@@ -68,4 +68,17 @@ python -m jwst_peculiar.tierb.cloud stage0 --work-dir /content/tierb_s0 --gates 
 ### Opening Runs in the Viewer and Local Laptop Deployment
 
 - **Viewer:** `python -m jwst_peculiar.tierb.view_run --work-dir <dir> --blind-manifest <blind_manifest> --out <view_dir>`, then `jwst-peculiar view <view_dir>/view.yaml`. It opens `ensemble_scores.npz` and `ensemble_queue.csv` automatically when present, or single-seed `blind_scores.npz` and `blind_discovery_report.json`. Pass `--redshifts <z.csv>` (with `ra`, `dec`, and `z_phot`) to attach photometric redshifts.
-- **Local Laptop Deployment (`jwst_peculiar.tierb.deploy_laptop`):** Isolated three-pass inference (`pass1_backbone`, `pass3_residuals_3c`, `pass4b_manifold_triage`) capping PyTorch VRAM at 6.0 GB on 8 GB RTX 4070-class laptop GPUs. Place `ensemble.json` in `--work-dir` with `backbones` (two distinct BF16 safetensors paths), `unets` (one or more distinct-seed `het_35m` BF16 safetensors paths with `flux_unit=nJy` metadata), local `ref` and `blind` manifest files (rewriting any Colab `file:///content/...` entries to local URIs such as `file:///C:/...` on Windows), and optional `preset`, `max_ref`, and `"strict_blind": true` (aborts if any reference row lies within 60 arcsec of blind sky). Then run `python -m jwst_peculiar.tierb.deploy_laptop --work-dir <work_dir> --n-objects <blind_count>`, using `train_objects` from `harvest --blind` (`--chunk-size 0` runs in one global pass).
+- **Local Laptop Deployment (`jwst_peculiar.tierb.deploy_laptop`):** Isolated three-pass inference (`pass1_backbone`, `pass3_residuals_3c`, `pass4b_manifold_triage`) caps PyTorch VRAM at 6.0 GB on 8 GB RTX 4070-class laptop GPUs. Overlapping reference rows within 60 arcsec of blind sky are dropped by default unless `"strict_blind": true` is set (which aborts instead). Place `ensemble.json` in `--work-dir` using forward slashes on Windows:
+
+```json
+{
+  "preset": "vit_l_plus_36",
+  "backbones": ["C:/jwst/seed0_bf16.safetensors", "C:/jwst/seed1_bf16.safetensors"],
+  "unets": ["C:/jwst/het_35m_s42_bf16.safetensors"],
+  "ref": "C:/jwst/ref_manifest.json",
+  "blind": "C:/jwst/blind_manifest.json",
+  "strict_blind": false
+}
+```
+
+Rewrite any Colab `file:///content/...` entries in the local manifests to `file:///C:/...`, then run `python -m jwst_peculiar.tierb.deploy_laptop --work-dir <work_dir> --n-objects <blind_count>`, using `train_objects` from `harvest --blind` (`--chunk-size 0` runs in one global pass).

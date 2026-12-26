@@ -27,6 +27,7 @@ from jwst_peculiar.tierb.harvest import (
 )
 from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
 from jwst_peculiar.tierb.stage_e34 import (
+    FLAGGED_PREVIEW,
     NUM_CORE_STREAMS,
     SED_BANDS,
     SED_DLAM_UM,
@@ -223,7 +224,12 @@ def _load_band_phot_map(npz_path: Path) -> dict[str, Floats]:
 
 
 def _ensemble_row(
-    n: int, i: int, lane: str, *, ens: dict[str, Any], phot: dict[str, Floats]
+    n: int,
+    i: int,
+    lane: str | None,
+    *,
+    ens: dict[str, Any],
+    phot: dict[str, Floats],
 ) -> dict[str, Any]:
     z_m = ens["z_mean"]
     axes = [
@@ -232,31 +238,36 @@ def _ensemble_row(
         float(z_m[4, i]),
         float(max(z_m[5, i], z_m[6, i])),
     ]
-    return _row_entry(
-        n,
-        {
-            "sample_id": ens["ids"][i],
-            "field": ens["fields"][i],
-            "ra_deg": float(ens["ra"][i]),
-            "dec_deg": float(ens["dec"][i]),
-            "combined": float(ens["comb"][i]),
-            "combined_rank": int(ens["ranks"][i]),
-            "axes": axes,
-            "ax_patch": float(z_m[2, i]),
-            "rho_art": float(ens["rho"][i]),
-            "quarantine": bool(ens["quar"][i]),
-            "lane": lane,
-        },
-        report=ens["report"],
-        phot=phot,
-        lanes=ENSEMBLE_LANES,
-    )
+    rec: dict[str, Any] = {
+        "sample_id": ens["ids"][i],
+        "field": ens["fields"][i],
+        "ra_deg": float(ens["ra"][i]),
+        "dec_deg": float(ens["dec"][i]),
+        "combined": float(ens["comb"][i]),
+        "combined_rank": int(ens["ranks"][i]),
+        "axes": axes,
+        "ax_patch": float(z_m[2, i]),
+        "rho_art": float(ens["rho"][i]),
+        "quarantine": bool(ens["quar"][i]),
+    }
+    if lane is not None:
+        rec["lane"] = lane
+    entry = _row_entry(n, rec, report=ens["report"], phot=phot, lanes=ENSEMBLE_LANES)
+    q_seeds = ens.get("quar_seeds")
+    if q_seeds is not None and bool(q_seeds[:, i].any()) and not bool(ens["quar"][i]):
+        entry["description"] += " One backbone seed flagged this object as an artefact."
+    return entry
 
 
 def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
     q = pd.read_csv(work_dir / "ensemble_queue.csv")
     with np.load(work_dir / "ensemble_scores.npz", allow_pickle=False) as z:
         quar = z["quarantine"].astype(np.bool_)
+        q_seeds = (
+            z["quarantine_seeds"].astype(np.bool_)
+            if "quarantine_seeds" in z.files
+            else None
+        )
         ids = [str(v) for v in z["sample_id"].tolist()]
         ens: dict[str, Any] = {
             "ids": ids,
@@ -267,6 +278,7 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
             "ranks": z["rank"].astype(np.int64),
             "rho": z["rho_art"].astype(np.float64),
             "quar": quar,
+            "quar_seeds": q_seeds,
             "z_mean": z["z"].mean(axis=0).astype(np.float64),
             "report": {
                 "n_blind": len(ids),
@@ -282,13 +294,20 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
             if idx < 0 or idx >= len(ids) or ids[idx] != qid:
                 msg = (
                     f"ensemble_queue.csv row index {idx} ({qid}) does not match "
-                    "ensemble_scores.npz; rerun the ensemble before viewing."
+                    "ensemble_scores.npz. Rerun the ensemble before viewing."
                 )
                 raise SystemExit(msg)
-    pairs = zip(idxs, q["lane"].tolist(), strict=True)
+    seen = set(idxs)
+    flagged = np.flatnonzero(quar)
+    flagged = flagged[np.argsort(ens["ranks"][flagged], kind="stable")]
+    items: list[tuple[int, str | None]] = [
+        (idx, str(lane)) for idx, lane in zip(idxs, q["lane"].tolist(), strict=True)
+    ] + [(int(i), None) for i in flagged.tolist() if int(i) not in seen][
+        :FLAGGED_PREVIEW
+    ]
     return pd.DataFrame([
-        _ensemble_row(n, idx, str(lane), ens=ens, phot=phot)
-        for n, (idx, lane) in enumerate(pairs)
+        _ensemble_row(n, idx, lane, ens=ens, phot=phot)
+        for n, (idx, lane) in enumerate(items)
     ])
 
 
@@ -323,7 +342,7 @@ def _moved_ids(
 def _samples(
     manifest: Path, expected: dict[str, tuple[float, float]], fifo: Path
 ) -> dict[str, Sample]:
-    urls: list[str] = list(json.loads(manifest.read_text(encoding="utf-8"))["train"])
+    urls: list[str] = list(json.loads(manifest.read_bytes())["train"])
     pairs = [(f"{i:04d}.tar", u) for i, u in enumerate(urls)]
     out: dict[str, Sample] = {}
     got_sky: dict[str, tuple[float, float]] = {}
@@ -424,7 +443,7 @@ def _load_verdict_sky(out: Path) -> dict[str, tuple[float, float]]:
     if not path.is_file():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_bytes())
     except (OSError, ValueError) as exc:
         msg = (
             f"Cannot read {path}: {exc}. Move verdicts.csv and {VERDICT_SKY_FILE} "

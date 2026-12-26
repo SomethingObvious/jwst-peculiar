@@ -4906,3 +4906,66 @@ def test_wave_m33_sed_nulls_and_mapping() -> None:
         val_tiles=MappingProxyType({1: False, 2: True}),
     )
     assert splits.tolist() == ["train", "val"]
+
+
+def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
+    """Verify sparse _sed_overdensity floor, cp1252 CSV, BOM manifests, and viewer."""
+    from jwst_peculiar import axes as axes_mod
+    from jwst_peculiar import verdicts as verdicts_mod
+    from jwst_peculiar.tierb import view_run
+
+    # Sparse field (10 isolated objects + 1 tight pair) stays bounded instead of 1e6.
+    xy = np.vstack([
+        np.column_stack([np.arange(10, dtype=float) * 200.0, np.zeros(10)]),
+        np.array([[5000.0, 0.0], [5015.0, 0.0]]),
+    ])
+    z_od = vars(axes_mod)["_sed_overdensity"](xy, np.empty((len(xy), 0)))
+    assert np.isfinite(z_od).all()
+    assert float(np.max(np.abs(z_od))) < 50.0
+
+    # Excel cp1252 verdicts.csv with accented note reads cleanly.
+    v_dir = tmp_path / "run_cp1252"
+    v_dir.mkdir()
+    (v_dir / "verdicts.csv").write_bytes(
+        "key,verdict,star,note,updated\nf:1,interesting,true,calf\xe9,2026-01-01\n".encode(
+            "cp1252"
+        )
+    )
+    rows = verdicts_mod.read_verdicts(v_dir)
+    assert rows["f:1"]["note"] == "calf\u00e9"
+
+    # BOM-prefixed manifest reads cleanly in stage_e34.
+    bom_manifest = tmp_path / "bom.json"
+    bom_manifest.write_bytes(
+        b'\xef\xbb\xbf{"train": ["file:///a.tar"], "shard_sha256": {"a.tar": "aa"}}'
+    )
+    opts = stage_e34.ExtractOptions(work_dir=tmp_path, split="train", max_objects=0)
+    assert vars(stage_e34)["_ordered_shard_urls"](bom_manifest, opts) == [
+        "file:///a.tar"
+    ]
+
+    # Ensemble viewer notes one-seed artefact flags and appends fully quarantined rows.
+    e_dir = tmp_path / "ens_view"
+    e_dir.mkdir()
+    np.savez(
+        e_dir / "ensemble_scores.npz",
+        sample_id=np.array(["s0", "s1", "s2"]),
+        field=np.array(["f1", "f1", "f1"]),
+        ra_deg=np.array([150.0, 150.1, 150.2]),
+        dec_deg=np.array([2.0, 2.0, 2.0]),
+        combined=np.array([9.0, 5.0, 1.0]),
+        rank=np.array([1, 2, 3]),
+        rho_art=np.array([0.4, 0.1, 0.9]),
+        quarantine=np.array([False, False, True]),
+        quarantine_seeds=np.array([[True, False, True], [False, False, True]]),
+        z=np.ones((2, 7, 3), dtype=np.float32),
+    )
+    pd.DataFrame({
+        "index": [0, 1],
+        "lane": ["explore", "exploit"],
+        "sample_id": ["s0", "s1"],
+    }).to_csv(e_dir / "ensemble_queue.csv", index=False)
+    df_ens = vars(view_run)["_ensemble_listing"](e_dir)
+    assert df_ens["id"].tolist() == ["s0", "s1", "s2"]
+    assert "One backbone seed flagged" in str(df_ens.loc[0, "description"])
+    assert bool(df_ens.loc[2, "flagged"]) is True

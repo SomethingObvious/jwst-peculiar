@@ -1025,40 +1025,6 @@ def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
         model, tmp_path / "tiny_bf16.safetensors", preset="tiny"
     )
     assert read_safetensors_metadata(st_path)["preset"] == "tiny"
-    b0, b1, b2, u0 = (
-        tmp_path / f
-        for f in (
-            "s0.safetensors",
-            "s1.safetensors",
-            "s2.safetensors",
-            "u0.safetensors",
-        )
-    )
-    for idx, p in enumerate((b0, b1, b2), start=1):
-        save_file(
-            {"w": torch.full((1,), float(idx))},
-            str(p),
-            metadata={"seed": str(idx), "flux_unit": "nJy"},
-        )
-    save_file(
-        {"w": torch.zeros(1)},
-        str(u0),
-        metadata={"flux_unit": "nJy", "c1_gate": "pass"},
-    )
-    validate = vars(lw_mod)["_validate_spec"]
-    spec3 = {
-        "ref": "r.json",
-        "blind": "b.json",
-        "backbones": [str(b0), str(b1), str(b2)],
-        "unets": [str(u0)],
-        "unet_preset": "het_75m",
-        "tta_views": 8,
-    }
-    validate(spec3)
-    with pytest.raises(ValueError, match="Unknown unet_preset"):
-        validate({**spec3, "unet_preset": "nope"})
-    with pytest.raises(ValueError, match="Unsupported tta_views"):
-        validate({**spec3, "tta_views": 6})
     with pytest.raises(ValueError, match="exported for preset"):
         load_backbone_checkpoint(model, st_path, preset="vit_l_plus_36")
     load_backbone_checkpoint(model, st_path, preset="tiny")
@@ -1072,6 +1038,64 @@ def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
     tbl.writeto(phot_p)
     ra, _ = vars(harvest_mod)["_read_phot_catalog"](phot_p, max_sources=0, seed=0)
     assert ra.tolist() == [10.0, 10.1]
+
+
+def test_wave_m43_multi_seed_and_c1_gate(tmp_path: Path) -> None:
+    bbs = [tmp_path / f"s{i}.safetensors" for i in range(1, 4)]
+    for idx, p in enumerate(bbs, start=1):
+        save_file(
+            {"w": torch.full((1,), float(idx))},
+            str(p),
+            metadata={"seed": str(idx), "flux_unit": "nJy"},
+        )
+    u0, u_nogate = tmp_path / "u0.safetensors", tmp_path / "u_nogate.safetensors"
+    save_file(
+        {"w": torch.zeros(1)}, str(u0), metadata={"flux_unit": "nJy", "c1_gate": "pass"}
+    )
+    save_file({"w": torch.zeros(1)}, str(u_nogate), metadata={"flux_unit": "nJy"})
+    validate = vars(lw_mod)["_validate_spec"]
+    spec3 = {
+        "ref": "r.json",
+        "blind": "b.json",
+        "backbones": [str(p) for p in bbs],
+        "unets": [str(u0)],
+        "unet_preset": "het_75m",
+        "tta_views": 8,
+    }
+    validate(spec3)
+    with pytest.raises(ValueError, match="Unknown unet_preset"):
+        validate({**spec3, "unet_preset": "nope"})
+    with pytest.raises(ValueError, match="Unsupported tta_views"):
+        validate({**spec3, "tta_views": 6})
+    with pytest.raises(RuntimeError, match="c1_gate"):
+        validate({**spec3, "unets": [str(u_nogate)]})
+
+
+def test_wave_m43_paired_band_dropout() -> None:
+    m_opt = torch.tensor(
+        [
+            [0.5, -1.0, 0, 0, 0, 0],
+            [0.5, -1.0, 0, 0, 0, 1],
+            [1.0, -1.0, 0, 0, 0, 0],
+            [1.0, -1.0, 0, 0, 0, 1],
+        ],
+        dtype=torch.float32,
+    )
+    packed = PackedBandInputs(
+        flux_ref=torch.zeros((4, 64, 64)),
+        wht_cal=torch.ones((4, 64, 64)),
+        m_opt=m_opt,
+        batch_idx=torch.zeros(4, dtype=torch.long),
+        stream_id=torch.tensor([1, 2, 1, 2], dtype=torch.long),
+        band_slot=torch.tensor([0, 0, 1, 1], dtype=torch.long),
+        batch_size=1,
+    )
+    drop_fn = vars(cloud_mod)["_apply_band_dropout"]
+    torch.manual_seed(0)
+    for _ in range(10):
+        slots = drop_fn(packed, drop_prob=0.5).band_slot.tolist()
+        assert slots.count(0) in {0, 2}
+        assert slots.count(1) in {0, 2}
 
 
 def test_wave_m4_recon_stream_ema_and_nonfinite_guards(

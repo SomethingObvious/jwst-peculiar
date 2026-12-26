@@ -208,8 +208,10 @@ def _run_unet_shard(
     samples = [r[3] for r in records]
     kern = [_field_kernel(rk, sid) for sid in ids]
     rows: list[list[float]] = []
-    for st in range(0, len(ids), e34.INFER_BATCH_SIZE):
-        cut = slice(st, st + e34.INFER_BATCH_SIZE)
+    # Four het_75m nets reach the 7.04 GB VRAM cap at 32 objects with six bands each.
+    unet_bs = max(1, e34.INFER_BATCH_SIZE // 2)
+    for st in range(0, len(ids), unet_bs):
+        cut = slice(st, st + unet_bs)
         rows.extend(_unet_rows(nets, masks, samples[cut], kernels=kern[cut], dev=dev))
     arr = (
         np.array(rows, dtype=np.float32) if rows else np.empty((0, 5), dtype=np.float32)
@@ -394,7 +396,7 @@ def _write_ensemble_outputs(
     with written(work / "ensemble_scores.npz") as tmp, tmp.open("wb") as fh:
         np.savez_compressed(fh, **payload)
     flags = payload["quarantine_seeds"]
-    quar_all = flags.all(axis=0)
+    quar_all = flags.sum(axis=0) * 2 > len(flags)
     score = np.where(quar_all, -np.inf, payload["combined"])
     z_fused = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[
         list(e34.FUSED_COMPONENTS)
@@ -487,13 +489,15 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
         "ra_deg": blinds[0].ra_deg,
         "dec_deg": blinds[0].dec_deg,
         "combined": combined,
-        "rank": e34._rank_descending(combined, quarantine=flags.all(axis=0)),
+        "rank": e34._rank_descending(
+            combined, quarantine=flags.sum(axis=0) * 2 > len(flags)
+        ),
         "ood": ood,
         "rho_art": rho_seeds.mean(axis=0),
         "rho_art_seeds": rho_seeds,
         "u_unet": unet[:, 4],
         "z": z.astype(np.float32),
-        "quarantine": flags.all(axis=0),
+        "quarantine": flags.sum(axis=0) * 2 > len(flags),
         "quarantine_seeds": flags,
         "ref_overlap_dropped": np.array([s[2] for s in scored], dtype=np.int64),
         "provenance_json": np.array(
@@ -531,15 +535,10 @@ def _check_unet_units(unets: list[str]) -> None:
             )
             raise RuntimeError(msg)
         gate = meta.get("c1_gate")
-        if gate is None:
-            sys.stderr.write(
-                f"[laptop_worker] {path} records no c1_gate metadata. "
-                "Skipping calibration gate check.\n"
-            )
-        elif gate != "pass":
+        if gate != "pass":
             msg = (
                 f"{path} has c1_gate={gate!r}, expected 'pass'. "
-                "Refusing U-Net weights with a non-passing c1_gate metadata flag."
+                "Refusing U-Net weights without a passing c1_gate metadata flag."
             )
             raise RuntimeError(msg)
 

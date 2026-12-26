@@ -931,16 +931,18 @@ def _apply_band_dropout(
     n_valid = packed.flux_ref.shape[0]
     if n_valid <= packed.batch_size or drop_prob <= 0.0:
         return packed
-    keep = torch.rand(n_valid, device=packed.flux_ref.device) >= drop_prob
-    # Always preserve at least one band per object.
-    first_pos = torch.zeros(
-        packed.batch_size, device=packed.flux_ref.device, dtype=torch.long
-    )
-    order = torch.arange(n_valid, device=packed.flux_ref.device)
+    dev = packed.flux_ref.device
+    # LW core and wide records of one filter share a draw so neither leaks the other.
+    key = torch.cat([packed.batch_idx[:, None].float(), packed.m_opt[:, :2].float()], 1)
+    filt = torch.unique(key, dim=0, return_inverse=True)[1]
+    keep = (torch.rand(int(filt.max()) + 1, device=dev) >= drop_prob)[filt]
+    # Always preserve at least one filter (and its wide twin) per object.
+    first_pos = torch.zeros(packed.batch_size, device=dev, dtype=torch.long)
+    order = torch.arange(n_valid, device=dev)
     first_pos.scatter_reduce_(
         0, packed.batch_idx, order, reduce="amin", include_self=False
     )
-    keep[first_pos] = True
+    keep |= filt == filt[first_pos][packed.batch_idx]
     return _slice_packed(packed, keep)
 
 
@@ -1015,13 +1017,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     nbt = student.cfg.num_band_tokens
     sp_mask = _sample_jepa_spatial_mask(packed, device)
-    if band_drop_prob > 0.0 and student.training:
-        s_packed = _apply_band_consistency_dropout(
-            packed,
-            drop_prob=band_drop_prob,
-        )
-    else:
-        s_packed = _apply_band_dropout(packed) if student.training else packed
+    s_packed = _apply_band_dropout(packed) if student.training else packed
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
@@ -1139,11 +1135,11 @@ def _cast_opt_state(opt_sd: dict[str, Any], *, to_bf16: bool) -> dict[str, Any]:
     for k, entry in opt_sd.get("state", {}).items():
         new_state[k] = {
             sk: (
-                sv.to(dtype=dtype)
+                (sv.to("cpu", dtype=dtype) if to_bf16 else sv.to(dtype=dtype))
                 if isinstance(sv, torch.Tensor)
                 and sv.is_floating_point()
                 and sv.ndim > 0
-                else sv
+                else (sv.cpu() if to_bf16 and isinstance(sv, torch.Tensor) else sv)
             )
             for sk, sv in entry.items()
         }
@@ -1158,7 +1154,9 @@ def _make_state_writer(
         opt_sd = state.opt.state_dict()
         if compact:
             student_sd = {
-                k: v.to(dtype=torch.bfloat16) if v.is_floating_point() else v
+                k: v.to("cpu", dtype=torch.bfloat16)
+                if v.is_floating_point()
+                else v.cpu()
                 for k, v in student_sd.items()
             }
             opt_sd = _cast_opt_state(opt_sd, to_bf16=True)
@@ -1186,7 +1184,7 @@ def scheduled_lr(step: int, max_steps: int, base_lr: float) -> float:
     """Compute the stateless linear-warmup and cosine-decay learning rate."""
     if max_steps <= 1:
         return base_lr
-    warmup = min(100, max(1, max_steps // 10))
+    warmup = min(2000, max(1, max_steps // 20))
     if step < warmup:
         return base_lr * (0.1 + 0.9 * float(step + 1) / float(warmup))
     progress = min(1.0, float(step - warmup) / float(max(1, max_steps - warmup)))
@@ -1285,8 +1283,15 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
     student = JWSTFoundationBackbone(cfg).to(device)
     teacher = JWSTFoundationBackbone(cfg).to(device)
     teacher.eval().requires_grad_(requires_grad=False)
+    decay_p = [p for p in student.parameters() if p.requires_grad and p.ndim > 1]
+    no_decay_p = [p for p in student.parameters() if p.requires_grad and p.ndim <= 1]
     opt = torch.optim.AdamW(
-        student.parameters(), lr=lr, weight_decay=0.05, fused=(device.type == "cuda")
+        [
+            {"params": decay_p, "weight_decay": 0.05},
+            {"params": no_decay_p, "weight_decay": 0.0},
+        ],
+        lr=lr,
+        fused=(device.type == "cuda"),
     )
     start_step = 0
     ema_state: dict[str, Any] | None = None
@@ -1313,6 +1318,9 @@ def _init_training_state(  # noqa: PLR0913 Init-weights and seed are keyword-onl
     if ema_state is not None:
         ema.load_state_dict(ema_state)
         ema.to(device)
+    # Share teacher storage with FP32 EMA shadow to save ~3.9 GiB on 1B backbones.
+    for name, param in teacher.named_parameters():
+        param.data = ema.shadow[name]
     ema.copy_to(teacher)
     ramp_ema = (
         start_step == 0 and init_weights is None

@@ -2104,25 +2104,29 @@ def _steer_archives(
     )
 
 
+def _cohort_field_masks(
+    ref_names: list[str], blind_names: list[str]
+) -> tuple[Ints, Ints, Ints, Ints]:
+    """Compute field IDs and same-programme masks, stripping _v6 suffixes."""
+    ref_f = [f.removesuffix("_v6") for f in ref_names]
+    bl_f = [f.removesuffix("_v6") for f in blind_names]
+    ordered = dict.fromkeys(
+        f.split("-", 1)[0] for f in (*sorted(set(bl_f)), *sorted(set(ref_f)))
+    )
+    prog_lut = {p: min(i, 63) for i, p in enumerate(ordered)}
+    return (
+        _field_ids(ref_f),
+        _program_masks(ref_f, prog_lut),
+        _field_ids(bl_f, offset=BLIND_FIELD_OFFSET),
+        _program_masks(bl_f, prog_lut),
+    )
+
+
 def _cohort_ood(
     ref_arch: ExtractedArchive, blind_arch: ExtractedArchive, steer: _SteeredArchives
 ) -> tuple[Floats, int]:
-    # Number survey prefixes jointly (blind first) so up to 64 surveys never collide.
-    ordered = dict.fromkeys(
-        f.split("-", 1)[0]
-        for f in (
-            *sorted(set(blind_arch.field_names)),
-            *sorted(set(ref_arch.field_names)),
-        )
-    )
-    prog_lut = {p: min(i, 63) for i, p in enumerate(ordered)}
-    ref_fids, ref_pm = (
-        _field_ids(ref_arch.field_names),
-        _program_masks(ref_arch.field_names, prog_lut),
-    )
-    bl_fids, bl_pm = (
-        _field_ids(blind_arch.field_names, offset=BLIND_FIELD_OFFSET),
-        _program_masks(blind_arch.field_names, prog_lut),
+    ref_fids, ref_pm, bl_fids, bl_pm = _cohort_field_masks(
+        ref_arch.field_names, blind_arch.field_names
     )
     index = DeconfoundedReferenceIndex(
         steer.z_ref,

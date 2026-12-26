@@ -40,10 +40,28 @@ class LaptopDeployConfig:
     vram_fraction: float = WDDM_VRAM_FRACTION
 
 
-def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
-    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
+def configure_cuda_runtime() -> None:
+    """Enable TF32, BF16 reductions, cuDNN benchmark, and Blackwell/Ada SDPA kernels."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    if hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"):
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        for fn_name in (
+            "enable_cudnn_sdp",
+            "enable_flash_sdp",
+            "enable_mem_efficient_sdp",
+        ):
+            fn = getattr(torch.backends.cuda, fn_name, None)
+            if callable(fn):
+                fn(True)  # noqa: FBT003 PyTorch SDP toggles take a positional bool.
+
+
+def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
+    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
+    configure_cuda_runtime()
     if not torch.cuda.is_available():
         return "cpu"
     if not torch.cuda.is_bf16_supported(including_emulation=False):

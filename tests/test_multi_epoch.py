@@ -187,3 +187,4 @@ def test_vram_fraction_lifts_six_gb_ceiling() -> None:
     assert deploy_laptop.WDDM_VRAM_FRACTION >= 0.85
     assert deploy_laptop.MAX_VRAM_FRACTION >= 0.90
     assert not hasattr(deploy_laptop, "HARD_VRAM_CAP_GB")
+    deploy_laptop.configure_cuda_runtime()

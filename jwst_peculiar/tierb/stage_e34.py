@@ -517,8 +517,16 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
     """Train the Engine 3 2-px guarded checkerboard heteroscedastic U-Net."""
     torch.manual_seed(seed)
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if dev.type == "cuda":
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle with deploy_laptop.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
     model = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset]).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.02)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=3e-4, weight_decay=0.02, fused=(dev.type == "cuda")
+    )
     # Smooth final-step head bias noise so ultra-deep median_z stays centred.
     ema = FP32MasterEMA(model, decay=0.995)
     ckpt = _E3CkptConfig(

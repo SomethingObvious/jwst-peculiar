@@ -1148,8 +1148,11 @@ def _make_state_writer(
 
 def _configure_cuda_tf32(device: torch.device) -> None:
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle with stage_e34.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
 
 
 def scheduled_lr(step: int, max_steps: int, base_lr: float) -> float:

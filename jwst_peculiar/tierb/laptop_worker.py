@@ -111,8 +111,11 @@ def _unet_moments(
         (len(nets), x4.shape[0], *x4.shape[2:]), device=x4.device, dtype=torch.float32
     )
     lv = torch.zeros_like(mu)
+    use_nhwc = x4.device.type == "cuda"
     for score, ctx in zip(*masks, strict=True):
         x_in = x4 * (~ctx).to(dtype=x4.dtype)
+        if use_nhwc:
+            x_in = x_in.contiguous(memory_format=torch.channels_last)
         for m, net in enumerate(nets):
             with bf16_autocast(x4.device):
                 a, s = net(x_in, meta)
@@ -179,7 +182,10 @@ def _load_unets(
     for path in paths:
         net = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset])
         net.load_state_dict(load_file(str(path), device="cpu"), strict=True)
-        nets.append(net.to(dev).eval())
+        net = net.to(dev)
+        if dev.type == "cuda":
+            net = net.to(memory_format=torch.channels_last)
+        nets.append(net.eval())
     return nets
 
 

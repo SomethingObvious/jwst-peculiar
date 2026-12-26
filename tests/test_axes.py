@@ -736,6 +736,12 @@ def test_load_patch_ood_errors_give_remedy(tmp_path: Path) -> None:
     np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([4.0]))
     with pytest.raises(SystemExit, match=r"run_l4\.py"):
         vars(discover)["_load_patch_ood"](cfg, obj_t)
+    # Catch field order mismatch even when per-field counts match.
+    np.save(cfg.out / "fields" / "a" / "patch_ood.npy", np.array([1.0, 2.0]))
+    np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([3.0, 4.0]))
+    reordered = pd.DataFrame({"field": ["b", "b", "a", "a"]})
+    with pytest.raises(SystemExit, match="field order"):
+        vars(discover)["_load_patch_ood"](cfg, reordered)
 
 
 def test_compact_flag_uncovered_uses_compact_bands_only(
@@ -902,6 +908,12 @@ def test_wave_m12_spikes_and_compact_fit(
     assert "PA_V3" in capsys.readouterr().out
     check.report(replace(cfg, roll=(15.0,)))
     assert "PA_V3" not in capsys.readouterr().out
+    # Zero roll is valid, and short non-ref bands must not crash check.report().
+    check.report(replace(cfg, roll=(0.0,)))
+    assert "PA_V3" not in capsys.readouterr().out
+    (tmp_path / "a_f115w.fits").write_bytes(b"")
+    short_problems = check.report(cfg)
+    assert any("cut short or empty" in p for p in short_problems)
 
     rng = np.random.default_rng(5)
     x = np.vstack([rng.normal(0.0, 0.2, (100, 3)), np.array([[20.0, 20.0, 20.0]])])

@@ -241,7 +241,7 @@ def _spike_axes(roll: float | Sequence[float] | None) -> Floats | None:
         return None
     rolls = (
         (float(roll),)
-        if isinstance(roll, int | float)
+        if isinstance(roll, int | float | np.floating | np.integer)
         else tuple(float(r) for r in roll)
     )
     if not rolls:
@@ -293,7 +293,9 @@ def merged(t: pd.DataFrame, bad: Bools) -> Bools:
         keep = pos[~bad[pos]]
         if len(keep) <= 1:
             continue
-        top = keep[int(np.argmax(flux[keep]))]
+        top = keep[int(np.argmax(np.nan_to_num(flux[keep], nan=-np.inf)))]
+        if not np.isfinite(flux[top]) or flux[top] <= 0.0:
+            continue
         inside = np.maximum(abs(x[keep] - x[top]), abs(y[keep] - y[top])) < half[top]
         out[keep[inside & (keep != top)]] = True
     return out
@@ -307,9 +309,11 @@ def faint_piece(t: pd.DataFrame) -> Bools:
     x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
     flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
     for idx in t.groupby("parent").indices.values():
-        top = idx[int(np.argmax(flux[idx]))]
+        top = idx[int(np.argmax(np.nan_to_num(flux[idx], nan=-np.inf)))]
+        if not np.isfinite(flux[top]) or flux[top] <= 0.0:
+            continue
         inside = np.maximum(abs(x[idx] - x[top]), abs(y[idx] - y[top])) < half[top]
-        out[idx[inside & (flux[top] >= FAINTER * flux[idx])]] = True
+        out[idx[inside & (idx != top) & (flux[top] >= FAINTER * flux[idx])]] = True
     return out
 
 
@@ -353,10 +357,15 @@ def flags(
     colour = [bands[b] for b in cfg.colour]
     det = bands[cfg.ref_band()]
     box = StampBoxes(t, colour[1])
-    snr = [
-        t[f"f_{b}_25"].to_numpy(float) / t[f"e_{b}_25"].to_numpy(float)
-        for b in cfg.bands
-    ]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        snr = [
+            np.where(
+                (e := t[f"e_{b}_25"].to_numpy(float)) > 0.0,
+                t[f"f_{b}_25"].to_numpy(float) / e,
+                0.0,
+            )
+            for b in cfg.bands
+        ]
     t["flag_one_band"] = (np.array(snr) >= DETECTED).sum(axis=0) < MIN_BANDS
     st = known_stars(cfg)
     t["flag_target_star"] = _nearest(st, t) < SELF_R

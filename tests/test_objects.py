@@ -18,7 +18,6 @@ from urllib.parse import quote, unquote
 import warnings
 
 from astropy.io import fits
-from astropy.utils.exceptions import AstropyUserWarning
 from astropy.wcs import WCS
 import numpy as np
 import pandas as pd
@@ -1025,8 +1024,7 @@ def test_check_spots_a_mosaic_whose_download_stopped_early(tmp_path: Path) -> No
         pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
         device="cpu",
     )
-    with pytest.warns(AstropyUserWarning, match="truncated"):
-        said = [p for p in report(cfg) if "stopped early" in p]
+    said = [p for p in report(cfg) if "stopped early" in p]
     assert said == [
         f"{short} is cut short or empty, so its download probably stopped early"
     ]

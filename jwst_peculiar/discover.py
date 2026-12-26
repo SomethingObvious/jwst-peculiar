@@ -59,6 +59,7 @@ MIN_SED_BANDS = 2
 MIN_SIZE_ARCSEC = 1e-4
 AXIS_MIN_SPREAD = 1e-12
 DISAGREE_BAD_CUT = 0.25
+DISAGREE_BAD_FALLBACK = 0.5
 GRAPH_EXEMPT = ("merged", "piece", "outshone")
 OUT_NAME = "discover.csv"
 
@@ -134,11 +135,14 @@ def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
     if missing:
         msg = f"Missing patch_ood.npy for field(s): {', '.join(missing[:3])}. {remedy}"
         raise SystemExit(msg)
-    counts: dict[str, int] = (
-        {str(k): int(v) for k, v in t["field"].value_counts().items()}
-        if "field" in t
-        else {}
-    )
+    if "field" not in t:
+        msg = (
+            f"Catalogue is missing a field column for patch_ood.npy alignment. {remedy}"
+        )
+        raise SystemExit(msg)
+    counts: dict[str, int] = {
+        str(k): int(v) for k, v in t["field"].astype(str).value_counts().items()
+    }
     parts: list[Floats] = []
     for field, p in zip(fields, paths, strict=True):
         arr = np.asarray(np.load(p), dtype=float).ravel()
@@ -150,6 +154,13 @@ def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
             )
             raise SystemExit(msg)
         parts.append(arr)
+    expected_fields = np.repeat(fields, [len(a) for a in parts])
+    actual_fields = t["field"].astype(str).to_numpy()
+    if len(actual_fields) != len(expected_fields) or not np.array_equal(
+        actual_fields, expected_fields
+    ):
+        msg = f"patch_ood.npy field order does not match catalogue rows. {remedy}"
+        raise SystemExit(msg)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=float)
 
 
@@ -261,7 +272,11 @@ def _build_queue(
 ) -> pd.DataFrame:
     if not cand:
         return queue_frame([])
-    emb_c = obj.e[cand] if obj.e.shape[1] > 0 else np.eye(len(cand), dtype=float)
+    emb_c = (
+        obj.e[cand]
+        if obj.e.shape[1] > 0
+        else np.zeros((len(cand), 1), dtype=np.float32)
+    )
     explore_s = max_surprise[cand]
     if model is None or obj.e.shape[1] == 0:
         empty = np.full(len(cand), -np.inf, dtype=float)
@@ -273,7 +288,7 @@ def _build_queue(
     ord_prob = p_ord if has_ord else np.maximum(0.0, 1.0 - pw - p_bad)
     clean = p_bad < DISAGREE_BAD_CUT
     if not clean.any():
-        clean = p_bad < 0.5  # noqa: PLR2004 fallback when model is near-uniform
+        clean = p_bad < DISAGREE_BAD_FALLBACK
     disagree = np.where(clean, explore_s * ord_prob, -np.inf)
     return split_budget_queue(
         explore_s,
@@ -322,6 +337,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(cfg: Config, argv: list[str]) -> int:
     """Compute multi-axis EVT anomaly scores and write the diverse `discover.csv`."""
     a = _parser().parse_args(argv)
+    if a.n < 1 or a.k < 1 or a.cohort < 1:
+        msg = (
+            f"-n, --k, and --cohort must be positive, got {a.n}, {a.k}, and {a.cohort}."
+        )
+        raise SystemExit(msg)
     obj = load(cfg, encoder=a.encoder)
     raw_axes = build_axes(cfg, obj, cohort=a.cohort, k=a.k)
     if not raw_axes:

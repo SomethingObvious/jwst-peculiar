@@ -15,6 +15,7 @@ _NDIM_4D = 4
 _CHANNEL_LAST_LIMIT = 4
 _MIN_MUSC_OBJECTS = 2
 _PEAK_SIGMA_OFFSET = 2.0
+MAX_BANK_PATCHES = 65_536
 
 
 def _to_luminance(images: npt.NDArray[np.generic]) -> npt.NDArray[np.float64]:
@@ -82,25 +83,31 @@ def source_patch_mask(
 
 def _unit_tokens(
     tokens: npt.NDArray[np.floating[Any]],
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
-    arr = np.asarray(tokens, dtype=np.float64)
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
+    arr = np.asarray(tokens, dtype=np.float32)
     norms = np.linalg.norm(arr, axis=-1, keepdims=True)
     nonzero = (norms[..., 0] > 0.0) & np.isfinite(norms[..., 0])
-    safe = np.where(norms > 0.0, norms, 1.0)
-    return np.where(nonzero[..., None], arr / safe, 0.0), nonzero
+    safe = np.where(norms > 0.0, norms, np.float32(1.0))
+    unit = np.where(nonzero[..., None], arr / safe, np.float32(0.0))
+    return np.asarray(unit, dtype=np.float32), nonzero
 
 
 def _score_one_image(
-    query: npt.NDArray[np.float64],
-    ref: npt.NDArray[np.float64],
+    bank: npt.NDArray[np.float32],
+    own: tuple[int, int],
     *,
     k: int,
     top_q: int,
-) -> tuple[float, npt.NDArray[np.float64]]:
-    # Dense matmul is exact here. Chunk or index past ~50k patches.
-    dist = 1.0 - np.clip(query @ ref.T, -1.0, 1.0)
-    k_eff = min(k, dist.shape[1])
-    p_scores = np.partition(dist, k_eff - 1, axis=1)[:, :k_eff].mean(axis=1)
+) -> tuple[float, npt.NDArray[np.float32]]:
+    start, stop = own
+    sim = np.clip(bank[start:stop] @ bank.T, np.float32(-1.0), np.float32(1.0))
+    dist = np.asarray(np.float32(1.0) - sim, dtype=np.float32)
+    dist[:, start:stop] = np.inf
+    k_eff = min(k, len(bank) - (stop - start))
+    p_scores = np.asarray(
+        np.partition(dist, k_eff - 1, axis=1)[:, :k_eff].mean(axis=1),
+        dtype=np.float32,
+    )
     q_eff = min(top_q, len(p_scores))
     top_vals = np.partition(p_scores, len(p_scores) - q_eff)[-q_eff:]
     return float(top_vals.mean()), p_scores
@@ -139,15 +146,21 @@ def musc_patch_scores(
         raise ValueError(msg)
     unit, nonzero = _unit_tokens(tokens)
     active = _active_mask(nonzero, masks)
-    owner = np.repeat(np.arange(n_obj), n_patches)[active.ravel()]
     bank = unit[active]
+    if len(bank) > MAX_BANK_PATCHES:
+        msg = (
+            f"Active patch bank has {len(bank)} patches, exceeding "
+            f"{MAX_BANK_PATCHES}. Score in smaller cohorts."
+        )
+        raise ValueError(msg)
+    offsets = np.cumsum(active.sum(axis=1), dtype=np.intp)
     image_scores = np.zeros(n_obj, dtype=np.float32)
     patch_scores = np.zeros((n_obj, n_patches), dtype=np.float32)
     for i in range(n_obj):
-        q_idx = np.flatnonzero(active[i])
-        if len(q_idx) == 0 or not np.any(owner != i):
+        own = (int(offsets[i - 1]) if i else 0, int(offsets[i]))
+        if own[0] == own[1] or own[1] - own[0] == len(bank):
             continue
-        image_scores[i], patch_scores[i, q_idx] = _score_one_image(
-            unit[i, q_idx], bank[owner != i], k=k, top_q=top_q
+        image_scores[i], patch_scores[i, np.flatnonzero(active[i])] = _score_one_image(
+            bank, own, k=k, top_q=top_q
         )
     return image_scores, patch_scores

@@ -66,6 +66,11 @@ def _units(cfg: Config, name: str) -> None:
 
 
 def _short(path: Path, hdu: int | str) -> bool:
+    if path.stat().st_size == 0:
+        return True
+    # A gzipped file is smaller than its data, and cut finds one that is broken.
+    if path.name.lower().endswith(".gz"):
+        return False
     # A download that stopped early leaves a file shorter than its header says, or
     # no header at all, and astropy's own warning would only repeat this.
     try:
@@ -79,8 +84,7 @@ def _short(path: Path, hdu: int | str) -> bool:
     except OSError:
         return True
     end = 0 if info is None else info["datLoc"] + info["datSpan"]
-    # A gzipped file is smaller than its data, and cut finds one that is broken.
-    return not path.name.lower().endswith(".gz") and path.stat().st_size < end
+    return path.stat().st_size < end
 
 
 def _local_files(cfg: Config) -> list[str]:
@@ -109,22 +113,26 @@ def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
     said = f"biggest field {biggest}, {px / 1e6:.0f} Mpx"
     print(f"{said}, cut needs about {px * BYTES_PER_PIXEL / 1e9:.1f} GB")
     problems = _fits_memory(cfg, biggest, px * BYTES_PER_PIXEL)
-    _units(cfg, biggest)
-    if cfg.gaia is not False and not cfg.roll:
-        mosaics = sorted({split_tile(n)[0] for n in have})
-        no_roll = [
-            n
-            for n in mosaics
-            if "PA_V3" not in fits.getheader(cfg.band_path(n, cfg.ref_band()), cfg.hdu)
-        ]
-        if no_roll:
-            shown = ", ".join(no_roll[:5])
-            extra = f" (+{len(no_roll) - 5} more)" if len(no_roll) > 5 else ""  # noqa: PLR2004 preview cap
-            print(
-                f"note: {shown}{extra} lack PA_V3 and no roll: is set, so Gaia "
-                "spike masking is off (halos stay masked; set roll: [angle, ...] "
-                "and re-cut with --redo to mask spikes)"
-            )
+    try:
+        _units(cfg, biggest)
+        if cfg.gaia is not False and not cfg.roll:
+            mosaics = sorted({split_tile(n)[0] for n in have})
+            no_roll = [
+                n
+                for n in mosaics
+                if "PA_V3"
+                not in fits.getheader(cfg.band_path(n, cfg.ref_band()), cfg.hdu)
+            ]
+            if no_roll:
+                shown = ", ".join(no_roll[:5])
+                extra = f" (+{len(no_roll) - 5} more)" if len(no_roll) > 5 else ""  # noqa: PLR2004 preview cap
+                print(
+                    f"note: {shown}{extra} lack PA_V3 and no roll: is set, so Gaia "
+                    "spike masking is off (halos stay masked; set roll: [angle, ...] "
+                    "and re-cut with --redo to mask spikes)"
+                )
+    except (OSError, KeyError, IndexError) as err:
+        problems.append(f"couldn't read the mosaics' headers ({err}).")
     need = sum(sizes.values()) * DISK_PER_PIXEL / 1e9
     try:
         cfg.out.mkdir(parents=True, exist_ok=True)
@@ -151,12 +159,17 @@ def report(cfg: Config) -> list[str]:
     if len(missing) > SHOWN:
         problems.append(f"and {len(missing) - SHOWN} more missing mosaics")
     gone = {p.as_posix() for p in missing}
-    problems += [
-        f"{p} is cut short or empty, so its download probably stopped early"
+    short = [
+        p
         for n in cfg.mosaics()
         for p in (cfg.band_path(n, b) for b in cfg.bands)
         if p.as_posix() not in gone and _short(p, cfg.hdu)
     ]
+    problems += [
+        f"{p} is cut short or empty, so its download probably stopped early"
+        for p in short
+    ]
+    gone |= {p.as_posix() for p in short}
     problems += _memory(cfg, names, gone)
     problems += _local_files(cfg)
     try:

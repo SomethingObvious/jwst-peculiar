@@ -4619,7 +4619,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 17
+    assert stage_e34.CACHE_VERSION == 18
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -4959,3 +4959,36 @@ def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
     assert df_ens["id"].tolist() == ["s0", "s1", "s2"]
     assert "One backbone seed flagged" in str(df_ens.loc[0, "description"])
     assert bool(df_ens.loc[2, "flagged"]) is True
+
+
+def test_wave_m35_het_host_centering() -> None:
+    """Verify _center_het_host removes a constant outer-sky DC bias on host maps."""
+    rng = np.random.default_rng(35)
+    flux = rng.normal(0.0, 1.0, size=(2, 64, 64)).astype(np.float32)
+    host_exact = flux.copy()
+    host_biased = host_exact - 0.5
+    var_epi = np.zeros_like(flux)
+    sample = {
+        "flux": torch.from_numpy(flux),
+        "wht": torch.ones((2, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0, 1], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [
+                [0.0, 0.0, math.log(2.0), 0.0, 0.0, 0.0],
+                [0.0, 0.0, math.log(2.5), 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+        ),
+    }
+    s_exact = vars(stage_e34)["_quick_e3c_max_scores"](
+        sample, host=(host_exact, var_epi)
+    )
+    s_biased = vars(stage_e34)["_quick_e3c_max_scores"](
+        sample, host=(host_biased, var_epi)
+    )
+    assert np.allclose(s_biased, s_exact, atol=1e-4)
+    # Heavily masked sky (< HET_SKY_MIN_PIX valid outer pixels) leaves host unchanged.
+    wht_sparse = np.zeros_like(flux)
+    wht_sparse[:, 24:40, 24:40] = 1.0
+    centered_sparse = vars(stage_e34)["_center_het_host"](flux, host_biased, wht_sparse)
+    assert np.allclose(centered_sparse, host_biased)

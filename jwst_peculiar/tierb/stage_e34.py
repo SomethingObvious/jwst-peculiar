@@ -140,7 +140,7 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 17
+CACHE_VERSION = 18
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -177,6 +177,8 @@ E3C_FWHM_MIN_PX = 1.0
 E3C_FWHM_MAX_PX = 12.0
 STAMP_PX = 64
 SKY_RADIUS_PX = 22.0
+# Require 256 outer-sky pixels so median DC estimation stays below 0.08 sigma SE.
+HET_SKY_MIN_PIX = 256
 # Beyond 0.45 arcsec, a compact peak usually belongs to a catalogued neighbour.
 E3C_TARGET_RADIUS_PX = 15.0
 # Inside 6 px, azimuthal subtraction over-subtracts centred wide-PSF stars.
@@ -1080,6 +1082,17 @@ def _scale_wht_by_alpha(
     return np.asarray(wht / np.maximum(scale, 1e-3) ** 2, dtype=wht.dtype)
 
 
+def _center_het_host(flux: AnyFloats, host: AnyFloats, wht: AnyFloats) -> Floats:
+    """Remove per-band outer-sky DC bias between the U-Net host and flux."""
+    out = np.asarray(host, dtype=np.float64).copy()
+    sky = _radius_grid(out.shape[-1]) > SKY_RADIUS_PX
+    for i in range(len(out)):
+        ok = sky & (wht[i] > 0.0) & np.isfinite(flux[i]) & np.isfinite(out[i])
+        if int(np.sum(ok)) >= HET_SKY_MIN_PIX:
+            out[i] += float(np.median(flux[i, ok] - out[i, ok]))
+    return out
+
+
 def _quick_e3c_max_scores(
     sample: dict[str, torch.Tensor],
     autocorr_9x9: Floats | None = None,
@@ -1117,7 +1130,9 @@ def _quick_e3c_max_scores(
     fwhm = _core_effective_fwhm_px(sample, sel)
     maps = whitened_localization_maps(
         flux,
-        azimuthal_host_subtract(flux, wht) if host is None else host[0],
+        azimuthal_host_subtract(flux, wht)
+        if host is None
+        else _center_het_host(flux, host[0], wht),
         wht,
         ctx=LocalizationContext(
             autocorr_9x9=rk,

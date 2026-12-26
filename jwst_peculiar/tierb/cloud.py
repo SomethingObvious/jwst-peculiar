@@ -950,39 +950,6 @@ def _apply_band_dropout(
     return _slice_packed(packed, keep)
 
 
-_MIN_BANDS_FOR_DROP = 4
-
-
-def _apply_band_consistency_dropout(
-    packed: PackedBandInputs,
-    *,
-    drop_prob: float,
-) -> PackedBandInputs:
-    """Drop 1-2 bands per eligible sample, never below 3 valid bands."""
-    if drop_prob <= 0.0:
-        return packed
-    dev = packed.flux_ref.device
-    n = packed.flux_ref.shape[0]
-    counts = torch.zeros(packed.batch_size, device=dev, dtype=torch.long)
-    counts.scatter_add_(
-        0,
-        packed.batch_idx,
-        torch.ones(n, device=dev, dtype=torch.long),
-    )
-    coin = torch.rand(packed.batch_size, device=dev)
-    keep = torch.ones(n, device=dev, dtype=torch.bool)
-    for b in range(packed.batch_size):
-        bc = int(counts[b].item())
-        if bc < _MIN_BANDS_FOR_DROP or float(coin[b]) >= drop_prob:
-            continue
-        max_drop = min(2, bc - 3)
-        n_drop = int(torch.randint(1, max_drop + 1, ()).item())
-        idx = torch.nonzero(packed.batch_idx == b, as_tuple=False).flatten()
-        perm = torch.randperm(len(idx), device=dev)[:n_drop]
-        keep[idx[perm]] = False
-    return _slice_packed(packed, keep)
-
-
 def _dense_patch_health(
     t_tok: torch.Tensor,
     pad_valid: torch.Tensor,

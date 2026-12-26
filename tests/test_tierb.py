@@ -1521,20 +1521,6 @@ def test_band_drop_consistency_training(tmp_path: Path) -> None:
         ),
     )
     assert math.isfinite(float(tr["last_loss"]))
-    dropout_fn = vars(cloud_mod)["_apply_band_consistency_dropout"]
-    floor_packed = _packed_inputs(
-        [0, 0, 0, 0, 1, 1, 1], [0] * 7, list(range(7)), m_opt=torch.randn(7, 6)
-    )
-    for _ in range(50):
-        result = dropout_fn(floor_packed, drop_prob=1.0)
-        counts = torch.zeros(2, dtype=torch.long)
-        counts.scatter_add_(
-            0,
-            result.batch_idx,
-            torch.ones_like(result.batch_idx),
-        )
-        assert int(counts[0]) >= 3
-        assert int(counts[1]) == 3
 
 
 def _write_tar_shards(

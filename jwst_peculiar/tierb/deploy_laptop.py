@@ -17,8 +17,8 @@ import torch
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
-WDDM_VRAM_FRACTION = 0.75
-HARD_VRAM_CAP_GB = 6.0
+WDDM_VRAM_FRACTION = 0.88
+MAX_VRAM_FRACTION = 0.92
 MIN_VRAM_FRACTION = 0.1
 BYTES_PER_GIB = float(1024**3)
 DEFAULT_ALLOC_CONF = "max_split_size_mb:128"
@@ -49,9 +49,7 @@ def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         msg = "CUDA device does not support native BF16 execution."
         raise RuntimeError(msg)
-    total_gb = float(torch.cuda.get_device_properties(0).total_memory) / BYTES_PER_GIB
-    cap_frac = min(WDDM_VRAM_FRACTION, HARD_VRAM_CAP_GB / max(total_gb, 1e-6))
-    frac = min(max(float(vram_fraction), MIN_VRAM_FRACTION), cap_frac)
+    frac = min(max(float(vram_fraction), MIN_VRAM_FRACTION), MAX_VRAM_FRACTION)
     torch.cuda.set_per_process_memory_fraction(frac, device=0)
     return "cuda:0"
 

@@ -125,7 +125,7 @@ def _sed_vshape(
     bb = [i for i in nircam if not is_medium_band(names[i])]
     use = bb if len(bb) >= MIN_VSHAPE_BANDS else nircam
     if len(use) < MIN_VSHAPE_BANDS:
-        return np.zeros(len(flux), float)
+        return np.full(len(flux), np.nan, float)
     f_sub, e_sub = flux[:, use], err[:, use]
     # Require >= 3-sigma detections so faint power laws do not invent flat blue slopes.
     valid = (
@@ -140,7 +140,7 @@ def _sed_vshape(
     diff = _log_slope(log_w[s_hi], log_f[:, s_hi], valid[:, s_hi]) - _log_slope(
         log_w[s_lo], log_f[:, s_lo], valid[:, s_lo]
     )
-    return np.asarray(np.where(np.isfinite(diff), diff, 0.0), float)
+    return np.asarray(diff, float)
 
 
 def _bracket_excess(
@@ -200,7 +200,11 @@ def sed_invariants(table: pd.DataFrame, bands: tuple[str, ...]) -> pd.DataFrame:
     if not present:
         zeros = np.zeros(len(table), float)
         return pd.DataFrame(
-            {"sed_step_snr": zeros, "sed_vshape": zeros, "sed_mb_excess": zeros},
+            {
+                "sed_step_snr": zeros,
+                "sed_vshape": np.full(len(table), np.nan, float),
+                "sed_mb_excess": zeros,
+            },
             index=table.index,
         )
     names = tuple(p[0] for p in present)
@@ -617,8 +621,9 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
         else np.arange(n, dtype=np.intp)
     )
     excess = np.zeros(n, float)
-    raw_near: Any = cKDTree(xy).query_ball_point(xy, OVERDENSITY_MAX_ARCSEC)
-    for i, near in enumerate(raw_near):
+    tree: Any = cKDTree(xy)
+    for i in range(n):
+        near: Any = tree.query_ball_point(xy[i], OVERDENSITY_MAX_ARCSEC)
         if len(near) <= 1:
             continue
         nb = np.asarray(near, dtype=np.intp)
@@ -631,8 +636,10 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
                 else _overdensity_excess(colours, i, nb, bg_idx=bg_idx)
             )
     med = float(np.median(excess))
-    mad = max(MAD_TO_SIGMA * float(np.median(np.abs(excess - med))), 1e-6)
-    return np.asarray((excess - med) / mad, dtype=np.float64)
+    # Sparse or edge tiles can leave over half the rows at zero (MAD = 0), so
+    # floor the scale at 1.0 instead of 1e-6 so dense clusters do not skew MAD.
+    scale = max(MAD_TO_SIGMA * float(np.median(np.abs(excess - med))), 1.0)
+    return np.asarray((excess - med) / scale, dtype=np.float64)
 
 
 def _node_straightness(
@@ -808,7 +815,7 @@ def _dedup_cross_field(
 
 
 def graph_anomalies(table: pd.DataFrame, bands: tuple[str, ...]) -> pd.DataFrame:
-    """Compute lens, SED overdensity, knot-chain and pair-bridge graph scores."""
+    """Compute lens, SED overdensity, knot-chain, and pair-bridge graph scores."""
     if table.empty:
         zeros = np.zeros(0, float)
         return pd.DataFrame(

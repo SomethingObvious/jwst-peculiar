@@ -31,7 +31,7 @@ dependencies = [
   "pandas",
   "PyYAML",
   "pyvo",  # queries Gaia over TAP for bright stars in each field
-  "photutils>=3,<4",  # detects and measures sources; 3.0 added n_levels and 4.0 removes progress_bar
+  "photutils>=3,<4",  # detects and measures sources. 3.0 added n_levels and 4.0 removes progress_bar
   "scikit-image",  # needed for deblending by photutils versions before 3.1 on Python 3.11
   "requests",
   "scikit-learn",
@@ -178,14 +178,8 @@ reportUnknownVariableType = false
 extend-ignore-re = ["\\b[0-9a-f]{7}\\b"]
 
 [tool.typos.default.extend-words]
-# FITS weight extension and suffix, row index, NASA/IPAC Extragalactic Database,
-# Canadian spelling, PNG fragments, 255ths, and the EAZY photometric redshift code.
+# FITS weight extension and suffix, row index, and NASA/IPAC Extragalactic Database.
 WHT = "WHT"
 wht = "wht"
 iy = "iy"
 NED = "NED"
-uncatalogued = "uncatalogued"
-Uncatalogued = "Uncatalogued"
-PN = "PN"
-ths = "ths"
-EAZY = "EAZY"

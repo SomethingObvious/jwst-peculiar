@@ -41,14 +41,11 @@ class LaptopDeployConfig:
 
 
 def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
-    """Set the Windows WDDM VRAM cap and native PyTorch BF16 and cuDNN SDPA defaults."""
+    """Set the Windows WDDM VRAM cap and check native PyTorch BF16 support."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     if not torch.cuda.is_available():
         return "cpu"
-    torch.backends.cuda.enable_flash_sdp(enabled=True)
-    torch.backends.cuda.enable_mem_efficient_sdp(enabled=True)
-    torch.backends.cuda.enable_math_sdp(enabled=True)
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         msg = "CUDA device does not support native BF16 execution."
         raise RuntimeError(msg)
@@ -106,17 +103,10 @@ def pending_chunks(
     return out
 
 
-def run_isolated_pass(
-    module_entry: str,
-    args: list[str],
-    *,
-    env_extra: dict[str, str] | None = None,
-) -> int:
+def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     """Execute one deployment pass in an isolated child process to reset WDDM VRAM."""
     env = os.environ.copy()
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_ALLOC_CONF)
-    if env_extra:
-        env.update(env_extra)
     cmd = [sys.executable, "-m", module_entry, *args]
     res = subprocess.run(cmd, env=env, check=False)  # noqa: S603 Command runs the local interpreter.
     return int(res.returncode)
@@ -192,8 +182,6 @@ def run_pipeline(cfg: LaptopDeployConfig, worker_map: dict[str, str]) -> dict[st
                     str(cfg.work_dir),
                     "--pass-name",
                     pass_name,
-                    "--chunk-idx",
-                    str(chunk_idx),
                     "--start-row",
                     str(start_row),
                     "--end-row",
@@ -223,7 +211,7 @@ def _parse_worker_map(items: list[str]) -> dict[str, str]:
     worker_map: dict[str, str] = {}
     for item in items:
         if "=" not in item:
-            msg = f"Invalid --worker spec {item!r}; expected pass_name=module.entry."
+            msg = f"Invalid --worker spec {item!r}, expected pass_name=module.entry."
             raise ValueError(msg)
         key, val = item.split("=", 1)
         worker_map[key.strip()] = val.strip()

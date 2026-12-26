@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 import hashlib
 import json
@@ -29,7 +29,12 @@ from photutils.segmentation import SourceCatalog, deblend_sources, detect_source
 from PIL import Image
 import pyvo
 import requests
-from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from scipy.ndimage import (
+    affine_transform,
+    gaussian_filter,
+    map_coordinates,
+    maximum_filter,
+)
 from scipy.ndimage import maximum as ndimage_max
 from scipy.spatial import cKDTree
 from typing_extensions import override
@@ -48,6 +53,7 @@ from jwst_peculiar.config import (
     is_miri,
     memory_size,
     sky_wcs,
+    sort_bands,
     split_tile,
     to_mjy_sr,
     written,
@@ -303,29 +309,45 @@ def _same_grid(a: Band, b: Band) -> bool:
     )
 
 
-def _align_to_ref(
-    band: Band, ref: Band
-) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-    if _same_grid(band, ref):
-        return band.data, band.rms
+def _grid_affine(band: Band, ref: Band) -> tuple[Floats, Floats]:
     ny, nx = ref.data.shape
     corners = ref.wcs.pixel_to_world([0, nx - 1, 0], [0, 0, ny - 1])
     cx, cy = (np.asarray(v, float) for v in band.wcs.world_to_pixel(corners))
-    gy, gx = np.mgrid[:ny, :nx]
-    coords = [
-        cy[0]
-        + (gx / max(nx - 1, 1)) * (cy[1] - cy[0])
-        + (gy / max(ny - 1, 1)) * (cy[2] - cy[0]),
-        cx[0]
-        + (gx / max(nx - 1, 1)) * (cx[1] - cx[0])
-        + (gy / max(ny - 1, 1)) * (cx[2] - cx[0]),
-    ]
-    data = map_coordinates(band.data, coords, order=1, cval=np.nan)
-    rms = map_coordinates(band.rms, coords, order=1, cval=np.nan)
-    return np.asarray(data, np.float32), np.asarray(rms, np.float32)
+    dx, dy = float(max(nx - 1, 1)), float(max(ny - 1, 1))
+    matrix = np.array(
+        [
+            [(cy[2] - cy[0]) / dy, (cy[1] - cy[0]) / dx],
+            [(cx[2] - cx[0]) / dy, (cx[1] - cx[0]) / dx],
+        ],
+        dtype=np.float64,
+    )
+    return matrix, np.array([cy[0], cx[0]], dtype=np.float64)
 
 
-def _chi2_rms(chi: Floats, off: Bools) -> npt.NDArray[np.float32]:
+def _align_to_ref(
+    band: Band, ref: Band, *, need_rms: bool = True
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    if _same_grid(band, ref):
+        return band.data, band.rms
+    matrix, offset = _grid_affine(band, ref)
+    data = affine_transform(
+        band.data,
+        matrix,
+        offset=offset,
+        output_shape=ref.data.shape,
+        order=1,
+        mode="constant",
+        cval=np.nan,
+    )
+    # Recompute RMS after resampling so finer-grid bands (e.g. 20 mas onto 40 mas)
+    # do not keep their higher native pixel noise and lose S/N in the chi2 stack.
+    rms = _chi2_rms(data, np.isnan(data)) if need_rms else np.empty((0, 0), np.float32)
+    return np.asarray(data, np.float32), rms
+
+
+def _chi2_rms(
+    chi: npt.NDArray[np.floating[Any]], off: Bools
+) -> npt.NDArray[np.float32]:
     arr = np.asarray(chi, np.float32)
     try:
         bkg = Background2D(
@@ -382,23 +404,67 @@ def _novel_mask(
     return novel
 
 
+def _base_centre_labels(
+    base_t: pd.DataFrame, extra_map: npt.NDArray[np.int32], ref: Band
+) -> npt.NDArray[np.int32]:
+    bx, by = ref.pixels(base_t.ra.to_numpy(float), base_t.dec.to_numpy(float))
+    ix, iy = np.rint(bx).astype(int), np.rint(by).astype(int)
+    ny, nx = extra_map.shape
+    on = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+    return np.unique(extra_map[iy[on], ix[on]]) if on.any() else np.empty(0, np.int32)
+
+
+def _drop_weak_under(
+    base: tuple[pd.DataFrame, npt.NDArray[np.int32]],
+    extra_t: pd.DataFrame,
+    ref: Band,
+    *,
+    s: Settings,
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
+    base_t, base_map = base
+    bright = extra_t.loc[extra_t["sn"] >= s.compact_sn]
+    if bright.empty:
+        return base_t, base_map
+    weak = base_t["label"].isin(_base_centre_labels(bright, base_map, ref)) & (
+        base_t["sn"] < s.compact_sn
+    )
+    if not weak.any():
+        return base_t, base_map
+    cleared = np.where(
+        np.isin(base_map, base_t.loc[weak, "label"].to_numpy(int)),
+        np.int32(0),
+        base_map,
+    )
+    return base_t.loc[~weak].reset_index(drop=True), np.asarray(cleared, np.int32)
+
+
 def _union_miri(
     base: tuple[pd.DataFrame, npt.NDArray[np.int32]],
     extra: tuple[pd.DataFrame, npt.NDArray[np.int32]],
     ref: Band,
+    *,
+    s: Settings = compact.DEFAULT,
 ) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
-    base_t, base_map = base
     extra_t, extra_map = extra
+    offset = int(np.max(base[1]))
+    # Let a bright MIRI source replace a sub-threshold base segment under its centre.
+    base_t, base_map = _drop_weak_under(base, extra_t, ref, s=s)
     novel = _novel_mask(extra_t, base_map, ref)
+    # Only significant base detections reject overlapping MIRI segments so faint
+    # noise peaks in a bluer band cannot suppress bright red MIRI-only sources.
+    sure = base_t.loc[base_t["sn"] >= s.compact_sn]
+    novel &= (
+        ~extra_t["label"].isin(_base_centre_labels(sure, extra_map, ref)).to_numpy()
+    )
     if not novel.any():
         return base_t, base_map
-    offset = int(np.max(base_map))
     kept = extra_t.loc[novel].reset_index(drop=True)
     out_map = base_map.copy()
     mask = (out_map == 0) & np.isin(extra_map, kept.label.to_numpy(int))
     out_map[mask] = extra_map[mask] + offset
     kept["label"] += offset
     kept["parent"] += offset
+    kept = kept.loc[kept["label"].isin(np.unique(out_map))].reset_index(drop=True)
     return pd.concat([base_t, kept], ignore_index=True), out_map
 
 
@@ -412,11 +478,63 @@ def _chi2_flux_max(
     """Replace chi-sigma max_value with peak flux over the aligned flux bands."""
     peak = np.full(ref.data.shape, -np.inf, dtype=np.float32)
     for b in bands.values():
-        aligned, _ = _align_to_ref(b, ref)
+        aligned, _ = _align_to_ref(b, ref, need_rms=False)
         peak = np.fmax(peak, aligned)
     labels = t["label"].to_numpy(int)
     vals = np.asarray(ndimage_max(peak, labels=segmap, index=labels), dtype=np.float64)
     t["max_value"] = np.where(np.isfinite(vals), vals, 0.0)
+
+
+def _detect_miri_native(
+    band: Band, ref: Band, *, s: Settings
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]] | None:
+    px = max(4, round(s.detect_pixels * (ref.scale / band.scale) ** 2))
+    miri_s = replace(s, detect_pixels=min(s.detect_pixels, px))
+    try:
+        # Detect each MIRI band on its native coarse grid so upsampling MIRI
+        # noise to NIRCam pixels does not invent correlated false segments.
+        m_t, m_map = detect(band, s=miri_s)
+    except NoData:
+        return None
+    if not _same_grid(band, ref):
+        matrix, offset = _grid_affine(band, ref)
+        m_map = np.asarray(
+            affine_transform(
+                m_map,
+                matrix,
+                offset=offset,
+                output_shape=ref.data.shape,
+                order=0,
+                mode="constant",
+                cval=0,
+            ),
+            np.int32,
+        )
+        m_t["area"] = m_t["area"] * (band.scale / ref.scale) ** 2
+    return m_t, m_map
+
+
+def _merge_miri_bands(
+    base: tuple[pd.DataFrame, npt.NDArray[np.int32]] | None,
+    bands: dict[str, Band],
+    *,
+    miri: tuple[str, ...],
+    ref: Band,
+    s: Settings,
+) -> tuple[pd.DataFrame, npt.NDArray[np.int32]] | None:
+    cur = base
+    for g in sort_bands(miri):
+        extra = _detect_miri_native(bands[g], ref, s=s)
+        if extra is None:
+            continue
+        if cur is None:
+            m_t, m_map = extra
+            m_t = m_t.loc[m_t["label"].isin(np.unique(m_map))].reset_index(drop=True)
+            if not m_t.empty:
+                cur = (m_t, m_map)
+        else:
+            cur = _union_miri(cur, extra, ref, s=s)
+    return cur
 
 
 def detect_chi2(
@@ -427,22 +545,28 @@ def detect_chi2(
     max_bands: tuple[str, ...] | None = None,
 ) -> tuple[pd.DataFrame, npt.NDArray[np.int32]]:
     """Detect on an inverse-variance chi2 stack, unioned with MIRI if present."""
-    stack = chi2_band(bands, ref_name)
-    t, segmap = detect(stack, s=s)
+    ref = bands[ref_name]
     miri = tuple(b for b in bands if is_miri(b))
-    if miri and len(miri) != len(bands):
-        try:
-            extra = detect(chi2_band(bands, ref_name, include=miri), s=s)
-        except NoData:
-            pass
-        else:
-            t, segmap = _union_miri((t, segmap), extra, bands[ref_name])
+    nircam = tuple(b for b in bands if not is_miri(b))
+    found: tuple[pd.DataFrame, npt.NDArray[np.int32]] | None = None
+    first_err: NoData | None = None
+    try:
+        found = detect(chi2_band(bands, ref_name, include=nircam or None), s=s)
+    except NoData as exc:
+        if not miri or not nircam:
+            raise
+        first_err = exc
+    if miri and nircam:
+        found = _merge_miri_bands(found, bands, miri=miri, ref=ref, s=s)
+    if found is None:
+        raise first_err or NoData("Found no sources at all in this field.")
+    t, segmap = found
     flux_bands = (
         {b: bands[b] for b in max_bands if b in bands}
         if max_bands is not None
         else bands
     )
-    _chi2_flux_max(t, segmap, bands=flux_bands, ref=bands[ref_name])
+    _chi2_flux_max(t, segmap, bands=flux_bands, ref=ref)
     return t, segmap
 
 
@@ -623,6 +747,23 @@ def _fetch_gaia_cached(cfg: Config, mosaic: str, cone: str) -> pd.DataFrame:
     return got
 
 
+def _tiled_gaia(
+    cfg: Config, name: str, t: pd.DataFrame, *, mosaic: str
+) -> pd.DataFrame:
+    gaia_dir = cfg.out / "gaia"
+    tile_cache = gaia_dir / f"{name}.csv"
+    if tile_cache.exists():
+        return pd.read_csv(tile_cache)
+    trunc_mark = gaia_dir / f"{mosaic}.truncated"
+    if not trunc_mark.exists() and cfg.band_path(mosaic, cfg.ref_band()).is_file():
+        try:
+            return _fetch_gaia_cached(cfg, mosaic, _mosaic_cone(cfg, mosaic))
+        except _GaiaTruncated:
+            gaia_dir.mkdir(parents=True, exist_ok=True)
+            trunc_mark.touch()
+    return _fetch_gaia_cached(cfg, name, _cone(t))
+
+
 def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     """Return Gaia DR3 sources to G 21 over the field, cached in the run folder."""
     cols = list(_GAIA_COLS)
@@ -634,12 +775,11 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     cache = cfg.out / "gaia" / f"{mosaic}.csv"
     if cache.exists():
         return pd.read_csv(cache)
-    cone = (
-        _mosaic_cone(cfg, mosaic)
-        if tile is not None and cfg.band_path(mosaic, cfg.ref_band()).is_file()
-        else _cone(t)
+    return (
+        _tiled_gaia(cfg, name, t, mosaic=mosaic)
+        if tile is not None
+        else _fetch_gaia_cached(cfg, mosaic, _cone(t))
     )
-    return _fetch_gaia_cached(cfg, mosaic, cone)
 
 
 def _gaia_once(url: str, q: str) -> pd.DataFrame:
@@ -902,12 +1042,7 @@ def _margin_big(m: Measured, s: Settings) -> pd.DataFrame:
     if m.core is None or m.all_seg is None:
         return m.seg.iloc[:0].copy()
     margin = m.all_seg.loc[~m.all_seg.label.isin(set(m.seg.label))]
-    big = (
-        (margin.area >= s.stamp_area)
-        & (margin.sn > s.stamp_sn)
-        & (margin.a_arcsec > s.stamp_a)
-    )
-    out = margin.loc[big.to_numpy()].reset_index(drop=True)
+    out = margin.loc[_stamp_mask(margin, s)].reset_index(drop=True)
     out["half"] = np.maximum(MIN_HALF, HALF_PER_A * out.a_arcsec)
     return out
 
@@ -1027,7 +1162,7 @@ def _stamp_mask(seg: pd.DataFrame, s: Settings) -> pd.Series:
 def cut_objects(
     cfg: Config, name: str, m: Measured, *, lone: pd.DataFrame
 ) -> pd.DataFrame:
-    """Cut, flag and write one field's stamped objects."""
+    """Cut, flag, and write one field's stamped objects."""
     seg, bands = m.seg, m.bands
     s = cfg.settings
     big = _stamp_mask(seg, s)
@@ -1100,8 +1235,22 @@ def _unflagged(t: pd.DataFrame, s: Settings) -> int:
     return int((~s.flagged(t)).sum())
 
 
+def _clear_empty_tile(out: Path) -> None:
+    _clear_field_markers(out)
+    for stale in (
+        "objects.csv",
+        "segments.csv",
+        "noise.json",
+        "field.png",
+        "field.json",
+        compact.LIST,
+        f".{compact.LIST}.prev",
+    ):
+        (out / stale).unlink(missing_ok=True)
+
+
 def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
-    """Detect, measure, flag and cut one field into the run folder."""
+    """Detect, measure, flag, and cut one field into the run folder."""
     # A field already cut keeps its stamps, so its embeddings stay good.
     out = cfg.out / "fields" / name
     try:
@@ -1119,6 +1268,7 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
             )
             raise SystemExit(msg) from err
         out.mkdir(parents=True, exist_ok=True)
+        _clear_empty_tile(out)
         (out / EMPTY).touch()
         return f"{name}: left out at the mosaic's edge. {err}"
     out.mkdir(parents=True, exist_ok=True)
@@ -1182,11 +1332,8 @@ def _file_digest(path: Path | None) -> str | None:
         return None
     if not path.is_file():
         return f"missing:{path.name}"
-    h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _cut_signature(cfg: Config) -> dict[str, Any]:
@@ -1305,7 +1452,7 @@ def _prepare_cut_dir(cfg: Config, *, redo: bool = False) -> None:
             )
     else:
         print(
-            f"note: {cfg.out} has older cut fields without {CUT_STAMP}; "
+            f"note: {cfg.out} has older cut fields without {CUT_STAMP}. "
             f"re-run with --redo to stamp its config",
             flush=True,
         )
@@ -1347,14 +1494,27 @@ def _prefetch_gaia(cfg: Config, waiting: list[tuple[str, bool]]) -> None:
     if cfg.gaia is not True:
         return
     mosaics = sorted({split_tile(name)[0] for name, _ in waiting})
+    tiled = {
+        split_tile(name)[0] for name, _ in waiting if split_tile(name)[1] is not None
+    }
     for mosaic in mosaics:
         cache = cfg.out / "gaia" / f"{mosaic}.csv"
-        if cache.exists() or not cfg.band_path(mosaic, cfg.ref_band()).is_file():
+        trunc = cfg.out / "gaia" / f"{mosaic}.truncated"
+        if (
+            cache.exists()
+            or (mosaic in tiled and trunc.exists())
+            or not cfg.band_path(mosaic, cfg.ref_band()).is_file()
+        ):
             continue
         try:
             _fetch_gaia_cached(cfg, mosaic, _mosaic_cone(cfg, mosaic))
-        except (_GaiaTruncated, OSError, KeyError, IndexError, ValueError, TypeError):
-            # Leave per-mosaic failures and cone truncations for the field worker.
+        except _GaiaTruncated:
+            if mosaic in tiled:
+                # Record truncation so tiled workers fall back to per-tile cones.
+                (cfg.out / "gaia").mkdir(parents=True, exist_ok=True)
+                trunc.touch()
+        except (OSError, KeyError, IndexError, ValueError, TypeError):
+            # Network outages fail fast, while unreadable mosaics fall back per field.
             continue
 
 

@@ -8,6 +8,7 @@ over three seeds and drops what the config's artefact models call artefacts.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import warnings
@@ -51,6 +52,8 @@ from jwst_peculiar.rank import Sky
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     import numpy.typing as npt
 
     from jwst_peculiar.config import Config, FitsHDUList
@@ -669,15 +672,29 @@ def features(t: pd.DataFrame, *, s: Settings = DEFAULT) -> tuple[Floats, Floats]
     return x, xe
 
 
+def _fit_gmm(x: Floats, n: int, seed: int) -> Any:  # noqa: ANN401 scikit-learn has no types
+    regs = (1e-6, 1e-4, 1e-2)
+    for idx, reg in enumerate(regs):
+        mix: Any = GaussianMixture(
+            n, covariance_type="full", reg_covar=reg, random_state=seed, max_iter=500
+        )
+        try:
+            mix.fit(x)
+        except ValueError:
+            if idx == len(regs) - 1:
+                raise
+        else:
+            return mix
+    msg = "Failed to fit GaussianMixture."
+    raise RuntimeError(msg)
+
+
 def fit(x: Floats, seed: int = 0) -> Any:  # noqa: ANN401 scikit-learn has no types
     """Return the mixture the candidates are ranked under, fitted to `x`."""
     # Use fewer components for a run of fewer than 200 candidates, with at least
     # 10 candidates per component.
     n = min(COMPONENTS, max(1, len(x) // 10))
-    mix: Any = GaussianMixture(
-        n, covariance_type="full", random_state=seed, max_iter=500
-    )
-    mix.fit(x)
+    mix = _fit_gmm(x, n, seed)
     # Drop tiny components so lone outliers cannot vouch for themselves.
     tiny = mix.weights_ * len(x) < min(10.0, len(x) / (2.0 * n))
     if bool(np.any(tiny)) and not bool(np.all(tiny)):
@@ -808,32 +825,44 @@ def _mosaic_rows(top: pd.DataFrame) -> dict[str, npt.NDArray[np.int_]]:
 def _open_hdus(
     cfg: Config, name: str
 ) -> tuple[list[FitsHDUList], list[tuple[Any, Any, float]]]:
-    opened: list[FitsHDUList] = [
-        fits.open(cfg.band_path(name, b), memmap=True)
-        for b in cfg.settings.compact_bands
-    ]
-    hdus = [
-        (
-            h[cfg.hdu].data,
-            sky_wcs(h[cfg.hdu].header),
-            to_mjy_sr(h[cfg.hdu].header) or 1.0,
+    opened: list[FitsHDUList] = []
+    try:
+        opened.extend(
+            fits.open(cfg.band_path(name, b), memmap=True)
+            for b in cfg.settings.compact_bands
         )
-        for h in opened
-    ]
+        hdus = [
+            (
+                h[cfg.hdu].data,
+                sky_wcs(h[cfg.hdu].header),
+                to_mjy_sr(h[cfg.hdu].header) or 1.0,
+            )
+            for h in opened
+        ]
+    except BaseException:
+        for h in opened:
+            h.close()
+        raise
     return opened, hdus
+
+
+@contextmanager
+def _opened_hdus(cfg: Config, name: str) -> Generator[list[tuple[Any, Any, float]]]:
+    opened, hdus = _open_hdus(cfg, name)
+    try:
+        yield hdus
+    finally:
+        for h in opened:
+            h.close()
 
 
 def stamps(cfg: Config, top: pd.DataFrame) -> npt.NDArray[np.uint8]:
     """Cut a tile for every listed candidate, a mosaic at a time."""
     out = np.zeros((len(top), 2 * TILE, 2 * TILE, 3), np.uint8)
     for name, rows in _mosaic_rows(top).items():
-        opened, hdus = _open_hdus(cfg, name)
-        try:
+        with _opened_hdus(cfg, name) as hdus:
             for i in rows:
                 out[i] = tile(hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i]))
-        finally:
-            for h in opened:
-                h.close()
     return out
 
 
@@ -843,15 +872,11 @@ def _stamps_both(
     shape = (len(top), 2 * TILE, 2 * TILE, 3)
     peak, snr = np.zeros(shape, np.uint8), np.zeros(shape, np.uint8)
     for name, rows in _mosaic_rows(top).items():
-        opened, hdus = _open_hdus(cfg, name)
-        try:
+        with _opened_hdus(cfg, name) as hdus:
             for i in rows:
                 peak[i], snr[i] = _both_tiles(
                     hdus, float(top.ra.iloc[i]), float(top.dec.iloc[i])
                 )
-        finally:
-            for h in opened:
-                h.close()
     return peak, snr
 
 
@@ -862,12 +887,14 @@ def _score_features(
     ref_xy: tuple[Floats, Floats] | None = None,
     use_xd: bool = False,
 ) -> Floats:
+    ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
+    score = np.where(ok, 0.0, -np.inf)
+    rx, rxe = ref_xy if ref_xy is not None else (x, xe)
+    rok = np.isfinite(rx).all(axis=1)
     if use_xd:
-        ok = np.isfinite(x).any(axis=1)
-        score = np.where(ok, 0.0, -np.inf)
-        rx, rxe = ref_xy if ref_xy is not None else (x, xe)
-        rok = np.isfinite(rx).any(axis=1)
-        if ok.any() and rok.sum() > 1:
+        rok &= np.isfinite(rxe).all(axis=1)
+    if ok.any() and rok.sum() > 1:
+        if use_xd:
             n_comp = min(COMPONENTS, max(1, int(rok.sum()) // 10))
             fits_ = [
                 score_xd_gmm(
@@ -877,14 +904,8 @@ def _score_features(
                 )
                 for seed in range(FITS)
             ]
-            score[ok] = np.mean(fits_, axis=0)
-        return np.asarray(score, dtype=float)
-    ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
-    score = np.where(ok, 0.0, -np.inf)
-    rx = ref_xy[0] if ref_xy is not None else x
-    rok = np.isfinite(rx).all(axis=1)
-    if ok.any() and rok.sum() > 1:
-        fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
+        else:
+            fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
         score[ok] = np.mean(fits_, axis=0)
     return np.asarray(score, dtype=float)
 
@@ -914,8 +935,19 @@ def ranked(
     )
 
 
-def _known_ids(out: Path) -> set[str]:
-    return {k for k, v in read_verdicts(out).items() if v.get("verdict") == "known"}
+def _known_ids(out: Path, t: pd.DataFrame | None = None) -> set[str]:
+    ids = {k for k, v in read_verdicts(out).items() if v.get("verdict") == "known"}
+    if not ids or t is None or t.empty:
+        return ids
+    known = t["id"].isin(ids).to_numpy(copy=True)
+    if not known.any():
+        return ids
+    sky = Sky(t if "half" in t else t.assign(half=CUTOUT / 2))
+    hits = [
+        j for i in np.flatnonzero(known) for j in sky.near(int(i), radius=CUTOUT / 2)
+    ]
+    known[hits] = True
+    return ids | set(t.loc[known, "id"])
 
 
 def _lane_frame(
@@ -956,7 +988,7 @@ def _prepare_lanes(
     s = cfg.settings
     ref_pool = ref if ref is not None and len(ref) > 1 else t.loc[~s.flagged(t)]
     ref_xy = features(ref_pool, s=s) if len(ref_pool) > 1 else None
-    known = _known_ids(cfg.out)
+    known = _known_ids(cfg.out, t)
     frames: dict[str, tuple[pd.DataFrame, int]] = {}
     tile_blocks: list[npt.NDArray[np.uint8]] = []
     for lane in SOFT_LANES:
@@ -1119,7 +1151,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     t = load(cfg)
     ref = _load_reference(a.reference)
     pool = ranked(t, len(t), s=cfg.settings, ref=ref, use_xd=a.xd)
-    pool = pool.loc[~pool["id"].isin(_known_ids(cfg.out))].reset_index(drop=True)
+    known = _known_ids(cfg.out, t)
+    pool = pool.loc[~pool["id"].isin(known)].reset_index(drop=True)
     if models:
         top, tiles = _screen_artefacts(cfg, pool, models=models, n=a.n)
     else:

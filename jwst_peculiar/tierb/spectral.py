@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from scipy.special import logsumexp
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
@@ -15,7 +17,7 @@ from typing_extensions import override
 from jwst_peculiar.tierb.backbone import apply_axial_rope
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     import numpy.typing as npt
 
@@ -305,6 +307,17 @@ class FrozenInlineSpectralReadout(nn.Module):
         return torch.where(row_has_valid, out, torch.zeros_like(out))
 
 
+def readout_sha256(state: Mapping[str, torch.Tensor]) -> str:
+    """Return a deterministic SHA-256 digest of a spectral readout state dict."""
+    digest = hashlib.sha256()
+    for name in sorted(state):
+        arr = state[name].detach().cpu().float().contiguous().numpy()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(arr.shape).encode("utf-8"))
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
 def ipsw_siglip_loss(
     z_img: torch.Tensor,
     z_spec: torch.Tensor,
@@ -324,15 +337,16 @@ def ipsw_siglip_loss(
         if isinstance(bias, torch.Tensor)
         else torch.tensor(bias, device=z_img.device, dtype=torch.float32)
     )
-    scale = torch.exp(lt.clamp(max=math.log(100.0)))
-    logits = scale * (z_img.float() @ z_spec.float().T) + b_val
-    bsz = z_img.shape[0]
-    labels = 2.0 * torch.eye(bsz, device=z_img.device, dtype=torch.float32) - 1.0
-    row_loss = (-F.logsigmoid(labels * logits)).sum(dim=1)
-    if sample_weights is None:
-        return row_loss.mean()
-    w = sample_weights.to(device=z_img.device, dtype=torch.float32).clamp(min=0.0)
-    return (w * row_loss).sum() / w.sum().clamp(min=1e-6)
+    with torch.amp.autocast(device_type=z_img.device.type, enabled=False):
+        scale = torch.exp(lt.clamp(max=math.log(100.0)))
+        logits = scale * (z_img.float() @ z_spec.float().T) + b_val
+        bsz = z_img.shape[0]
+        labels = 2.0 * torch.eye(bsz, device=z_img.device, dtype=torch.float32) - 1.0
+        row_loss = (-F.logsigmoid(labels * logits)).sum(dim=1)
+        if sample_weights is None:
+            return row_loss.mean()
+        w = sample_weights.to(device=z_img.device, dtype=torch.float32).clamp(min=0.0)
+        return (w * row_loss).sum() / w.sum().clamp(min=1e-6)
 
 
 def _retrieve_chunk(
@@ -426,11 +440,13 @@ def _brown_dwarf_template(lam_um: Floats, teff_k: float, heating: float) -> Floa
 
 def _lrd_vshape_template(lam_um: Floats, z: float) -> Floats:
     rest = lam_um / (1.0 + z)
-    return np.where(
+    vshape = np.where(
         rest < BALMER_BREAK_REST_UM,
         (rest / BALMER_BREAK_REST_UM) ** (-0.3),
         (rest / BALMER_BREAK_REST_UM) ** 2.2,
     )
+    # Apply the IGM Lyman-alpha break so z >= 7 LRDs are not penalised in F090W.
+    return np.where(lam_um < LYA_1216_REST_UM * (1.0 + z), 1e-3, vshape)
 
 
 def _dropout_template(lam_um: Floats, z: float) -> Floats:
@@ -502,7 +518,7 @@ def _break_templates(
     rest_um: float,
     fn: Callable[[Floats, float], Floats],
 ) -> Floats:
-    # Keep only redshifts where measured filters straddle the break; otherwise a
+    # Keep only redshifts where measured filters straddle the break. Otherwise, a
     # one-sided constant or power law mimics the null continuum.
     rows = [
         fn(lam, z)
@@ -564,6 +580,22 @@ def _heii_coupled_templates(
     )
 
 
+def _lya_null_bank(
+    lam: Floats, null_cont: Floats, *, z_hi: float, steps: int
+) -> Floats:
+    lya_masks: dict[bytes, Floats] = {}
+    for zf in np.linspace(5.0, z_hi, steps).tolist():
+        blue = lam < LYA_1216_REST_UM * (1.0 + zf)
+        if bool(np.any(blue)) and bool(np.any(~blue)):
+            cm = np.where(blue, 1e-3, 1.0)
+            lya_masks.setdefault(cm.tobytes(), cm)
+    return (
+        np.vstack([null_cont * cm[None, :] for cm in lya_masks.values()])
+        if lya_masks
+        else np.empty((0, len(lam)), dtype=np.float64)
+    )
+
+
 def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
     oiii_masks = _line_masks_for_rest(
         lam,
@@ -577,12 +609,19 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         + [
             np.exp(b * log_r + g * log_r**2)
             for b in (-0.5, 0.5, 1.2)
-            for g in (-0.8, -0.3, 0.3, 0.8)
+            for g in (-0.8, -0.3, 0.3)
         ]
     )
     heii_cont, heii_line, heii_null = _heii_coupled_templates(lam, dlam, null_cont)
+    # Keep Lyman-alpha-absorbed continua (z = 5..10) separate so taking max(smooth,
+    # lya) avoids diluting smooth-galaxy priors. Line classes also get z = 5..16 so
+    # z > 10 dropouts never mimic [O III].
+    null_lya = _lya_null_bank(lam, null_cont, z_hi=10.0, steps=41)
+    null_lya_hi = _lya_null_bank(lam, null_cont, z_hi=16.0, steps=61)
     return {
         "null": null_cont,
+        "null_lya": null_lya,
+        "null_lya_hi": null_lya_hi,
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff, heating)
             for t_eff in BD_TEFF_GRID_K
@@ -590,13 +629,13 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         ]),
         "lrd": _break_templates(
             lam,
-            (4.5, 6.0, 7.5, 9.0),
+            (4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5),
             rest_um=BALMER_BREAK_REST_UM,
             fn=_lrd_vshape_template,
         ),
         "dropout_z10": _break_templates(
             lam,
-            (10.5, 12.0, 14.0, 16.0),
+            (10.5, 11.2, 12.0, 13.0, 14.0, 16.0),
             rest_um=LYA_1216_REST_UM,
             fn=_dropout_template,
         ),
@@ -619,22 +658,10 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
 def _logsumexp_mean(log_z: Floats) -> Floats:
     if log_z.shape[1] == 0:
         return np.full(log_z.shape[0], -np.inf, dtype=np.float64)
-    m_max = np.max(log_z, axis=1)
-    finite = np.isfinite(m_max)
-    safe_max = np.where(finite, m_max, 0.0)[:, None]
-    shifted = np.where(finite[:, None], log_z - safe_max, -np.inf)
-    sum_exp = np.sum(np.exp(shifted), axis=1)
-    ok = finite & (sum_exp > 0.0)
-    return np.asarray(
-        np.where(
-            ok,
-            np.where(ok, m_max, 0.0)
-            + np.log(np.maximum(sum_exp, 1e-300))
-            - math.log(log_z.shape[1]),
-            -np.inf,
-        ),
-        dtype=np.float64,
+    out = np.asarray(
+        logsumexp(log_z, axis=1) - math.log(log_z.shape[1]), dtype=np.float64
     )
+    return np.asarray(np.where(np.isfinite(out), out, -np.inf), dtype=np.float64)
 
 
 def _one_param_log_evidence(ctx: _SedChunkContext, templates: Floats) -> Floats:
@@ -765,11 +792,12 @@ def _line_log_bf(
 ) -> Floats:
     if len(bank[key]) == 0:
         return np.full(len(ctx.y2), np.nan, dtype=np.float64)
-    return _safe_log_bf(
-        _two_param_line_log_evidence(ctx, bank["null"], bank[key]),
-        z_null,
-        eligible,
-    )
+    z_alt = _two_param_line_log_evidence(ctx, bank["null"], bank[key])
+    if len(bank["null_lya"]) > 0:
+        z_alt = np.maximum(
+            z_alt, _two_param_line_log_evidence(ctx, bank["null_lya"], bank[key])
+        )
+    return _safe_log_bf(z_alt, z_null, eligible)
 
 
 def _break_bf(
@@ -788,7 +816,17 @@ def _score_sed_chunk(
     f_chunk: Floats, e_chunk: Floats, bank: dict[str, Floats]
 ) -> dict[str, Floats]:
     ctx, eligible = _build_sed_chunk_ctx(f_chunk, e_chunk)
-    z_null = _one_param_log_evidence(ctx, bank["null"])
+    z_null_smooth = _one_param_log_evidence(ctx, bank["null"])
+    z_null = (
+        np.maximum(z_null_smooth, _one_param_log_evidence(ctx, bank["null_lya"]))
+        if len(bank["null_lya"]) > 0
+        else z_null_smooth
+    )
+    z_null_line = (
+        np.maximum(z_null, _one_param_log_evidence(ctx, bank["null_lya_hi"]))
+        if len(bank["null_lya_hi"]) > 0
+        else z_null
+    )
     z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
     z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
     has_lrd = len(bank["lrd"]) > 0
@@ -808,10 +846,12 @@ def _score_sed_chunk(
             eligible=eligible,
             has_templates=len(bank["balmer_break"]) > 0,
         ),
-        "oiii": _line_log_bf(ctx, bank, "oiii_lines", z_null=z_null, eligible=eligible),
+        "oiii": _line_log_bf(
+            ctx, bank, "oiii_lines", z_null=z_null_line, eligible=eligible
+        ),
         "pop3_heii": _break_bf(
             _paired_two_param_log_evidence(ctx, bank["heii_cont"], bank["heii_lines"]),
-            np.maximum(z_null, _one_param_log_evidence(ctx, bank["heii_null"])),
+            np.maximum(z_null_line, _one_param_log_evidence(ctx, bank["heii_null"])),
             eligible=eligible,
             has_templates=len(bank["heii_lines"]) > 0,
         ),

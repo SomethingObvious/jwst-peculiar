@@ -37,15 +37,43 @@ SCALE = 0.03
 RA0, DEC0 = 150.0, 2.0
 
 
-def _band(data: npt.NDArray[np.float32], *, scale: float = SCALE) -> Band:
+def _band(
+    data: npt.NDArray[np.float32],
+    *,
+    scale: float = SCALE,
+    crpix: float | tuple[float, float] | None = None,
+    cd: list[list[float]] | None = None,
+) -> Band:
     w = WCS(naxis=2)
     w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
     w.wcs.crval = [RA0, DEC0]
-    w.wcs.crpix = [data.shape[1] / 2 + 1, data.shape[0] / 2 + 1]
-    w.wcs.cdelt = [-scale / 3600, scale / 3600]
+    if crpix is None:
+        w.wcs.crpix = [data.shape[1] / 2 + 1, data.shape[0] / 2 + 1]
+    elif isinstance(crpix, tuple):
+        w.wcs.crpix = list(crpix)
+    else:
+        w.wcs.crpix = [crpix, crpix]
+    if cd is None:
+        w.wcs.cdelt = [-scale / 3600, scale / 3600]
+    else:
+        w.wcs.cd = cd
     rms = np.ones_like(data, dtype=np.float32)
     return Band(
         raw=data.copy(), data=data.copy(), rms=rms, wcs=w, scale=scale, roll=None
+    )
+
+
+def _cfg(
+    tmp_path: Path,
+    *,
+    fields: tuple[str, ...] = (),
+    tile: int = 0,
+    hdu: int = 1,
+    device: str = "auto",
+) -> Config:
+    pat = f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits"
+    return Config(
+        "t", tmp_path / "run", pat, hdu=hdu, fields=fields, device=device, tile=tile
     )
 
 
@@ -139,16 +167,11 @@ def test_sed_invariants_catches_dropout_lrd_vshape_and_eelg() -> None:
     # Narrow bands are line filters, not continuum anchors for nearby medium bands.
     assert is_medium_band("f405n")
     nb_bands = ("f356w", "f405n", "f410m", "f444w")
-    nb_df = pd.DataFrame({
-        "f_f356w_10": [10.0],
-        "e_f356w_10": [1.0],
-        "f_f405n_10": [40.0],
-        "e_f405n_10": [1.0],
-        "f_f410m_10": [36.0],
-        "e_f410m_10": [1.0],
-        "f_f444w_10": [10.0],
-        "e_f444w_10": [1.0],
-    })
+    nb_flux = (10.0, 40.0, 36.0, 10.0)
+    nb_df = pd.DataFrame(
+        {f"f_{b}_10": [v] for b, v in zip(nb_bands, nb_flux, strict=True)}
+        | {f"e_{b}_10": [1.0] for b in nb_bands}
+    )
     assert float(axes.sed_invariants(nb_df, nb_bands)["sed_mb_excess"].iloc[0]) > 15.0
 
 
@@ -463,18 +486,12 @@ def test_check_stale_tiles_ignores_unreadable_mosaic_under_tile(
     tmp_path: Path,
 ) -> None:
     """An unreadable mosaic header under tile: must not flag good tiles stale."""
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=str(tmp_path / "{field}_{band}.fits"),
-        fields=("a",),
-        tile=256,
-    )
+    cfg = _cfg(tmp_path, fields=("a",), tile=256)
     (cfg.out / "fields" / "a~0-0").mkdir(parents=True)
     vars(cut)["_check_stale_tiles"](cfg, ["a"])
     with pytest.raises(SystemExit, match="Stale field/tile"):
         vars(cut)["_check_stale_tiles"](cfg, ["a~0-1"])
-    # Shrinking tile size (4000 -> 2000) keeps old names as a subset; stamp catches it.
+    # Shrinking tile size from 4000 to 2000 leaves a subset. The stamp catches it.
     (cfg.out / cut.TILE_STAMP).write_text("4000\n", encoding="utf-8")
     smaller = replace(cfg, tile=2000)
     with pytest.raises(SystemExit, match="tile: 4000, not 2000"):
@@ -495,21 +512,10 @@ def test_check_verdict_positions_guards_segments_and_compact(
     pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.01, "dec": DEC0}]).to_csv(
         field_dir / compact.LIST, index=False
     )
+    verdict_cols: dict[str, object] = {"star": False, "note": "", "updated": ""}
     pd.DataFrame([
-        {
-            "key": "a:1",
-            "verdict": "interesting",
-            "star": False,
-            "note": "",
-            "updated": "",
-        },
-        {
-            "key": f"a:{red_lab}",
-            "verdict": "known",
-            "star": False,
-            "note": "",
-            "updated": "",
-        },
+        {"key": "a:1", "verdict": "interesting", **verdict_cols},
+        {"key": f"a:{red_lab}", "verdict": "known", **verdict_cols},
     ]).to_csv(cfg.out / "verdicts.csv", index=False)
     same_seg = pd.DataFrame([{"label": 1, "ra": RA0, "dec": DEC0}])
     same_red = pd.DataFrame([{"label": red_lab, "ra": RA0 + 0.01, "dec": DEC0}])
@@ -539,15 +545,9 @@ def test_check_verdict_positions_guards_segments_and_compact(
     # Deleting fields/ while verdicts.csv remains must refuse rather than silently pass.
     empty_dir = cfg.out / "fields" / "gone"
     empty_dir.mkdir(parents=True)
-    pd.DataFrame([
-        {
-            "key": "gone:1",
-            "verdict": "interesting",
-            "star": False,
-            "note": "",
-            "updated": "",
-        }
-    ]).to_csv(cfg.out / "verdicts.csv", index=False)
+    pd.DataFrame([{"key": "gone:1", "verdict": "interesting", **verdict_cols}]).to_csv(
+        cfg.out / "verdicts.csv", index=False
+    )
     with pytest.raises(SystemExit, match="no earlier cut"):
         vars(cut)["_check_verdict_positions"](
             cfg, "gone", out=empty_dir, m=SimpleNamespace(seg=same_seg)
@@ -558,12 +558,7 @@ def test_failed_redo_marker_is_retried_by_plain_cut(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A field failing before marker clear during --redo must retry on plain cut."""
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=str(tmp_path / "{field}_{band}.fits"),
-        fields=("a",),
-    )
+    cfg = _cfg(tmp_path, fields=("a",))
     fdir = cfg.out / "fields" / "a"
     fdir.mkdir(parents=True)
     np.save(fdir / "stamps.npy", np.zeros((1, 4, 4, 3), dtype=np.uint8))
@@ -606,12 +601,7 @@ def test_discover_graph_axes_keep_merged_and_piece_companions(tmp_path: Path) ->
     """Host galaxies must still see flag_merged/flag_piece companions in graph axes."""
     from jwst_peculiar.rank import Objects
 
-    cfg = Config(
-        name="t",
-        out=tmp_path,
-        pattern="{field}_{band}.fits",
-        bands=("f115w", "f150w", "f277w", "f444w"),
-    )
+    cfg = Config(name="t", out=tmp_path, pattern="{field}_{band}.fits")
     # One clean host with three deblended pieces (chain/arc), plus field rows.
     n_bg = 12
     ras = [150.0, 150.0 + 1.0 / 3600, 150.0 + 2.0 / 3600, 150.0 + 3.0 / 3600] + [
@@ -735,6 +725,12 @@ def test_load_patch_ood_errors_give_remedy(tmp_path: Path) -> None:
     np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([4.0]))
     with pytest.raises(SystemExit, match=r"run_l4\.py"):
         vars(discover)["_load_patch_ood"](cfg, obj_t)
+    # Catch field order mismatch even when per-field counts match.
+    np.save(cfg.out / "fields" / "a" / "patch_ood.npy", np.array([1.0, 2.0]))
+    np.save(cfg.out / "fields" / "b" / "patch_ood.npy", np.array([3.0, 4.0]))
+    reordered = pd.DataFrame({"field": ["b", "b", "a", "a"]})
+    with pytest.raises(SystemExit, match="field order"):
+        vars(discover)["_load_patch_ood"](cfg, reordered)
 
 
 def test_compact_flag_uncovered_uses_compact_bands_only(
@@ -808,7 +804,7 @@ def test_graph_anomalies_deduplicates_overlapping_fields() -> None:
     assert g_both["sed_overdensity"].iloc[idx["pc"]] == pytest.approx(
         g_single["sed_overdensity"].iloc[idx["pc"]], rel=0.05
     )
-    # M3: a brighter duplicate lacking colours must not replace a full-colour row.
+    # A brighter duplicate lacking colours must not replace a full-colour row.
     dup["f_f115w_10"] = np.nan
     dup["f_f444w_10"] = dup["f_f444w_10"] * 1.1
     both_missing = pd.concat([t, dup], ignore_index=True)
@@ -819,7 +815,7 @@ def test_graph_anomalies_deduplicates_overlapping_fields() -> None:
 
 
 def test_cross_field_dedup_keeps_same_field_sources_separate() -> None:
-    # M4: a midpoint blend in field_b must not merge two resolved sources in field_a.
+    # A midpoint blend in field_b must not merge two resolved sources in field_a.
     blend = pd.DataFrame({
         "field": ["a", "a", "b"],
         "ra": [10.0, 10.0 + 0.45 / 3600.0, 10.0 + 0.22 / 3600.0],
@@ -840,7 +836,7 @@ def test_cross_field_dedup_keeps_same_field_sources_separate() -> None:
 
 
 def test_wave_m12_vshape_and_xd_scoring() -> None:
-    # HIGH #4: pure power law f_nu ~ lam^3 with faint SW must NOT invent V-shape.
+    # A pure power law f_nu ~ lam^3 with faint SW must not invent a V-shape.
     bands = ("f115w", "f150w", "f277w", "f444w", "f770w")
     waves = np.array([1.154, 1.501, 2.786, 4.421, 7.639])
     f_pow = 20.0 * (waves / 4.421) ** 3
@@ -848,9 +844,9 @@ def test_wave_m12_vshape_and_xd_scoring() -> None:
         {f"f_{b}_10": [float(f_pow[i])] for i, b in enumerate(bands)}
         | {f"e_{b}_10": [1.0] for b in bands}
     )
-    assert float(axes.sed_invariants(df, bands)["sed_vshape"].iloc[0]) == 0.0
+    assert np.isnan(axes.sed_invariants(df, bands)["sed_vshape"].iloc[0])
 
-    # MEDIUM #7: XD-GMM scoring must not reward huge measurement errors at a mode mean.
+    # XD-GMM scoring must not reward huge measurement errors at a mode mean.
     sc = axes.score_xd_gmm(
         np.zeros((2, 4)),
         np.array([[0.05] * 4, [0.5] * 4]),
@@ -862,7 +858,7 @@ def test_wave_m12_vshape_and_xd_scoring() -> None:
 
 
 def test_wave_m12_lens_crowding_cap() -> None:
-    # MEDIUM #11: crowding with 8 random neighbours must not exceed 2x max single pair.
+    # Crowding with 8 random neighbours must not exceed 2x the max single pair.
     ang = np.linspace(0, 2 * np.pi, 8, endpoint=False)
     dist = np.full(8, 1.5)
     cols = np.vstack([np.array([[0.0]]), np.full((8, 1), 2.0)])
@@ -890,17 +886,17 @@ def test_wave_m12_spikes_and_compact_fit(
 
     for b in ("f115w", "f150w", "f277w", "f444w"):
         fits.PrimaryHDU(np.ones((20, 20), np.float32)).writeto(tmp_path / f"a_{b}.fits")
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
-        hdu=0,
-        device="cpu",
-    )
+    cfg = _cfg(tmp_path, hdu=0, device="cpu")
     assert not any("PA_V3" in p for p in check.report(cfg))
     assert "PA_V3" in capsys.readouterr().out
     check.report(replace(cfg, roll=(15.0,)))
     assert "PA_V3" not in capsys.readouterr().out
+    # Zero roll is valid, and short non-ref bands must not crash check.report().
+    check.report(replace(cfg, roll=(0.0,)))
+    assert "PA_V3" not in capsys.readouterr().out
+    (tmp_path / "a_f115w.fits").write_bytes(b"")
+    short_problems = check.report(cfg)
+    assert any("cut short or empty" in p for p in short_problems)
 
     rng = np.random.default_rng(5)
     x = np.vstack([rng.normal(0.0, 0.2, (100, 3)), np.array([[20.0, 20.0, 20.0]])])
@@ -948,12 +944,7 @@ def test_wave_m13_cut_config_stamp_and_miri_anchor(tmp_path: Path) -> None:
     """Verify cut_config.json checks (skip allowed) and MIRI anchor exclusion."""
     from jwst_peculiar.config import Settings
 
-    cfg = Config(
-        name="t",
-        out=tmp_path / "run",
-        pattern=str(tmp_path / "{field}_{band}.fits"),
-        fields=("a",),
-    )
+    cfg = _cfg(tmp_path, fields=("a",))
     (cfg.out / "fields" / "a").mkdir(parents=True)
     vars(cut)["_prepare_cut_dir"](cfg)
     # Before any field finishes cutting, changing gaia/detect must still be allowed.
@@ -998,3 +989,200 @@ def test_wave_m13_miri_anchor_excluded() -> None:
         flux, err, waves=waves, names=("f444w", "f460m", "f560w")
     )
     assert float(mb_exc[0]) == 0.0
+
+
+def test_wave_m28_chi2_resampling_and_miri_grid() -> None:
+    """Verify fine-band chi2 RMS and native-grid MIRI detection."""
+    rng = np.random.default_rng(28)
+    # Offset crpix=1.5 so bilinear resampling averages 4 fine pixels per ref pixel.
+    fine = rng.normal(0.0, 1.0, (256, 256)).astype(np.float32)
+    ref_d = rng.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+    b_fine = _band(fine, scale=0.02, crpix=1.5)
+    b_ref = _band(ref_d, scale=0.04, crpix=1.0)
+    aligned, rms = vars(cut)["_align_to_ref"](b_fine, b_ref)
+    assert float(np.nanstd((aligned / rms)[4:-4, 4:-4])) > 0.85
+
+    # One NIRCam source + one compact 2x2 S/N~10 MIRI-only source on 110 mas grid,
+    # zero noise detections, and every returned label exists in segmap.
+    ref_s = ref_d.copy()
+    ref_s[60:68, 60:68] += 12.0
+    miri_d = rng.normal(0.0, 1.0, (48, 48)).astype(np.float32)
+    miri_d[12:14, 12:14] += 5.0
+    cat, seg = detect_chi2(
+        {
+            "f444w": _band(ref_s, scale=0.04, crpix=1.0),
+            "f770w": _band(miri_d, scale=0.11, crpix=1.0),
+            # Uncovered 1x1 coarser MIRI band must not hide f770w detections.
+            "f1800w": _band(np.full((1, 1), np.nan, np.float32), scale=0.12, crpix=1.0),
+        },
+        "f444w",
+    )
+    assert len(cat) == 2
+    assert set(cat["label"].astype(int)).issubset(set(np.unique(seg).tolist()))
+
+
+def test_wave_m28_union_miri_rejects_overlap() -> None:
+    """Reject MIRI ring/blend segments whose footprint overlaps a base segment."""
+    b_ref = _band(np.zeros((16, 16), np.float32), scale=0.04, crpix=1.0)
+    w = b_ref.wcs
+    base_map = np.zeros((16, 16), np.int32)
+    base_map[4:12, 4:12] = 1
+    base_map[7:9, 7:9] = 0
+    b_xy = w.all_pix2world(5.0, 5.0, 0)
+    e_xy = w.all_pix2world(7.5, 7.5, 0)
+    base_t, extra_t = (
+        pd.DataFrame([
+            {"label": 1, "parent": 1, "sn": sn, "ra": float(xy[0]), "dec": float(xy[1])}
+        ])
+        for sn, xy in ((20.0, b_xy), (25.0, e_xy))
+    )
+    union = vars(cut)["_union_miri"]
+    shifted = np.pad(base_map[1:, :], ((0, 1), (0, 0)))
+    assert len(union((base_t, base_map), (extra_t, shifted), b_ref)[0]) == 1
+    # Sub-threshold base noise must not suppress a bright overlapping MIRI source,
+    # while a fully covered ring still drops via the post-mask orphan guard.
+    faint_t = base_t.assign(sn=[3.0])
+    assert len(union((faint_t, base_map), (extra_t, shifted), b_ref)[0]) == 2
+    assert len(union((faint_t, base_map), (extra_t, base_map.copy()), b_ref)[0]) == 1
+    # A solid faint base segment directly under a bright MIRI centre is replaced.
+    base_map[7:9, 7:9] = 1
+    assert union((faint_t, base_map), (extra_t, base_map.copy()), b_ref)[0][
+        "sn"
+    ].tolist() == [25.0]
+
+
+def test_wave_m28_known_siblings_and_sed_impute(tmp_path: Path) -> None:
+    """Verify known sibling masking and partial-band SED imputation."""
+    from jwst_peculiar import rank
+    from jwst_peculiar.verdicts import save_verdict
+
+    save_verdict(tmp_path, "a:1", "known")
+    t = pd.DataFrame({
+        "id": ["a:1", "b:7", "a:2", "big:9"],
+        "field": ["a", "b", "a", "big"],
+        "ra": [150.0, 150.0 + 0.1 / 3600.0, 150.02, 150.0 + 5.0 / 3600.0],
+        "dec": [2.0, 2.0, 2.0, 2.0],
+        "half": [1.2, 1.2, 1.2, 10.0],
+    })
+    cfg = Config(name="t", out=tmp_path, pattern="d/{field}_{band}.fits")
+    obj = rank.Objects(t, np.zeros((4, 2), np.float32))
+    # a:1 masks overlapping sibling b:7, but does not hide big:9 at 5" away.
+    assert rank.ranked(cfg, obj, np.array([10.0, 9.0, 5.0, 8.0]), n=4) == [3, 2]
+    assert vars(compact)["_known_ids"](tmp_path, t) == {"a:1", "b:7"}
+
+    sed = np.array([
+        [1.0, np.nan, np.nan],
+        [3.0, 5.0, np.nan],
+        [np.nan, np.nan, np.nan],
+        [9.0, 9.0, np.nan],
+    ])
+    out = vars(discover)["_impute_pool_sed"](sed, np.array([True, True, True, False]))
+    assert out is not None
+    assert out.shape == (4, 2)
+    assert float(out[0, 1]) == pytest.approx(5.0)
+    assert np.isnan(out[2]).all()
+    assert np.isnan(out[3]).all()
+
+
+def test_wave_m36_affine_align() -> None:
+    """Verify affine alignment matches map_coordinates on a rotated non-square WCS."""
+    from scipy.ndimage import map_coordinates
+
+    cd = [[-0.04 / 3600.0, 0.005 / 3600.0], [0.005 / 3600.0, 0.04 / 3600.0]]
+    img_sub = np.random.default_rng(7).normal(size=(36, 44)).astype(np.float32)
+    b_ref = _band(np.zeros((15, 22), np.float32), scale=0.04, crpix=(11.0, 8.0), cd=cd)
+    b_sub = _band(img_sub, scale=0.02, crpix=(22.0, 16.0))
+    w_ref, w_sub = b_ref.wcs, b_sub.wcs
+    got, _ = vars(cut)["_align_to_ref"](b_sub, b_ref, need_rms=False)
+    cx, cy = (
+        np.asarray(v, float)
+        for v in w_sub.world_to_pixel(w_ref.pixel_to_world([0, 21, 0], [0, 0, 14]))
+    )
+    gy, gx = np.mgrid[:15, :22]
+    assert np.allclose(
+        got,
+        map_coordinates(
+            img_sub,
+            [
+                cy[0] + (gx / 21.0) * (cy[1] - cy[0]) + (gy / 14.0) * (cy[2] - cy[0]),
+                cx[0] + (gx / 21.0) * (cx[1] - cx[0]) + (gy / 14.0) * (cx[2] - cx[0]),
+            ],
+            order=1,
+            cval=np.nan,
+        ),
+        atol=1e-5,
+        equal_nan=True,
+    )
+
+
+def test_wave_m36_compact_fit_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compact.fit steps up reg_covar on covariance ValueError."""
+    from sklearn.mixture import GaussianMixture
+
+    orig_fit = GaussianMixture.fit
+    seen_reg: list[float] = []
+
+    def _flaky_fit(self: object, x: object, y: object = None) -> object:
+        seen_reg.append(float(cast("Any", self).reg_covar))
+        if len(seen_reg) == 1:
+            msg = "ill-defined empirical covariance"
+            raise ValueError(msg)
+        return cast("Any", orig_fit)(self, x, y)
+
+    monkeypatch.setattr(GaussianMixture, "fit", _flaky_fit)
+    mix = compact.fit(np.random.default_rng(0).normal(size=(30, 5)), seed=0)
+    assert seen_reg == [1e-6, 1e-4]
+    assert mix.means_.shape[1] == 5
+
+
+def test_wave_m36_tiled_gaia_and_empty_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify tiled Gaia truncation fallback and stale-file cleanup on EMPTY."""
+    from jwst_peculiar.config import EMPTY
+
+    cfg = _cfg(tmp_path)
+    (tmp_path / "m_f277w.fits").write_bytes(b"")
+    seen_queries: list[str] = []
+
+    def _fake_cone(*_a: object) -> str:
+        return "CIRCLE('ICRS', 150, 2, 0.5)"
+
+    def _fake_query(_q: str, who: str) -> pd.DataFrame:
+        seen_queries.append(who)
+        if who == "m":
+            msg = "truncated"
+            raise vars(cut)["_GaiaTruncated"](msg)
+        return pd.DataFrame({
+            "ra": [150.0],
+            "dec": [2.0],
+            "phot_g_mean_mag": [18.0],
+            "classprob_dsc_combmod_star": [0.99],
+        })
+
+    monkeypatch.setattr(cut, "_mosaic_cone", _fake_cone)
+    monkeypatch.setattr(cut, "_query_gaia", _fake_query)
+    vars(cut)["_prefetch_gaia"](cfg, [("m~0-0", False), ("m~0-1", False)])
+    assert (cfg.out / "gaia" / "m.truncated").is_file()
+    vars(cut)["_prefetch_gaia"](cfg, [("m~0-0", False), ("m~0-1", False)])
+    assert (
+        len(cut.gaia_stars(cfg, "m~0-0", pd.DataFrame({"ra": [150.0], "dec": [2.0]})))
+        == 1
+    )
+    assert seen_queries == ["m", "m~0-0"]
+    assert (cfg.out / "gaia" / "m~0-0.csv").is_file()
+
+    tile_dir = cfg.out / "fields" / "m~0-0"
+    tile_dir.mkdir(parents=True)
+    stale_names = ("stamps.npy", "objects.csv", "compact.csv", "embeddings.npy")
+    for fname in stale_names:
+        (tile_dir / fname).write_bytes(b"stale")
+
+    def _no_data(*_a: object, **_k: object) -> object:
+        msg = "empty"
+        raise cut.NoData(msg)
+
+    monkeypatch.setattr(cut, "measure", _no_data)
+    cut.cut_field(cfg, "m~0-0", redo=True)
+    assert (tile_dir / EMPTY).is_file()
+    assert not any((tile_dir / fname).exists() for fname in stale_names)

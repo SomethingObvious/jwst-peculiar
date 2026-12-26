@@ -26,10 +26,10 @@ When a label model is present, triage splits the output budget 40/40/20 across d
 
 ## Localised Patch OOD (`patch_ood.py`)
 
-Whole-stamp embeddings average across the full cutout, so a tiny lensed arc, a dual core, or an off-nuclear knot covering two patches barely shifts the global vector. `jwst_peculiar.patch_ood` scores anomalies on the patch grid instead (produced per field by `colab/run_l4.py` under `<drive>/out/fields/<field>/patch_ood.npy`; copy those files into `<run>/fields/<field>/patch_ood.npy` for every field in the run, since `discover` stops if only some fields have `patch_ood.npy`).
+Whole-stamp embeddings average across the full cutout, so a tiny lensed arc, a dual core, or an off-nuclear knot covering two patches barely shifts the global vector. `jwst_peculiar.patch_ood` scores anomalies on the patch grid instead. `colab/run_l4.py` writes one file per field under `<drive>/out/fields/<field>/patch_ood.npy`. Copy those files into `<run>/fields/<field>/patch_ood.npy` for every field in the run, because `discover` stops if only some fields have `patch_ood.npy`.
 
 `source_patch_mask` computes a fast MAD sky-versus-source mask for each cutout so blank sky patches do not pollute the neighbour bank. `musc_patch_scores` then runs sky-masked one-directional patch scoring over `(N, P, D)` ViT patch tokens, comparing each source patch only against patches from other objects in the batch and averaging the `top_q` highest-scoring patches per source so a single hot pixel does not dominate.
 
 ## Depth-Invariant FITS Flux Loss (`native_fits.py`)
 
-Converting linear FITS flux into 8-bit RGB discards both high-dynamic-range cores and the per-pixel inverse-variance `WHT` map. `jwst_peculiar.native_fits` provides `pseudo_huber_wht_loss` and `riemann_asinh_weight` for Tier B training, giving zero loss and zero gradient on `WHT == 0` edge pixels.
+Converting linear FITS flux into 8-bit RGB discards both high-dynamic-range cores and the per-pixel inverse-variance `WHT` map. `jwst_peculiar.native_fits` provides `pseudo_huber_wht_loss` and `riemann_asinh_weight` for Tier B training, and both return zero loss and zero gradient on `WHT == 0` edge pixels.

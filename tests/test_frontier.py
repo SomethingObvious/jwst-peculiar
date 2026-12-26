@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from jwst_peculiar.embed import ENCODERS
 from jwst_peculiar.patch_ood import musc_patch_scores, source_patch_mask
@@ -51,3 +52,12 @@ def test_musc_patch_scores_ranks_and_localizes_anomaly() -> None:
     assert np.max(np.delete(img_scores, anom_obj)) < 0.05
     assert set(np.argsort(patch_scores[anom_obj])[-2:].tolist()) == {5, 6}
     assert patch_scores[2, 0] == 0.0
+
+
+def test_musc_patch_scores_enforces_bank_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jwst_peculiar import patch_ood
+
+    monkeypatch.setattr(patch_ood, "MAX_BANK_PATCHES", 10)
+    tokens = np.ones((4, 4, 8), dtype=np.float32)
+    with pytest.raises(ValueError, match="exceeding 10"):
+        musc_patch_scores(tokens, k=2, top_q=1)

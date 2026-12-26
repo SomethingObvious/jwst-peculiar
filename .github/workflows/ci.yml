@@ -19,7 +19,7 @@ jobs:
           cache: pip
       # Install CPU PyTorch builds because tests use lightweight synthetic models
       # and CUDA wheels are several gigabytes. torchvision comes from the same
-      # index so timm imports cleanly against the matching torch build.
+      # index so timm matches the installed torch build.
       - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
       - run: ruff check jwst_peculiar tests colab

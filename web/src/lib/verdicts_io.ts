@@ -1,22 +1,16 @@
 import { VERDICTS, type Bundle, type Verdict, type VerdictRecord } from './types';
+import { separation } from './wcs';
 
 export type Change = Partial<Pick<VerdictRecord, 'verdict' | 'star' | 'note'>>;
 export type Pending = Change & { key: string; ra?: number; dec?: number };
 
-export function movedOver(
+export const movedOver = (
   ra1: number,
   dec1: number,
   ra2: number,
   dec2: number,
   maxArcsec = 0.3,
-): boolean {
-  const cos = Math.cos((((dec1 + dec2) / 2) * Math.PI) / 180);
-  let dra = Math.abs(ra1 - ra2) % 360;
-  if (dra > 180) {
-    dra = 360 - dra;
-  }
-  return Math.hypot(dra * cos, dec1 - dec2) * 3600 > maxArcsec;
-}
+): boolean => separation(ra1, dec1, ra2, dec2) * 3600 > maxArcsec;
 
 function finiteCoord(v: unknown): number | undefined {
   if (typeof v === 'number') {
@@ -43,7 +37,7 @@ export function recordMoved(
 
 const FORMULA_SAFE = /^'*[=+\-@\t\r]/u;
 const FORMULA_QUOTED = /^'+[=+\-@\t\r]/u;
-export const csvSafe = (s: string): string => (FORMULA_SAFE.test(s) ? `'${s}` : s);
+const csvSafe = (s: string): string => (FORMULA_SAFE.test(s) ? `'${s}` : s);
 const csvUnescape = (s: string) => (FORMULA_QUOTED.test(s) ? s.slice(1) : s);
 
 export const isVerdict = (x: unknown): x is Verdict => VERDICTS.some((d) => d.id === x);
@@ -86,9 +80,7 @@ export function writeJson(key: string, value: unknown): boolean {
 
 export function removeKey(key: string): void {
   try {
-    if (typeof localStorage.removeItem === 'function') {
-      localStorage.removeItem(key);
-    }
+    localStorage.removeItem(key);
   } catch {
     // Storage may be unavailable in restricted contexts.
   }
@@ -96,12 +88,6 @@ export function removeKey(key: string): void {
 
 export function storageKeys(): string[] {
   try {
-    if (
-      typeof localStorage.length !== 'number' ||
-      typeof localStorage.key !== 'function'
-    ) {
-      return [];
-    }
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -146,6 +132,9 @@ function parseCsv(text: string): string[][] {
     } else {
       cell += ch;
     }
+  }
+  if (quoted) {
+    throw new Error('The CSV has an unclosed quote.');
   }
   return [...rows, [...row, cell]];
 }
@@ -193,10 +182,15 @@ function csvRecords(text: string): [string, Record<string, string>][] {
     if (!rawKey) {
       return [];
     }
-    const vals = cols.map((f): [string, string] => {
-      const raw = r[head.indexOf(f)] ?? '';
-      return [f, f === 'note' ? csvUnescape(raw) : raw];
-    });
+    const vals: [string, string][] = [];
+    for (const f of cols) {
+      const idx = head.indexOf(f);
+      if (idx >= r.length) {
+        continue;
+      }
+      const raw = r[idx] ?? '';
+      vals.push([f, f === 'note' ? csvUnescape(raw) : raw]);
+    }
     return [[csvUnescape(rawKey), Object.fromEntries(vals)]];
   });
 }

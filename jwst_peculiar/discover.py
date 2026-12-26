@@ -59,6 +59,7 @@ MIN_SED_BANDS = 2
 MIN_SIZE_ARCSEC = 1e-4
 AXIS_MIN_SPREAD = 1e-12
 DISAGREE_BAD_CUT = 0.25
+DISAGREE_BAD_FALLBACK = 0.5
 GRAPH_EXEMPT = ("merged", "piece", "outshone")
 OUT_NAME = "discover.csv"
 
@@ -134,11 +135,14 @@ def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
     if missing:
         msg = f"Missing patch_ood.npy for field(s): {', '.join(missing[:3])}. {remedy}"
         raise SystemExit(msg)
-    counts: dict[str, int] = (
-        {str(k): int(v) for k, v in t["field"].value_counts().items()}
-        if "field" in t
-        else {}
-    )
+    if "field" not in t:
+        msg = (
+            f"Catalogue is missing a field column for patch_ood.npy alignment. {remedy}"
+        )
+        raise SystemExit(msg)
+    counts: dict[str, int] = {
+        str(k): int(v) for k, v in t["field"].astype(str).value_counts().items()
+    }
     parts: list[Floats] = []
     for field, p in zip(fields, paths, strict=True):
         arr = np.asarray(np.load(p), dtype=float).ravel()
@@ -150,6 +154,13 @@ def _load_patch_ood(cfg: Config, t: pd.DataFrame) -> Floats | None:
             )
             raise SystemExit(msg)
         parts.append(arr)
+    expected_fields = np.repeat(fields, [len(a) for a in parts])
+    actual_fields = t["field"].astype(str).to_numpy()
+    if len(actual_fields) != len(expected_fields) or not np.array_equal(
+        actual_fields, expected_fields
+    ):
+        msg = f"patch_ood.npy field order does not match catalogue rows. {remedy}"
+        raise SystemExit(msg)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=float)
 
 
@@ -176,6 +187,19 @@ def _optional_axes(
     return out
 
 
+def _impute_pool_sed(sed_feats: Floats, pool: npt.NDArray[np.bool_]) -> Floats | None:
+    """Drop all-NaN columns and fill partial-band NaNs with pool medians."""
+    sub = sed_feats[pool]
+    keep = np.any(np.isfinite(sub), axis=0)
+    if not np.any(keep):
+        return None
+    kept = sed_feats[:, keep]
+    has_any = np.any(np.isfinite(kept), axis=1)
+    med = np.nanmedian(sub[:, keep], axis=0)
+    filled = np.where(np.isfinite(kept), kept, med)
+    return np.asarray(np.where((pool & has_any)[:, None], filled, np.nan), dtype=float)
+
+
 def build_axes(
     cfg: Config,
     obj: Objects,
@@ -192,10 +216,11 @@ def build_axes(
         )
     sed_feats = _sed_features(cfg, obj.t)
     if sed_feats is not None and obj.e.shape[1] > 0:
-        clean_sed = np.where(pool[:, None], sed_feats, np.nan)
-        masked = np.where(pool, cross_modal_tension(obj.e, clean_sed), -np.inf)
-        if np.isfinite(masked).any():
-            raw["cross_modal"] = masked
+        clean_sed = _impute_pool_sed(sed_feats, pool)
+        if clean_sed is not None:
+            masked = np.where(pool, cross_modal_tension(obj.e, clean_sed), -np.inf)
+            if np.isfinite(masked).any():
+                raw["cross_modal"] = masked
     raw.update(_optional_axes(cfg, obj, pool))
     patch = _load_patch_ood(cfg, obj.t)
     if patch is not None:
@@ -247,7 +272,11 @@ def _build_queue(
 ) -> pd.DataFrame:
     if not cand:
         return queue_frame([])
-    emb_c = obj.e[cand] if obj.e.shape[1] > 0 else np.eye(len(cand), dtype=float)
+    emb_c = (
+        obj.e[cand]
+        if obj.e.shape[1] > 0
+        else np.zeros((len(cand), 1), dtype=np.float32)
+    )
     explore_s = max_surprise[cand]
     if model is None or obj.e.shape[1] == 0:
         empty = np.full(len(cand), -np.inf, dtype=float)
@@ -259,7 +288,7 @@ def _build_queue(
     ord_prob = p_ord if has_ord else np.maximum(0.0, 1.0 - pw - p_bad)
     clean = p_bad < DISAGREE_BAD_CUT
     if not clean.any():
-        clean = p_bad < 0.5  # noqa: PLR2004 fallback when model is near-uniform
+        clean = p_bad < DISAGREE_BAD_FALLBACK
     disagree = np.where(clean, explore_s * ord_prob, -np.inf)
     return split_budget_queue(
         explore_s,
@@ -308,6 +337,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(cfg: Config, argv: list[str]) -> int:
     """Compute multi-axis EVT anomaly scores and write the diverse `discover.csv`."""
     a = _parser().parse_args(argv)
+    if a.n < 1 or a.k < 1 or a.cohort < 1:
+        msg = (
+            f"-n, --k, and --cohort must be positive, got {a.n}, {a.k}, and {a.cohort}."
+        )
+        raise SystemExit(msg)
     obj = load(cfg, encoder=a.encoder)
     raw_axes = build_axes(cfg, obj, cohort=a.cohort, k=a.k)
     if not raw_axes:
@@ -331,8 +365,8 @@ def main(cfg: Config, argv: list[str]) -> int:
     with written(cfg.out / OUT_NAME) as tmp:
         out.to_csv(tmp, index=False)
     print(
-        f"{len(out)} systems across {len(raw_axes)} axes ({', '.join(raw_axes)}; "
-        f"{'40/40/20 triage' if model is not None else 'pure diverse explore'}) "
+        f"{len(out)} systems across {len(raw_axes)} axes ({', '.join(raw_axes)}) using "
+        f"{'40/40/20 triage' if model is not None else 'pure diverse explore'} "
         f"in {cfg.out / OUT_NAME}"
     )
     return 0

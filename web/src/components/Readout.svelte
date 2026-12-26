@@ -129,7 +129,7 @@
       zero: clampY(0),
       pts,
       ticks,
-      summary: `Flux by wavelength: ${pts.map((p) => p.label).join('; ')}`,
+      summary: `Flux by wavelength: ${pts.map((p) => p.label).join(', ')}`,
     };
   });
 
@@ -173,8 +173,16 @@
   });
   $effect(() => {
     // A tab closed inside the pause would lose what was typed.
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (dirty) {
+        commitNote();
+        e.preventDefault();
+      }
+    };
+    addEventListener('beforeunload', onBeforeUnload);
     addEventListener('pagehide', commitNote);
     return () => {
+      removeEventListener('beforeunload', onBeforeUnload);
       removeEventListener('pagehide', commitNote);
       commitNote();
       if (copyTimer) {
@@ -236,6 +244,7 @@
   // browser.
   let importMsg = $state('');
   function exportCsv() {
+    commitNote();
     const blob = new Blob([verdicts.toCsv(bundle)], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -253,7 +262,9 @@
     }
     try {
       const { taken, skipped } = verdicts.importText(await f.text());
-      const left = skipped ? ` Left out ${String(skipped)} not in this list.` : '';
+      const left = skipped
+        ? ` Skipped ${String(skipped)} ${skipped === 1 ? 'row that moved, is' : 'rows that moved, are'} not in this list, or had nothing to import.`
+        : '';
       importMsg = `Took ${String(taken)} ${taken === 1 ? 'object' : 'objects'} from ${f.name}.${left}`;
     } catch (err) {
       importMsg = `Couldn't read ${f.name}. ${err instanceof Error ? err.message : String(err)}`;
@@ -468,11 +479,9 @@
         rows="3"
         placeholder="What you see here, for whoever follows it up"></textarea>
     </label>
-    <div class="saverow">
-      <label class="check">
-        <input type="checkbox" bind:checked={advance} /> Next object after a verdict
-      </label>
-    </div>
+    <label class="check">
+      <input type="checkbox" bind:checked={advance} /> Next object after a verdict
+    </label>
     {#if !bundle.writable}
       <div class="io">
         <button class="ctl" onclick={exportCsv}>Export CSV</button>
@@ -658,7 +667,6 @@
   }
   .fl {
     color: var(--chalk-3);
-    padding-top: 6px;
   }
   .check {
     display: inline-flex;
@@ -735,8 +743,6 @@
   .file:focus-within {
     outline: 1px solid var(--anno);
   }
-  /* This is centred on the first line because a wrapped name makes the row several
-     lines tall. */
   .links {
     list-style: none;
     margin: 0;

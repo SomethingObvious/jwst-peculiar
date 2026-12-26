@@ -1,22 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readImport, Verdicts } from '../src/lib/verdicts.svelte';
-import type { Bundle } from '../src/lib/types';
+import type { VerdictRecord } from '../src/lib/types';
+import {
+  okResponse as ok,
+  pendingKeysIn,
+  stubLocalStorage,
+  testBundle,
+} from './helpers';
 
 const PENDING = 'jwst-peculiar:pending:r';
 const PENDING_PREFIX = 'jwst-peculiar:pending:r:';
 const LOCAL = 'jwst-peculiar:verdicts:r';
-
-function bundle(writable: boolean): Bundle {
-  return {
-    writable,
-    run: { name: 'r' },
-    mosaics: {},
-    tiles: [
-      { key: 'a.png', rank: 1, mosaic: 'm', ra: 1, dec: 2, score: 0.5 },
-      { key: 'b.png', rank: 2, mosaic: 'm', ra: 3, dec: 4, score: 0.25 },
-    ],
-  } as unknown as Bundle;
-}
+const bundle = (writable: boolean) => testBundle({ writable });
 
 let stored: Map<string, string>;
 let posted: string[];
@@ -25,15 +20,7 @@ let answer: (key: string) => Response;
 beforeEach(() => {
   stored = new Map();
   posted = [];
-  vi.stubGlobal('localStorage', {
-    get length() {
-      return stored.size;
-    },
-    key: (i: number) => [...stored.keys()][i] ?? null,
-    getItem: (k: string) => stored.get(k) ?? null,
-    setItem: (k: string, v: string) => stored.set(k, v),
-    removeItem: (k: string) => stored.delete(k),
-  });
+  stubLocalStorage(stored);
   vi.stubGlobal('addEventListener', () => undefined);
   vi.stubGlobal('fetch', (url: string, init?: { body: string }) => {
     if (url.endsWith('verdicts.json')) {
@@ -50,18 +37,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const ok = () => new Response(JSON.stringify({ saved: '2026-11-13T00:00:00Z' }));
-const pendingKeys = () => {
-  const keys: string[] = [];
-  for (const [k, v] of stored) {
-    if (k.startsWith(PENDING_PREFIX)) {
-      keys.push((JSON.parse(v) as { key: string }).key);
-    } else if (k === PENDING) {
-      keys.push(...(JSON.parse(v) as { key: string }[]).map((p) => p.key));
-    }
-  }
-  return keys;
-};
+const pendingKeys = () => pendingKeysIn(stored, PENDING_PREFIX, PENDING);
 
 describe('the save queue', () => {
   it('drops a refused save and sends the ones behind it', async () => {
@@ -84,6 +60,7 @@ describe('the save queue', () => {
         error: 'a.png is not a tile here',
       });
     });
+    expect(v.get('a.png')).toBeUndefined();
     expect(pendingKeys()).toEqual([]);
   });
 
@@ -259,11 +236,14 @@ describe('verdicts kept in the browser', () => {
     const v = new Verdicts(bundle(false), '');
     await v.load();
     expect(v.reviewedCount()).toBe(1);
+    expect(v.state).toEqual({ kind: 'local', count: 1 });
     expect(v.toCsv(bundle(false))).toBe(
       'key,rank,mosaic,ra,dec,score,verdict,star,note,updated\n' +
         'a.png,1,m,1,2,0.5,interesting,false,,2026-01-01T00:00:00Z\n',
     );
     v.update('b.png', { star: true });
+    // Legacy non-millisecond localStorage verdicts stay counted across later edits.
+    expect(v.state).toEqual({ kind: 'local', count: 1 });
     expect(Object.keys(JSON.parse(stored.get(LOCAL) ?? '{}') as object)).toEqual([
       'a.png',
       'z.png',
@@ -323,24 +303,96 @@ describe('verdicts kept in the browser', () => {
     expect(sent).not.toHaveBeenCalled();
   });
 
-  it('keeps newer published verdicts over stale localStorage copies', async () => {
-    stored.set(LOCAL, JSON.stringify({ 'a.png': record('2026-01-01T00:00:00Z') }));
-    vi.stubGlobal('fetch', () =>
-      Promise.resolve(
-        new Response(
-          JSON.stringify({
-            'a.png': {
-              verdict: 'known',
-              star: false,
-              note: 'newer',
-              updated: '2026-06-01T00:00:00Z',
-            },
-          }),
-        ),
-      ),
+  it('keeps visitor localStorage verdicts over newer republished copies', async () => {
+    stored.set(
+      LOCAL,
+      JSON.stringify({
+        'a.png': record('2026-01-01T00:00:00.000Z'),
+        'b.png': record('2026-01-01T00:00:00Z'),
+      }),
+    );
+    const pub = {
+      'a.png': {
+        verdict: 'known',
+        star: false,
+        note: '',
+        updated: '2026-06-01T00:00:00Z',
+      },
+      'b.png': {
+        verdict: 'artifact',
+        star: false,
+        note: '',
+        updated: '2026-06-01T00:00:00Z',
+      },
+    };
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify(pub))));
+    const v = new Verdicts(bundle(false), '');
+    await v.load();
+    expect(v.get('a.png')?.verdict).toBe('interesting');
+    // Legacy non-millisecond local copy yields to a newer republished verdict.
+    expect(v.get('b.png')?.verdict).toBe('artifact');
+    expect(v.state).toEqual({ kind: 'local', count: 1 });
+    v.update('b.png', { star: true });
+    expect(v.state).toEqual({ kind: 'local', count: 2 });
+    const raw = JSON.parse(stored.get(LOCAL) ?? '{}') as Record<
+      string,
+      { verdict: string }
+    >;
+    expect(raw['a.png']?.verdict).toBe('interesting');
+  });
+
+  it('keeps failed browser edits across later writes and storage events', async () => {
+    stored.set(LOCAL, JSON.stringify({ 'a.png': record('2026-01-01T00:00:00.000Z') }));
+    let onStorage: ((e: { key: string | null }) => void) | undefined;
+    vi.stubGlobal(
+      'addEventListener',
+      (ev: string, fn: (e: { key: string | null }) => void) => {
+        if (ev === 'storage') {
+          onStorage = fn;
+        }
+      },
     );
     const v = new Verdicts(bundle(false), '');
     await v.load();
-    expect(v.get('a.png')).toMatchObject({ verdict: 'known', note: 'newer' });
+    let failWrites = true;
+    vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, val: string) => {
+      if (failWrites) {
+        throw new Error('QuotaExceededError');
+      }
+      stored.set(k, val);
+    });
+    v.update('a.png', { note: 'long note' });
+    expect([v.storageOk, v.hasUnsaved()]).toEqual([false, true]);
+    onStorage?.({ key: LOCAL });
+    expect(v.get('a.png')?.note).toBe('long note');
+    failWrites = false;
+    v.update('b.png', { star: true });
+    expect([v.storageOk, v.hasUnsaved()]).toEqual([true, false]);
+    const saved = JSON.parse(stored.get(LOCAL) ?? '{}') as Record<
+      string,
+      VerdictRecord
+    >;
+    expect([saved['a.png']?.note, saved['b.png']?.star]).toEqual(['long note', true]);
+  });
+
+  it('retries HTML, 404, and non-JSON 400 from another app', async () => {
+    vi.useFakeTimers();
+    const v = new Verdicts(bundle(true), '');
+    const check = async (n: number, reply: () => Response) => {
+      answer = reply;
+      if (n === 1) {
+        v.update('a.png', { verdict: 'interesting' });
+      } else {
+        v.retryNow();
+      }
+      await vi.waitFor(() => {
+        expect(posted).toHaveLength(n);
+        expect(v.state.kind).toBe('retrying');
+      });
+      expect(pendingKeys()).toEqual(['a.png']);
+    };
+    await check(1, () => new Response('<html>wrong app</html>', { status: 200 }));
+    await check(2, () => new Response('Not Found', { status: 404 }));
+    await check(3, () => new Response('Bad Request', { status: 400 }));
   });
 });

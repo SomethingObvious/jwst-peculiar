@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -30,6 +31,8 @@ _MIME: dict[str, str] = {
     ".woff2": "font/woff2",
 }
 logger = logging.getLogger(__name__)
+_LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?$")
+_MAX_PORT = 65535
 
 
 class _ConflictError(Exception):
@@ -122,16 +125,17 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def _from_elsewhere(self) -> bool:
         """Tell a request from the viewer's own page from one sent by another site."""
-        # Any page can send to localhost, and DNS rebinding can read the answers, but
-        # neither can fake these headers.
-        port = self.connection.getsockname()[1]
-        here = {f"127.0.0.1:{port}", f"localhost:{port}"}
-        if port == 80:  # noqa: PLR2004 Browsers omit the default HTTP port.
-            here.update({"127.0.0.1", "localhost"})
+        # Allow any valid loopback port so documented SSH port forwarding works
+        # when the local forwarded port differs from the remote viewer port.
+        host = self.headers.get("Host") or ""
+        m = _LOCAL_HOST_RE.match(host)
+        if m is None or (
+            m.group(1) is not None and not 1 <= int(m.group(1)) <= _MAX_PORT
+        ):
+            return True
         origin = self.headers.get("Origin")
         return (
-            self.headers.get("Host") not in here
-            or (origin is not None and origin.removeprefix("http://") not in here)
+            (origin is not None and origin != f"http://{host}")
             # A cross-site or cross-port localhost GET carries no Origin, so only
             # direct navigation or same-origin requests are accepted.
             or self.headers.get("Sec-Fetch-Site") not in {None, "none", "same-origin"}
@@ -145,9 +149,6 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             sub = path[4:]
             # List files are named by rank, so another list on this port reuses the
             # names and a cached copy would show the wrong object.
-            if sub == "verdicts.json":
-                with self.lock:
-                    return (*self.bundle.read(sub), False)
             return (*self.bundle.read(sub), False)
         target = (APP_DIR / path).resolve()
         if not target.is_relative_to(APP_DIR) or not target.is_file():
@@ -175,7 +176,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             )
             and rev_vals[0] != self.bundle.rev
         ):
-            self._error(HTTPStatus.CONFLICT, "This tab loaded an older list; reload it")
+            self._error(HTTPStatus.CONFLICT, "This tab loaded an older list. Reload it")
             return
         try:
             body, ctype, cache = self._read(path)
@@ -226,7 +227,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             msg = "Expected a JSON object"
             raise TypeError(msg)
         if "rev" in body and str(body["rev"]) != self.bundle.rev:
-            msg = "This tab loaded an older list; reload to save verdicts"
+            msg = "This tab loaded an older list. Reload to save verdicts."
             raise _ConflictError(msg)
         key = str(body["key"])
         if key not in self.bundle.tile_keys:
@@ -240,7 +241,15 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if star is not KEEP and not isinstance(star, bool):
             msg = f"star has to be true or false, not {star!r}"
             raise TypeError(msg)
-        note = str(body["note"] or "") if "note" in body else KEEP
+        raw_note = body.get("note", KEEP)
+        if (
+            raw_note is not KEEP
+            and raw_note is not None
+            and not isinstance(raw_note, str)
+        ):
+            msg = f"note has to be text or null, not {raw_note!r}"
+            raise TypeError(msg)
+        note = "" if raw_note is None else raw_note
         with self.lock:
             stale = self.bundle.stale_reason(key)
             if stale is not None:

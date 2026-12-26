@@ -40,13 +40,12 @@ second. -->
     {:else if save.kind === 'rejected'}
       {@const r = rankOf(save.key)}
       <i class="led bad"></i><span class="err" title={save.error}>
-        The server turned down the verdict on rank {r} ({save.error}), so it was
-        dropped.
+        The server turned down the edit on rank {r} ({save.error}), so it was dropped.
       </span>
     {:else if save.kind === 'orphaned'}
       <i class="led bad"></i><span class="err" title={save.summary}>
         {save.count} unsaved {save.count === 1 ? 'edit' : 'edits'} kept in this browser for
-        objects not on this list ({save.summary}).
+        objects that moved or are not on this list ({save.summary}).
       </span>
     {:else if save.kind === 'local' && !verdicts.storageOk}
       <i class="led bad"></i>This browser won't store verdicts. Export them before you

@@ -27,10 +27,10 @@
   const PREFS = 'jwst-peculiar:prefs';
   const saved = (() => {
     try {
-      return JSON.parse(localStorage.getItem(PREFS) ?? '{}') as {
-        theme?: Theme;
-        advance?: boolean;
-      };
+      const parsed: unknown = JSON.parse(localStorage.getItem(PREFS) ?? '{}');
+      return parsed && typeof parsed === 'object'
+        ? (parsed as { theme?: Theme; advance?: boolean })
+        : {};
     } catch {
       return {};
     }
@@ -103,7 +103,7 @@
     try {
       if (asked === null) {
         throw new Error(
-          `?run= points at ${params.get('run') ?? ''}, which is on another site. The viewer opens runs from this site or from localhost, so copy the run folder here or serve it locally.`,
+          `Couldn't open ?run=${params.get('run') ?? ''}. The viewer only opens runs from its own site, so copy the run folder here.`,
         );
       }
       const res = await fetch(`${base}index.json`, { cache: 'no-store' });
@@ -446,6 +446,7 @@
         goto = null;
       }
       if (typing || el.classList.contains('readout')) {
+        e.preventDefault();
         el.blur();
       }
       return;
@@ -493,7 +494,7 @@ once it changes. -->
     <h1 class="sr">jwst-peculiar, {bundle.run.name}</h1>
     {#if !bundle.writable}
       <div class="demo">
-        <span class="label">Demo List</span>
+        <span class="label">Exported List</span>
         <span class="name">{bundle.run.name}</span>
         <span class="dim">
           Verdicts stay in this browser. Export them from the Verdict block.

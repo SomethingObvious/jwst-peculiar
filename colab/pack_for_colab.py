@@ -13,12 +13,9 @@ import sys
 import tarfile
 
 DEFAULT_PATTERNS = (
-    "art_tiles.npz",
-    "art_tiles_snr.npy",
-    "art_fresh.npz",
-    "art_planted.npz",
-    "art_planted_faint.npz",
-    "labels/extra_tiles/*.npz",
+    "fields/*/stamps.npy",
+    "fields/*/objects.csv",
+    "fields/*/compact.csv",
 )
 
 
@@ -58,21 +55,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "source",
         type=Path,
-        help="Specify the folder containing tile caches or rawfits.",
+        help="Specify the folder containing field stamp caches.",
     )
     p.add_argument("dest", type=Path, help="Specify the output .tar file path.")
-    p.add_argument(
-        "--stamps",
-        action="store_true",
-        help="Pack fields/*/stamps.npy and objects.csv instead of artefact caches.",
-    )
     a = p.parse_args(argv)
-    patterns = (
-        ("fields/*/stamps.npy", "fields/*/objects.csv", "fields/*/compact.csv")
-        if a.stamps
-        else DEFAULT_PATTERNS
-    )
-    pack_tar(a.source.resolve(), a.dest.resolve(), patterns)
+    pack_tar(a.source.resolve(), a.dest.resolve(), DEFAULT_PATTERNS)
     return 0
 
 

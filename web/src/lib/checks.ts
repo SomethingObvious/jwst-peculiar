@@ -10,8 +10,8 @@ export function parseRank(text: string): number | null {
 
 /**
  * This returns the run folder that ?run= names, with a trailing slash, or null when
- * it is on another site. Runs come from this site or from a server on this computer
- * because a page on another site could hand the viewer files made to mislead.
+ * it is invalid or on another site. Runs come only from this site because a page on
+ * another site could hand the viewer files made to mislead.
  */
 export function runBase(raw: string | null, here: string): string | null {
   const b = raw ?? './run/';
@@ -21,10 +21,7 @@ export function runBase(raw: string | null, here: string): string | null {
   } catch {
     return null;
   }
-  const local =
-    (u.protocol === 'http:' || u.protocol === 'https:') &&
-    (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
-  if (u.origin !== new URL(here).origin && !local) {
+  if (u.origin !== new URL(here).origin || /[?#]/u.test(b)) {
     return null;
   }
   return b.endsWith('/') ? b : `${b}/`;

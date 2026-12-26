@@ -24,11 +24,11 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from jwst_peculiar.compact import STAMPS
+from jwst_peculiar.compact import LIST, SOFT_LANES, STAMPS
 from jwst_peculiar.config import REDO_MARKER
 from jwst_peculiar.rank import on_sphere
 from jwst_peculiar.server import built_viewer, serve
-from jwst_peculiar.verdicts import read_verdicts
+from jwst_peculiar.verdicts import TRUTHY, read_verdicts
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -99,15 +99,24 @@ def _evidence(row: pd.Series[Any]) -> dict[str, Any]:
         **nums,
         **({"axes": axes} if axes else {}),
         **({"sed": sed} if sed is not None else {}),
-        **({"flagged": True} if pd.notna(flagged) and bool(flagged) else {}),
+        **(
+            {"flagged": True}
+            if pd.notna(flagged) and str(flagged).strip().lower() in TRUTHY
+            else {}
+        ),
     }
 
 
 def _entry(
-    rank: int, row: pd.Series[Any], meta: dict[str, Any], *, compact: bool = False
+    rank: int,
+    row: pd.Series[Any],
+    meta: dict[str, Any],
+    *,
+    compact: bool = False,
+    wcs: Any,  # noqa: ANN401 astropy WCS has no types.
 ) -> dict[str, Any]:
     # Compute the stamp's square on the field, which uses the middle colour band's grid.
-    x, y = WCS(meta["wcs"]).all_world2pix(row.ra, row.dec, 0)
+    x, y = wcs.all_world2pix(row.ra, row.dec, 0)
     h = float(row.half) / float(meta["pixel_scale_arcsec"])
     score = row.get("score", row.get("similarity"))
     about = row.get("description")
@@ -155,6 +164,16 @@ def _read_sky_table(
     return rows, sky
 
 
+def _require_cut_file(path: Path, field: str, root: Path) -> Path:
+    if not path.is_file():
+        msg = (
+            f"Field {field} hasn't been cut into {root} yet. "
+            "Run jwst-peculiar cut first."
+        )
+        raise SystemExit(msg)
+    return path
+
+
 def _load_bundle_fields(
     root: Path,
     shown: pd.DataFrame,
@@ -175,18 +194,24 @@ def _load_bundle_fields(
     for f in fields:
         if (root / f / REDO_MARKER).exists():
             msg = (
-                f"Field {f} has an unfinished --redo; finish cut and "
+                f"Field {f} has an unfinished --redo. Finish cut and "
                 f"rebuild {listing.name}."
             )
             raise SystemExit(msg)
-        meta = json.loads((root / f / "field.json").read_text("utf-8"))
+        meta = json.loads(
+            _require_cut_file(root / f / "field.json", f, root).read_text("utf-8")
+        )
         mosaics[f] = {**meta, "preview": f"mosaics/{f}.png"}
         in_field = shown.field.to_numpy() == f
         if not small[in_field].all():
-            f_rows, f_sky = _read_sky_table(root / f / "objects.csv", f)
+            f_rows, f_sky = _read_sky_table(
+                _require_cut_file(root / f / "objects.csv", f, root), f
+            )
             rows.update(f_rows)
             obj_sky.update(f_sky)
-            stamps[f] = np.load(root / f / "stamps.npy", mmap_mode="r")
+            stamps[f] = np.load(
+                _require_cut_file(root / f / "stamps.npy", f, root), mmap_mode="r"
+            )
         compact_csv = root / f / "compact.csv"
         if small[in_field].any() and compact_csv.is_file():
             _, compact_sky[f] = _read_sky_table(compact_csv, f)
@@ -216,8 +241,8 @@ def _check_sky_match(
             pos = cat.obj_sky.get(k)
         if pos is None:
             msg = (
-                f"{listing.name} is older than the cut ({k} is missing); "
-                "rebuild this list."
+                f"{listing.name} is older than the cut ({k} is missing). "
+                "Rebuild this list."
             )
             raise SystemExit(msg)
         keys.append(k)
@@ -235,9 +260,54 @@ def _check_sky_match(
         bad = keys[int(moved[0])]
         msg = (
             f"{listing.name} is older than the cut ({bad} moved over "
-            f'{LIST_MOVE_ARCSEC:.1f}"); rebuild this list.'
+            f'{LIST_MOVE_ARCSEC:.1f}"). Rebuild this list.'
         )
         raise SystemExit(msg)
+
+
+def _compact_tile_owners(run_dir: Path) -> dict[int, str]:
+    owner: dict[int, str] = {}
+    for name in (LIST, *(f"compact_{lane}.csv" for lane in SOFT_LANES)):
+        path = run_dir / name
+        if not path.is_file():
+            continue
+        try:
+            df = pd.read_csv(path, dtype={"id": str})
+        except ValueError as exc:
+            msg = f"{path.name} is unreadable. Rebuild it."
+            raise SystemExit(msg) from exc
+        if "id" not in df or "tile" not in df:
+            msg = f"{path.name} is missing id or tile. Rebuild it."
+            raise SystemExit(msg)
+        df = df.dropna(subset=["id", "tile"])
+        for k, n in zip(df["id"], df["tile"], strict=True):
+            try:
+                val = float(n)
+            except (TypeError, ValueError, OverflowError) as exc:
+                msg = f"{path.name} has a bad tile index ({n!r}). Rebuild it."
+                raise SystemExit(msg) from exc
+            if not np.isfinite(val) or not val.is_integer():
+                msg = f"{path.name} has a bad tile index ({n!r}). Rebuild it."
+                raise SystemExit(msg)
+            owner.setdefault(int(val), str(k))
+    return owner
+
+
+def _check_tile_owners(
+    shown: pd.DataFrame,
+    tile: pd.Series[Any],
+    *,
+    run_dir: Path,
+    listing: Path,
+) -> None:
+    small = tile.notna().to_numpy()
+    if not small.any():
+        return
+    owner = _compact_tile_owners(run_dir)
+    for k, n in zip(shown.id[small], tile.loc[small], strict=True):
+        if owner.get(int(n), k) != k:
+            msg = f"{listing.name} is older than {STAMPS} ({k}). Rebuild this list."
+            raise SystemExit(msg)
 
 
 def _validate_bundle_tiles(
@@ -310,6 +380,19 @@ def _run_meta(
     return rev, meta
 
 
+def _read_listing(listing: Path) -> pd.DataFrame:
+    try:
+        shown = pd.read_csv(listing, dtype={"id": str, "field": str})
+    except ValueError as exc:
+        msg = f"{listing.name} is empty or unreadable. Rebuild this list."
+        raise SystemExit(msg) from exc
+    for col in ("id", "field", "ra", "dec", "half"):
+        if col not in shown or shown[col].isna().any():
+            msg = f"Every row of {listing.name} needs {col}."
+            raise SystemExit(msg)
+    return shown
+
+
 class ObjectBundle:
     """Expose the objects in one list in the layout the viewer reads for a run."""
 
@@ -319,16 +402,14 @@ class ObjectBundle:
         self.root = cfg.out / "fields"
         self._listing = listing
         self._listing_stamp = _stat_sig(listing)
-        shown = pd.read_csv(listing, dtype={"id": str, "field": str})
-        for col in ("id", "field", "ra", "dec", "half"):
-            if col not in shown or shown[col].isna().any():
-                msg = f"Every row of {listing.name} needs {col}."
-                raise SystemExit(msg)
+        shown = _read_listing(listing)
         tile = shown.get("tile", pd.Series(np.nan, index=shown.index))
         small = tile.notna().to_numpy()
-        self._compact = (
-            np.load(cfg.out / STAMPS, mmap_mode="r") if small.any() else None
-        )
+        stamps_path = cfg.out / STAMPS
+        if small.any() and not stamps_path.is_file():
+            msg = f"Missing {stamps_path}. Run jwst-peculiar compact first."
+            raise SystemExit(msg)
+        self._compact = np.load(stamps_path, mmap_mode="r") if small.any() else None
         self._stamps: dict[str, Any] = {}
         self._cat_stamps = _field_cat_stamps(self.root, sorted(set(shown.field)))
         try:
@@ -343,10 +424,12 @@ class ObjectBundle:
                 n_compact=n_compact,
                 listing=listing,
             )
+            _check_tile_owners(shown, tile, run_dir=cfg.out, listing=listing)
         except BaseException:
             self.close()
             raise
         mosaics = cat.mosaics
+        wcs_by_field = {f: WCS(m["wcs"]) for f, m in mosaics.items()}
         self.tile_keys = frozenset(t.key for t in self.tiles)
         self._field_by_key = {t.key: t.field for t in self.tiles}
         entries = [
@@ -355,6 +438,7 @@ class ObjectBundle:
                 shown.iloc[i],
                 mosaics[shown.field.iloc[i]],
                 compact=bool(small[i]),
+                wcs=wcs_by_field[shown.field.iloc[i]],
             )
             for i in range(len(shown))
         ]
@@ -380,18 +464,18 @@ class ObjectBundle:
         reason: str | None = None
         if (self.root / field / REDO_MARKER).exists():
             reason = (
-                f"Field {field} has an unfinished --redo; "
-                "rebuild this list, restart view, and reload to save verdicts"
+                f"Field {field} has an unfinished --redo. "
+                "Rebuild this list, restart view, and reload to save verdicts"
             )
         elif now != want:
             reason = (
-                f"Field {field} changed on disk since this viewer opened; "
-                "rebuild this list, restart view, and reload to save verdicts"
+                f"Field {field} changed on disk since this viewer opened. "
+                "Rebuild this list, restart view, and reload to save verdicts"
             )
         elif want == (None, None) and _stat_sig(self._listing) != self._listing_stamp:
             reason = (
-                f"{self._listing.name} changed on disk since this viewer opened; "
-                "restart view and reload to save verdicts"
+                f"{self._listing.name} changed on disk since this viewer opened. "
+                "Restart view and reload to save verdicts"
             )
         return reason
 
@@ -665,12 +749,14 @@ def main(cfg: Config, argv: list[str]) -> int:
     )
     p.add_argument("--name", default=None, help="Set the list's name in the viewer.")
     a = p.parse_args(argv)
+    if not 0 <= a.port <= 65535:  # noqa: PLR2004 TCP port range.
+        p.error("--port must be between 0 and 65535")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     listing = cfg.out / a.list
     if not listing.is_file():
         msg = (
             f"There's no {listing} yet. "
-            "Run jwst-peculiar rank, discover, like or compact first."
+            "Run jwst-peculiar rank, discover, like, or compact first."
         )
         raise SystemExit(msg)
     app = built_viewer()

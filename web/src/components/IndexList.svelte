@@ -166,6 +166,7 @@
           tabindex="-1"
           onclick={() => {
             onselect(i);
+            scroller?.focus({ preventScroll: true });
           }}
         >
           <span class="rank num">{t.rank}</span>

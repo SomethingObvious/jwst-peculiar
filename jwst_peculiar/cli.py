@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 from importlib import import_module
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import io
 from pathlib import Path
 import sys
@@ -96,6 +96,13 @@ def _step(step: str, rest: list[str]) -> int:
     return func(cfg, [step, *step_args] if module == "rank" else step_args)
 
 
+def _pkg_version() -> str:
+    try:
+        return version("jwst-peculiar")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one step of the object search."""
     # Piped output on Windows uses the ANSI code page, so printing a path with
@@ -111,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--version",
         action="version",
-        version=f"jwst-peculiar {version('jwst-peculiar')}",
+        version=f"jwst-peculiar {_pkg_version()}",
     )
     p.add_argument("step", choices=STEPS)
     p.add_argument(

@@ -9,7 +9,6 @@ import argparse
 from contextlib import closing
 from dataclasses import dataclass, replace
 import hashlib
-from itertools import compress
 import json
 from pathlib import Path
 import sys
@@ -26,16 +25,21 @@ import torch
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb import stage_e34 as e34
 from jwst_peculiar.tierb.backbone import (
-    CANONICAL_F0,
     derive_four_channel_inputs,
     read_safetensors_metadata,
 )
-from jwst_peculiar.tierb.cloud import stream_shards_fifo
+from jwst_peculiar.tierb.cloud import (
+    bf16_autocast,
+    file_sha256,
+    git_sha,
+    stream_shards_fifo,
+)
 from jwst_peculiar.tierb.deploy_laptop import (
     PASS_NAMES,
     WDDM_VRAM_FRACTION,
     configure_wddm_runtime,
 )
+from jwst_peculiar.tierb.harmonize import CANONICAL_F0
 from jwst_peculiar.tierb.manifold import artifact_gated_disagreement
 from jwst_peculiar.tierb.residuals import (
     RESIDUAL_PRESETS,
@@ -104,15 +108,10 @@ def _unet_moments(
         (len(nets), x4.shape[0], *x4.shape[2:]), device=x4.device, dtype=torch.float32
     )
     lv = torch.zeros_like(mu)
-    use_bf16 = x4.device.type == "cuda" and bool(
-        torch.cuda.is_bf16_supported(including_emulation=False)
-    )
     for score, ctx in zip(*masks, strict=True):
         x_in = x4 * (~ctx).to(dtype=x4.dtype)
         for m, net in enumerate(nets):
-            with torch.amp.autocast(
-                device_type=x4.device.type, dtype=torch.bfloat16, enabled=use_bf16
-            ):
+            with bf16_autocast(x4.device):
                 a, s = net(x_in, meta)
             mu[m] = torch.where(score, a.float(), mu[m])
             lv[m] = torch.where(score, s.float(), lv[m])
@@ -185,8 +184,8 @@ def _field_kernel(rk: dict[str, Floats], sid: str) -> Floats:
     field = sid.rsplit("_", 1)[0].removesuffix("_gold")
     if field not in rk:
         msg = (
-            f"Sky autocorrelation kernel missing for field {field!r}; "
-            "blind manifest must include non-gold shards for every field."
+            f"Sky autocorrelation kernel missing for field {field!r}. "
+            "The blind manifest must include non-gold shards for every field."
         )
         raise ValueError(msg)
     return rk[field]
@@ -221,7 +220,7 @@ def _unet_pass(ctx: _RunCtx) -> None:
     raw = make_guarded_checkerboard_masks()
     masks = (torch.from_numpy(raw[0]).to(ctx.dev), torch.from_numpy(raw[1]).to(ctx.dev))
     blind_path = Path(ctx.spec["blind"])
-    urls: list[str] = list(json.loads(blind_path.read_text(encoding="utf-8"))["train"])
+    urls: list[str] = list(json.loads(blind_path.read_bytes())["train"])
     rk = {
         k: v[0]
         for k, v in e34._measure_manifest_autocorr(
@@ -283,7 +282,7 @@ def ensemble(
 def _load_unet_shards(out: Path, n: int) -> tuple[list[str], npt.NDArray[np.float32]]:
     paths = sorted(out.glob("?????.npz"))
     if not paths:
-        msg = f"No U-Net shard caches found in {out}; run {STEP_RESIDUALS} first."
+        msg = f"No U-Net shard caches found in {out}. Run {STEP_RESIDUALS} first."
         raise ValueError(msg)
     id_parts: list[list[str]] = []
     row_parts: list[npt.NDArray[np.float32]] = []
@@ -296,27 +295,6 @@ def _load_unet_shards(out: Path, n: int) -> tuple[list[str], npt.NDArray[np.floa
         msg = f"The manifest holds {len(ids)} objects, not {n}."
         raise ValueError(msg)
     return ids, np.concatenate(row_parts, axis=0)
-
-
-def _filter_ref_blind_overlap(
-    ref: e34.ExtractedArchive,
-    blind: e34.ExtractedArchive,
-    *,
-    seed: int,
-    strict_blind: bool,
-) -> tuple[npt.NDArray[np.bool_], int]:
-    sep, _ = e34._nearest_sep_arcsec(
-        (blind.ra_deg, blind.dec_deg), (ref.ra_deg, ref.dec_deg)
-    )
-    keep = sep > e34.BLIND_MIN_SEP_ARCSEC
-    dropped = int(np.sum(~keep))
-    if dropped > 0 and strict_blind:
-        msg = (
-            f"seed={seed}: {dropped} reference row(s) lie within "
-            f'{e34.BLIND_MIN_SEP_ARCSEC:.0f}" of blind sky under strict_blind=True.'
-        )
-        raise RuntimeError(msg)
-    return keep, dropped
 
 
 def _try_resume_seed_scores(
@@ -356,32 +334,21 @@ def _score_one_seed(
     if blind.sample_ids != ids:
         msg = "U-Net and backbone rows differ."
         raise ValueError(msg)
-    keep, dropped = _filter_ref_blind_overlap(
-        ref, blind, seed=seed, strict_blind=bool(ctx.spec.get("strict_blind", False))
-    )
-    if dropped > 0:
-        sys.stderr.write(
-            f"[laptop_worker] seed={seed}: dropped {dropped} reference row(s) "
-            f'within {e34.BLIND_MIN_SEP_ARCSEC:.0f}" of blind sky.\n'
-        )
+    strict_blind = bool(ctx.spec.get("strict_blind", False))
+    ref, dropped = e34._filter_ref_overlap(ref, blind, strict_blind=strict_blind)
     dst = ctx.work / f"score_s{seed}"
     seed_prov: dict[str, Any] = {
-        "git_sha": e34._git_sha(),
-        "backbone_sha256": e34._file_sha256(Path(ctx.spec["backbones"][seed])),
-        "unet_sha256s": [e34._file_sha256(Path(p)) for p in ctx.spec["unets"]],
-        "ref_manifest_sha256": e34._file_sha256(Path(ctx.spec["ref"])),
-        "blind_manifest_sha256": e34._file_sha256(Path(ctx.spec["blind"])),
-        "strict_blind": bool(ctx.spec.get("strict_blind", False)),
+        "git_sha": git_sha(),
+        "backbone_sha256": file_sha256(Path(ctx.spec["backbones"][seed])),
+        "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
+        "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
+        "blind_manifest_sha256": file_sha256(Path(ctx.spec["blind"])),
+        "strict_blind": strict_blind,
         "max_ref": int(ctx.spec.get("max_ref", 0)),
         "ref_overlap_dropped": dropped,
     }
     saved = _try_resume_seed_scores(dst, want_prov=seed_prov, ids=ids)
     if saved is None:
-        ref = e34.ExtractedArchive(
-            sample_ids=list(compress(ref.sample_ids, keep)),
-            field_names=list(compress(ref.field_names, keep)),
-            **{k: v[keep] for k, v in e34._archive_arrays(ref).items()},
-        )
         blind = replace(blind, e3c_scores=unet_e3c)
         e34.run_engine4_and_blind(
             ref,
@@ -422,7 +389,15 @@ def _write_ensemble_outputs(
     with written(work / "ensemble_scores.npz") as tmp, tmp.open("wb") as fh:
         np.savez_compressed(fh, **payload)
     flags = payload["quarantine_seeds"]
-    score = np.where(flags.all(axis=0), -np.inf, payload["combined"])
+    quar_all = flags.all(axis=0)
+    score = np.where(quar_all, -np.inf, payload["combined"])
+    z_fused = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[
+        list(e34.FUSED_COMPONENTS)
+    ]
+    penalty = 1.0 - e34.ART_RHO_PENALTY * np.asarray(
+        payload["rho_art"], dtype=np.float64
+    )
+    exploit = np.where(quar_all, -np.inf, np.max(z_fused, axis=0) * penalty)
     # Exclude single-seed artefacts from the disagreement lane so steering
     # asymmetry between seeds cannot fill the queue.
     split = np.where(flags.any(axis=0), -np.inf, payload["ood"])
@@ -430,7 +405,7 @@ def _write_ensemble_outputs(
     ids = payload["sample_id"]
     q = split_budget_queue(
         score,
-        score,
+        exploit,
         split,
         emb,
         total=min(e34.TOP_SHORTLIST, len(ids)),
@@ -443,30 +418,39 @@ def _write_ensemble_outputs(
         ).to_csv(q_tmp, index=False)
 
 
+def _ckpt_meta(path: Path) -> dict[str, Any]:
+    if path.suffix == ".safetensors":
+        return dict(read_safetensors_metadata(path))
+    if path.suffix in {".pt", ".pth"}:
+        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        return dict(raw) if isinstance(raw, dict) else {}
+    return {}
+
+
 def _backbone_train_manifest_sha256(path: Path) -> str:
     if path.suffix == ".safetensors":
-        return read_safetensors_metadata(path).get("manifest_sha256", "").strip()
+        return str(_ckpt_meta(path).get("manifest_sha256") or "").strip()
     return ""
 
 
 def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
     return json.dumps(
         {
-            "git_sha": e34._git_sha(),
+            "git_sha": git_sha(),
+            "cache_version": e34.CACHE_VERSION,
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
+            "max_ref": int(ctx.spec.get("max_ref") or 0),
             "strict_blind": bool(ctx.spec.get("strict_blind", False)),
             "ref_disjoint_status": (
                 "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
             ),
-            "backbone_sha256s": [
-                e34._file_sha256(Path(p)) for p in ctx.spec["backbones"]
-            ],
+            "backbone_sha256s": [file_sha256(Path(p)) for p in ctx.spec["backbones"]],
             "backbone_train_manifest_sha256s": [
                 _backbone_train_manifest_sha256(Path(p)) for p in ctx.spec["backbones"]
             ],
-            "unet_sha256s": [e34._file_sha256(Path(p)) for p in ctx.spec["unets"]],
-            "ref_manifest_sha256": e34._file_sha256(Path(ctx.spec["ref"])),
-            "blind_manifest_sha256": e34._file_sha256(Path(ctx.spec["blind"])),
+            "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
+            "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
+            "blind_manifest_sha256": file_sha256(Path(ctx.spec["blind"])),
         },
         sort_keys=True,
     )
@@ -515,26 +499,18 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
 def _check_backbones(backbones: list[str], preset: str) -> None:
     for p_str in backbones:
         path = Path(p_str)
+        meta = _ckpt_meta(path)
         if path.suffix == ".safetensors":
-            meta = read_safetensors_metadata(path)
             unit = meta.get("flux_unit")
             if unit != "nJy":
-                msg = f"{path} has flux_unit={unit!r}; expected 'nJy'."
+                msg = f"{path} has flux_unit={unit!r}, expected 'nJy'."
                 raise RuntimeError(msg)
-            got_p = meta.get("preset")
-            if got_p and got_p != preset:
-                msg = (
-                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
-                )
-                raise ValueError(msg)
-        elif path.suffix in {".pt", ".pth"}:
-            raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            got_p = raw.get("preset") if isinstance(raw, dict) else None
-            if got_p and str(got_p) != preset:
-                msg = (
-                    f"{path} has preset={got_p!r}; ensemble.json requested {preset!r}."
-                )
-                raise ValueError(msg)
+        got_p = str(meta.get("preset") or "")
+        if got_p and got_p != preset:
+            msg = (
+                f"{path} has preset={got_p!r}, but ensemble.json requested {preset!r}."
+            )
+            raise ValueError(msg)
 
 
 def _check_unet_units(unets: list[str]) -> None:
@@ -543,27 +519,27 @@ def _check_unet_units(unets: list[str]) -> None:
         unit = meta.get("flux_unit")
         if unit != "nJy":
             msg = (
-                f"{path} has flux_unit={unit!r}; expected 'nJy'. "
+                f"{path} has flux_unit={unit!r}, expected 'nJy'. "
                 "Retrain Engine 3 in canonical nJy units."
             )
             raise RuntimeError(msg)
         gate = meta.get("c1_gate")
-        if gate is not None and gate != "pass":
+        if gate is None:
+            sys.stderr.write(
+                f"[laptop_worker] {path} records no c1_gate metadata. "
+                "Skipping calibration gate check.\n"
+            )
+        elif gate != "pass":
             msg = (
-                f"{path} has c1_gate={gate!r}; expected 'pass'. "
+                f"{path} has c1_gate={gate!r}, expected 'pass'. "
                 "Refusing U-Net weights with a non-passing c1_gate metadata flag."
             )
             raise RuntimeError(msg)
 
 
 def _checkpoint_seed(path: Path) -> str:
-    if path.suffix == ".safetensors":
-        return read_safetensors_metadata(path).get("seed", "").strip()
-    if path.suffix in {".pt", ".pth"}:
-        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        seed = raw.get("seed") if isinstance(raw, dict) else None
-        return "" if seed is None else str(seed).strip()
-    return ""
+    seed = _ckpt_meta(path).get("seed")
+    return "" if seed is None else str(seed).strip()
 
 
 def _check_distinct_seeds(paths: list[str], *, kind: str) -> None:
@@ -572,7 +548,7 @@ def _check_distinct_seeds(paths: list[str], *, kind: str) -> None:
         seed = _checkpoint_seed(Path(p))
         if not seed:
             sys.stderr.write(
-                f"[laptop_worker] {p} records no seed metadata; skipping seed check.\n"
+                f"[laptop_worker] {p} records no seed metadata. Skipping seed check.\n"
             )
         else:
             seeds.append(seed)
@@ -590,7 +566,7 @@ def _validate_spec(spec: dict[str, Any]) -> None:
     if len(backbones) != NUM_BACKBONES:
         msg = f"ensemble.json requires exactly {NUM_BACKBONES} backbone checkpoints."
         raise ValueError(msg)
-    if len({e34._file_sha256(Path(p)) for p in backbones}) != NUM_BACKBONES:
+    if len({file_sha256(Path(p)) for p in backbones}) != NUM_BACKBONES:
         msg = "ensemble.json backbones must have two distinct checkpoint weights."
         raise ValueError(msg)
     _check_backbones(backbones, str(spec.get("preset", "vit_l_plus_36")))
@@ -600,7 +576,7 @@ def _validate_spec(spec: dict[str, Any]) -> None:
         msg = "ensemble.json requires at least one U-Net checkpoint."
         raise ValueError(msg)
     _check_unet_units(unets)
-    if len({e34._file_sha256(Path(p)) for p in unets}) != len(unets):
+    if len({file_sha256(Path(p)) for p in unets}) != len(unets):
         msg = "ensemble.json unets must not repeat identical checkpoint weights."
         raise ValueError(msg)
     _check_distinct_seeds(unets, kind="unets")
@@ -610,7 +586,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--pass-name", required=True)
-    p.add_argument("--chunk-idx", type=int, default=0)
     p.add_argument("--start-row", type=int, default=0)
     p.add_argument("--end-row", type=int, default=0)
     p.add_argument("--n-objects", type=int, required=True)
@@ -633,8 +608,8 @@ def _resolve_n_objects(args: argparse.Namespace) -> int:
 def _unet_cache_dir(work: Path, spec: dict[str, Any]) -> Path:
     parts = [
         str(e34.CACHE_VERSION),
-        e34._file_sha256(Path(spec["blind"])),
-        *(e34._file_sha256(Path(p)) for p in spec["unets"]),
+        file_sha256(Path(spec["blind"])),
+        *(file_sha256(Path(p)) for p in spec["unets"]),
     ]
     digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12]
     return work / f"unet_{digest}"
@@ -661,8 +636,8 @@ def main(argv: list[str] | None = None) -> int:
                 got_n = len(blind.sample_ids)
                 msg = f"The blind manifest holds {got_n} objects, not {n}."
                 raise ValueError(msg)
-            if strict_blind:
-                _filter_ref_blind_overlap(ref, blind, seed=seed, strict_blind=True)
+            # Fail fast on strict_blind or gutted reference before the U-Net pass.
+            e34._filter_ref_overlap(ref, blind, strict_blind=strict_blind)
             # Release multi-GB per-seed archives before loading the second seed.
             del ref, blind
     elif stage == STEP_RESIDUALS:

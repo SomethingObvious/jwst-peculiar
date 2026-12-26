@@ -445,6 +445,9 @@ class DeconfoundedReferenceIndex:
         cone_arcsec: float = CONE_EXCLUSION_ARCSEC,
     ) -> None:
         arr = np.asarray(z_ref, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            msg = "z_ref must contain only finite values."
+            raise ValueError(msg)
         _validate_meta_len(meta, len(arr))
         norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), ENERGY_ZERO_TOL)
         self.z_ref = arr / norms
@@ -562,20 +565,14 @@ class DeconfoundedReferenceIndex:
         valid_idx = np.flatnonzero(n_valid >= take)
         if len(valid_idx) < min(n_pool, 20):
             return math.nan
-        base = np.array(
-            [
-                1.0
-                - float(
-                    np.mean(
-                        np.partition(
-                            sim[i],
-                            -(tk := max(1, round(take * int(n_valid[i]) / n_pool))),
-                        )[-tk:]
-                    )
-                )
-                for i in valid_idx.tolist()
-            ],
-            dtype=np.float64,
+        sub = np.sort(sim[valid_idx], axis=1)[:, ::-1]
+        tk = np.maximum(1, np.rint(take * n_valid[valid_idx] / n_pool).astype(np.intp))
+        base = (
+            1.0
+            - np.cumsum(np.where(np.isfinite(sub), sub, 0.0), axis=1)[
+                np.arange(len(valid_idx)), tk - 1
+            ]
+            / tk
         )
         med = float(np.median(base))
         mad = 1.4826 * float(np.median(np.abs(base - med)))
@@ -834,23 +831,9 @@ def _make_oof_splits(
     ]
 
 
-def _robust_tension_scores(
-    diff: Floats,
-    sed2: Floats,
-    sed_err: npt.NDArray[np.floating[Any]] | None,
-) -> Floats:
-    if sed_err is not None:
-        err = np.asarray(sed_err, dtype=np.float64)
-        err2 = err[:, None] if err.ndim == 1 else err
-        sigma_model = np.maximum(
-            1.4826 * np.median(np.abs(diff - np.median(diff, axis=0)), axis=0),
-            SCALE_ZERO_TOL,
-        )
-        denom = np.sqrt(np.maximum(err2, 0.0) ** 2 + sigma_model[None, :] ** 2)
-        resid = np.linalg.norm(diff / np.maximum(denom, SCALE_ZERO_TOL), axis=1)
-    else:
-        scale = np.maximum(np.std(sed2, axis=0), SCALE_ZERO_TOL)
-        resid = np.linalg.norm(diff / scale[None, :], axis=1)
+def _robust_tension_scores(diff: Floats, sed2: Floats) -> Floats:
+    scale = np.maximum(np.std(sed2, axis=0), SCALE_ZERO_TOL)
+    resid = np.linalg.norm(diff / scale[None, :], axis=1)
     med = float(np.median(resid))
     mad = max(1.4826 * float(np.median(np.abs(resid - med))), SCALE_ZERO_TOL)
     return np.asarray((resid - med) / mad, dtype=np.float64)
@@ -883,18 +866,39 @@ class _TensionCalibration:
     cols: Ints
     res_med: Floats
     res_scale: Floats
+    corr: Floats
     norm_med: float
     norm_mad: float
 
 
-def _rms_seen(resid: Floats) -> Floats:
-    """Average squared residuals over finite bins only, with NaN where none exist."""
+def _residual_corr(r_std: Floats) -> Floats:
+    n_cols = r_std.shape[1]
+    if n_cols <= 1 or len(r_std) < 2:  # noqa: PLR2004 Correlation requires >= 2 rows and columns.
+        return np.eye(n_cols, dtype=np.float64)
+    clipped = np.clip(r_std, -10.0, 10.0)
+    raw = np.atleast_2d(np.corrcoef(clipped, rowvar=False))
+    corr = np.where(np.isfinite(raw), np.clip(raw, -1.0, 1.0), 0.0)
+    np.fill_diagonal(corr, 1.0)
+    return np.asarray(corr, dtype=np.float64)
+
+
+def _wh_chi2_z(resid: Floats, *, corr: Floats | None = None) -> Floats:
+    """Return Satterthwaite Wilson-Hilferty chi-square z-scores over finite bins."""
     seen = np.isfinite(resid)
     cnt = np.sum(seen, axis=1)
+    k = np.maximum(cnt, 1).astype(np.float64)
     sq = np.sum(np.where(seen, resid, 0.0) ** 2, axis=1)
-    return np.asarray(
-        np.where(cnt > 0, np.sqrt(sq / np.maximum(cnt, 1)), np.nan), dtype=np.float64
-    )
+    # Use Satterthwaite effective dof so correlated colours (e.g. shared F444W
+    # anchor) do not over-correct 1- or 2-colour rows relative to complete rows.
+    if corr is None:
+        nu = k
+    else:
+        sf = seen.astype(np.float64)
+        denom = np.einsum("ni,ij,nj->n", sf, corr**2, sf)
+        nu = np.where(cnt > 0, (k**2) / np.maximum(denom, 1.0), 1.0)
+    t = 2.0 / (9.0 * nu)
+    z = (np.cbrt(sq / k) - (1.0 - t)) / np.sqrt(t)
+    return np.asarray(np.where(cnt > 0, z, np.nan), dtype=np.float64)
 
 
 def _column_matrix(x: npt.NDArray[np.floating[Any]]) -> Floats:
@@ -917,7 +921,9 @@ def _calibrate_tension(
     res_scale = np.maximum(
         1.4826 * np.median(np.abs(diff - res_med), axis=0), SCALE_ZERO_TOL
     )
-    norms = _rms_seen((diff - res_med) / res_scale)
+    r_std = (diff - res_med) / res_scale
+    corr = _residual_corr(r_std)
+    norms = _wh_chi2_z(r_std, corr=corr)
     norm_med = float(np.median(norms))
     norm_mad = 1.4826 * float(np.median(np.abs(norms - norm_med)))
     return _TensionCalibration(
@@ -925,6 +931,7 @@ def _calibrate_tension(
         cols=cols,
         res_med=res_med,
         res_scale=res_scale,
+        corr=corr,
         norm_med=norm_med,
         norm_mad=max(norm_mad, SCALE_ZERO_TOL),
     )
@@ -1004,6 +1011,17 @@ class NonCircularTensionMLP:
         self._calib = _calibrate_tension(self._fit_model(x_fit, y_fit), diff, cols)
         return self
 
+    def predict(self, m_achromatic: npt.NDArray[np.floating[Any]]) -> Floats:
+        """Predict reference SED columns from achromatic morphology."""
+        cal = self._calib
+        if cal is None:
+            msg = "NonCircularTensionMLP must be fitted before calling predict()."
+            raise RuntimeError(msg)
+        ma = np.asarray(m_achromatic, dtype=np.float64)
+        if len(ma) == 0:
+            return np.zeros((0, len(cal.cols)), dtype=np.float64)
+        return cal.model.predict(ma)
+
     def score(
         self,
         m_achromatic: npt.NDArray[np.floating[Any]],
@@ -1019,7 +1037,7 @@ class NonCircularTensionMLP:
         if len(ma) == 0:
             return np.zeros(0, dtype=np.float64)
         diff = sed2[:, cal.cols] - cal.model.predict(ma)
-        norms = _rms_seen((diff - cal.res_med) / cal.res_scale)
+        norms = _wh_chi2_z((diff - cal.res_med) / cal.res_scale, corr=cal.corr)
         return np.asarray((norms - cal.norm_med) / cal.norm_mad, dtype=np.float64)
 
     def fit_score(
@@ -1027,21 +1045,12 @@ class NonCircularTensionMLP:
         m_achromatic: npt.NDArray[np.floating[Any]],
         sed_measured: npt.NDArray[np.floating[Any]],
         *,
-        shape_feats: npt.NDArray[np.floating[Any]] | None = None,
         groups: npt.NDArray[Any] | None = None,
-        sed_err: npt.NDArray[np.floating[Any]] | None = None,
     ) -> Floats:
         """Predict OOF measured photometry strictly from achromatic morphology."""
         ma = np.asarray(m_achromatic, dtype=np.float64)
         sed2 = _column_matrix(sed_measured)
-        m_feat = (
-            np.hstack([ma, np.asarray(shape_feats, dtype=np.float64)])
-            if shape_feats is not None
-            else ma
-        )
-        return _robust_tension_scores(
-            self._oof_residuals(m_feat, sed2, groups), sed2, sed_err
-        )
+        return _robust_tension_scores(self._oof_residuals(ma, sed2, groups), sed2)
 
 
 def artifact_gated_disagreement(

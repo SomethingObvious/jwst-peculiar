@@ -89,8 +89,12 @@ def _short(path: Path, hdu: int | str) -> bool:
 
 def _local_files(cfg: Config) -> list[str]:
     out = []
-    for key in ("stars", "gaia", "artefacts", "label_model"):
-        val = getattr(cfg, key)
+    for key, val in (
+        ("stars", cfg.stars),
+        ("gaia", cfg.gaia),
+        ("artefacts", cfg.artefacts),
+        ("label_model", cfg.label_model),
+    ):
         if isinstance(val, Path) and val != HUB and not val.is_file():
             out.append(f"missing {key} file {val}")
     return out
@@ -128,7 +132,7 @@ def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
                 extra = f" (+{len(no_roll) - 5} more)" if len(no_roll) > 5 else ""  # noqa: PLR2004 preview cap
                 print(
                     f"note: {shown}{extra} lack PA_V3 and no roll: is set, so Gaia "
-                    "spike masking is off (halos stay masked; set roll: [angle, ...] "
+                    "spike masking is off (halos stay masked, set roll: [angle, ...] "
                     "and re-cut with --redo to mask spikes)"
                 )
     except (OSError, KeyError, IndexError) as err:
@@ -149,7 +153,7 @@ def _memory(cfg: Config, names: list[str], gone: set[str]) -> list[str]:
 
 
 def report(cfg: Config) -> list[str]:
-    """Check a config's fields, mosaics, device, weights and run folder."""
+    """Check a config's fields, mosaics, device, weights, and run folder."""
     names = cfg.field_names()
     missing = cfg.missing()
     print(f"{len(names)} fields, bands {', '.join(cfg.bands)}")

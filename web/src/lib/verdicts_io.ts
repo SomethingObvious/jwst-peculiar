@@ -1,22 +1,16 @@
 import { VERDICTS, type Bundle, type Verdict, type VerdictRecord } from './types';
+import { separation } from './wcs';
 
 export type Change = Partial<Pick<VerdictRecord, 'verdict' | 'star' | 'note'>>;
 export type Pending = Change & { key: string; ra?: number; dec?: number };
 
-export function movedOver(
+export const movedOver = (
   ra1: number,
   dec1: number,
   ra2: number,
   dec2: number,
   maxArcsec = 0.3,
-): boolean {
-  const cos = Math.cos((((dec1 + dec2) / 2) * Math.PI) / 180);
-  let dra = Math.abs(ra1 - ra2) % 360;
-  if (dra > 180) {
-    dra = 360 - dra;
-  }
-  return Math.hypot(dra * cos, dec1 - dec2) * 3600 > maxArcsec;
-}
+): boolean => separation(ra1, dec1, ra2, dec2) * 3600 > maxArcsec;
 
 function finiteCoord(v: unknown): number | undefined {
   if (typeof v === 'number') {
@@ -43,7 +37,7 @@ export function recordMoved(
 
 const FORMULA_SAFE = /^'*[=+\-@\t\r]/u;
 const FORMULA_QUOTED = /^'+[=+\-@\t\r]/u;
-export const csvSafe = (s: string): string => (FORMULA_SAFE.test(s) ? `'${s}` : s);
+const csvSafe = (s: string): string => (FORMULA_SAFE.test(s) ? `'${s}` : s);
 const csvUnescape = (s: string) => (FORMULA_QUOTED.test(s) ? s.slice(1) : s);
 
 export const isVerdict = (x: unknown): x is Verdict => VERDICTS.some((d) => d.id === x);

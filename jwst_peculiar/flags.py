@@ -196,7 +196,7 @@ class StampBoxes:
         return n
 
     def uncovered(self, colour: list[Band]) -> Bools:
-        """Say which stamps exceed 0.5% uncovered sky, NaN or zero, in a colour band."""
+        """Say which stamps exceed 0.5% uncovered sky, NaN, or zero in a colour band."""
         out = np.zeros(len(self.t), bool)
         for b in colour:
             cov = (np.isfinite(b.raw) & (b.raw != 0)).astype(np.float32)
@@ -283,38 +283,38 @@ def on_spikes(
     return hit
 
 
-def merged(t: pd.DataFrame, bad: Bools) -> Bools:
-    """Say which deblended pieces sit in the stamp of their parent's brightest piece."""
+def _parent_pieces(
+    t: pd.DataFrame, *, exclude: Bools | None = None, min_ratio: float = 0.0
+) -> Bools:
     out = np.zeros(len(t), bool)
     x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
     flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
     for idx in t.groupby("parent").indices.values():
         pos = np.asarray(idx, int)
-        keep = pos[~bad[pos]]
+        keep = pos[~exclude[pos]] if exclude is not None else pos
         if len(keep) <= 1:
             continue
         top = keep[int(np.argmax(np.nan_to_num(flux[keep], nan=-np.inf)))]
         if not np.isfinite(flux[top]) or flux[top] <= 0.0:
             continue
         inside = np.maximum(abs(x[keep] - x[top]), abs(y[keep] - y[top])) < half[top]
-        out[keep[inside & (keep != top)]] = True
+        mask = inside & (keep != top)
+        if min_ratio > 0.0:
+            mask &= flux[top] >= min_ratio * flux[keep]
+        out[keep[mask]] = True
     return out
+
+
+def merged(t: pd.DataFrame, bad: Bools) -> Bools:
+    """Say which deblended pieces sit in the stamp of their parent's brightest piece."""
+    return _parent_pieces(t, exclude=bad)
 
 
 def faint_piece(t: pd.DataFrame) -> Bools:
     """Say which pieces sit in the stamp of a far brighter piece of their parent."""
     # `merged` picks its brightest from the unflagged rows, so a flagged galaxy's
     # pieces pass.
-    out = np.zeros(len(t), bool)
-    x, y = sky_xy(t.ra, t.dec, mid_sky(t)).T
-    flux, half = t.segment_flux.to_numpy(float), t.half.to_numpy(float)
-    for idx in t.groupby("parent").indices.values():
-        top = idx[int(np.argmax(np.nan_to_num(flux[idx], nan=-np.inf)))]
-        if not np.isfinite(flux[top]) or flux[top] <= 0.0:
-            continue
-        inside = np.maximum(abs(x[idx] - x[top]), abs(y[idx] - y[top])) < half[top]
-        out[idx[inside & (idx != top) & (flux[top] >= FAINTER * flux[idx])]] = True
-    return out
+    return _parent_pieces(t, min_ratio=FAINTER)
 
 
 def known_stars(cfg: Config) -> pd.DataFrame:

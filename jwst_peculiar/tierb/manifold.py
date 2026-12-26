@@ -831,23 +831,9 @@ def _make_oof_splits(
     ]
 
 
-def _robust_tension_scores(
-    diff: Floats,
-    sed2: Floats,
-    sed_err: npt.NDArray[np.floating[Any]] | None,
-) -> Floats:
-    if sed_err is not None:
-        err = np.asarray(sed_err, dtype=np.float64)
-        err2 = err[:, None] if err.ndim == 1 else err
-        sigma_model = np.maximum(
-            1.4826 * np.median(np.abs(diff - np.median(diff, axis=0)), axis=0),
-            SCALE_ZERO_TOL,
-        )
-        denom = np.sqrt(np.maximum(err2, 0.0) ** 2 + sigma_model[None, :] ** 2)
-        resid = np.linalg.norm(diff / np.maximum(denom, SCALE_ZERO_TOL), axis=1)
-    else:
-        scale = np.maximum(np.std(sed2, axis=0), SCALE_ZERO_TOL)
-        resid = np.linalg.norm(diff / scale[None, :], axis=1)
+def _robust_tension_scores(diff: Floats, sed2: Floats) -> Floats:
+    scale = np.maximum(np.std(sed2, axis=0), SCALE_ZERO_TOL)
+    resid = np.linalg.norm(diff / scale[None, :], axis=1)
     med = float(np.median(resid))
     mad = max(1.4826 * float(np.median(np.abs(resid - med))), SCALE_ZERO_TOL)
     return np.asarray((resid - med) / mad, dtype=np.float64)
@@ -1059,21 +1045,12 @@ class NonCircularTensionMLP:
         m_achromatic: npt.NDArray[np.floating[Any]],
         sed_measured: npt.NDArray[np.floating[Any]],
         *,
-        shape_feats: npt.NDArray[np.floating[Any]] | None = None,
         groups: npt.NDArray[Any] | None = None,
-        sed_err: npt.NDArray[np.floating[Any]] | None = None,
     ) -> Floats:
         """Predict OOF measured photometry strictly from achromatic morphology."""
         ma = np.asarray(m_achromatic, dtype=np.float64)
         sed2 = _column_matrix(sed_measured)
-        m_feat = (
-            np.hstack([ma, np.asarray(shape_feats, dtype=np.float64)])
-            if shape_feats is not None
-            else ma
-        )
-        return _robust_tension_scores(
-            self._oof_residuals(m_feat, sed2, groups), sed2, sed_err
-        )
+        return _robust_tension_scores(self._oof_residuals(ma, sed2, groups), sed2)
 
 
 def artifact_gated_disagreement(

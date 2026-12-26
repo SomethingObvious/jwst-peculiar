@@ -8,6 +8,7 @@ import math
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from scipy.special import logsumexp
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
@@ -517,7 +518,7 @@ def _break_templates(
     rest_um: float,
     fn: Callable[[Floats, float], Floats],
 ) -> Floats:
-    # Keep only redshifts where measured filters straddle the break; otherwise a
+    # Keep only redshifts where measured filters straddle the break. Otherwise, a
     # one-sided constant or power law mimics the null continuum.
     rows = [
         fn(lam, z)
@@ -608,12 +609,12 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         + [
             np.exp(b * log_r + g * log_r**2)
             for b in (-0.5, 0.5, 1.2)
-            for g in (-0.8, -0.3, 0.3, 0.8)
+            for g in (-0.8, -0.3, 0.3)
         ]
     )
     heii_cont, heii_line, heii_null = _heii_coupled_templates(lam, dlam, null_cont)
     # Keep Lyman-alpha-absorbed continua (z = 5..10) separate so taking max(smooth,
-    # lya) avoids diluting smooth-galaxy priors; line classes also get z = 5..16 so
+    # lya) avoids diluting smooth-galaxy priors. Line classes also get z = 5..16 so
     # z > 10 dropouts never mimic [O III].
     null_lya = _lya_null_bank(lam, null_cont, z_hi=10.0, steps=41)
     null_lya_hi = _lya_null_bank(lam, null_cont, z_hi=16.0, steps=61)
@@ -628,13 +629,13 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         ]),
         "lrd": _break_templates(
             lam,
-            (4.5, 6.0, 7.5, 9.0),
+            (4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5),
             rest_um=BALMER_BREAK_REST_UM,
             fn=_lrd_vshape_template,
         ),
         "dropout_z10": _break_templates(
             lam,
-            (10.5, 12.0, 14.0, 16.0),
+            (10.5, 11.2, 12.0, 13.0, 14.0, 16.0),
             rest_um=LYA_1216_REST_UM,
             fn=_dropout_template,
         ),
@@ -657,22 +658,10 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
 def _logsumexp_mean(log_z: Floats) -> Floats:
     if log_z.shape[1] == 0:
         return np.full(log_z.shape[0], -np.inf, dtype=np.float64)
-    m_max = np.max(log_z, axis=1)
-    finite = np.isfinite(m_max)
-    safe_max = np.where(finite, m_max, 0.0)[:, None]
-    shifted = np.where(finite[:, None], log_z - safe_max, -np.inf)
-    sum_exp = np.sum(np.exp(shifted), axis=1)
-    ok = finite & (sum_exp > 0.0)
-    return np.asarray(
-        np.where(
-            ok,
-            np.where(ok, m_max, 0.0)
-            + np.log(np.maximum(sum_exp, 1e-300))
-            - math.log(log_z.shape[1]),
-            -np.inf,
-        ),
-        dtype=np.float64,
+    out = np.asarray(
+        logsumexp(log_z, axis=1) - math.log(log_z.shape[1]), dtype=np.float64
     )
+    return np.asarray(np.where(np.isfinite(out), out, -np.inf), dtype=np.float64)
 
 
 def _one_param_log_evidence(ctx: _SedChunkContext, templates: Floats) -> Floats:

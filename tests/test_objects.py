@@ -1584,7 +1584,7 @@ def test_verdicts_saved_by_a_spreadsheet_still_load(port: int, listed: Config) -
     assert got_a3["verdict"] == "known"
     assert got_a3["star"] is True
     assert got_a3["note"] == "'=note"
-    # Hand-edited short rows with missing trailing cells must still load cleanly.
+    # Hand-edited short rows with missing trailing cells must still load without error.
     with (listed.out / "verdicts.csv").open("a", encoding="utf-8", newline="") as f:
         f.write("a:2,known\n")
     assert read_verdicts(listed.out)["a:2"]["note"] == ""
@@ -2246,7 +2246,7 @@ def test_export_scopes_verdicts_to_listed_keys(listed: Config, tmp_path: Path) -
 
 
 def test_encoder_width_mismatch_and_zero_n_and_image_only(tmp_path: Path) -> None:
-    """Mismatched model width fails cleanly; --image-only skips model; n<=0 empty."""
+    """Check model width mismatch error, --image-only bypass, and empty n<=0 output."""
     e = np.eye(4, dtype=np.float32)
     t = pd.DataFrame({
         "id": [f"f:{i}" for i in range(4)],
@@ -2286,7 +2286,7 @@ def test_encoder_width_mismatch_and_zero_n_and_image_only(tmp_path: Path) -> Non
 def test_interrupted_redo_is_retried_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dies_in: str
 ) -> None:
-    """A redo interrupted mid-field unlinks markers so the next cut retries cleanly."""
+    """An interrupted redo unlinks markers so the next cut re-runs the field."""
     cfg = dataclasses.replace(half_blank(tmp_path), tile=0)
     folder = cfg.out / "fields" / "a"
     folder.mkdir(parents=True)
@@ -2460,7 +2460,7 @@ def test_wave_m29_tile_owner_and_ssh_tunnel_host(tmp_path: Path, port: int) -> N
         vars(view)["_check_tile_owners"](
             shown, pd.Series([0]), run_dir=tmp_path, listing=tmp_path / "picks.csv"
         )
-    # Matching tile owner passes; a stale lane file must not override compact.csv.
+    # Matching tile owner passes. A stale lane file must not override compact.csv.
     (tmp_path / "compact_blue.csv").write_text("id,tile\na:9,1\n", encoding="utf-8")
     vars(view)["_check_tile_owners"](
         shown, pd.Series([1]), run_dir=tmp_path, listing=tmp_path / "picks.csv"
@@ -2478,7 +2478,7 @@ def test_wave_m29_tile_owner_and_ssh_tunnel_host(tmp_path: Path, port: int) -> N
         vars(view)["_check_tile_owners"](
             shown, pd.Series([0]), run_dir=bad_dir, listing=bad_dir / "picks.csv"
         )
-    # L3: SSH-forwarded loopback port with matching Origin is accepted; mismatch is 403.
+    # SSH-forwarded loopback port with matching Origin is accepted. A mismatch is 403.
     assert (
         _ask(
             port,

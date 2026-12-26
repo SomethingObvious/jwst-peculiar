@@ -33,7 +33,6 @@ class RunConfig:
     drive_dir: Path
     stamps_tar: str = "primer_stamps.tar"
     run_euclid_patch_ood: bool = True
-    patch_batch: int = 256
 
 
 def unpack_to_local(drive_dir: Path, tar_name: str, dest: Path) -> Path:
@@ -244,4 +243,4 @@ def run(cfg: RunConfig, *, local_dir: Path = Path("/content")) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if cfg.run_euclid_patch_ood:
         work = unpack_to_local(cfg.drive_dir, cfg.stamps_tar, local_dir / "work_stamps")
-        run_euclid_patch_ood(work, out_dir, cfg.patch_batch)
+        run_euclid_patch_ood(work, out_dir)

@@ -809,7 +809,7 @@ def test_wave_m4_provenance_deblend_and_preset_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="exported for preset"):
         load_backbone_checkpoint(model, st_path, preset="vit_l_plus_36")
     load_backbone_checkpoint(model, st_path, preset="tiny")
-    # SEP flag bit 1 marks deblended sources and must be kept; bit 2 is dropped.
+    # SEP flag bit 1 marks deblended sources and must be kept. Bit 2 is dropped.
     tbl = fits.BinTableHDU.from_columns([
         fits.Column(name="ra", format="D", array=[10.0, 10.1, 10.2]),
         fits.Column(name="dec", format="D", array=[1.0, 1.1, 1.2]),
@@ -843,7 +843,7 @@ def test_wave_m4_recon_stream_ema_and_nonfinite_guards(
         sid, idx = pick_stream(s_packed, packed)
         live_b = set(s_packed.batch_idx[s_packed.stream_id == sid].tolist())
         assert set(packed.batch_idx[idx].tolist()).issubset(live_b)
-    # Fresh runs ramp EMA decay; resumed and warm-start runs keep constant 0.9998.
+    # Fresh runs ramp EMA decay. Resumed and warm-start runs keep constant 0.9998.
     fresh = vars(cloud_mod)["_init_training_state"](
         "tiny", work_dir=tmp_path / "f", lr=1e-3, device=torch.device("cpu")
     )
@@ -1936,7 +1936,7 @@ def test_sed_surprise_groups_observed_band_patterns(
     # Row 3 has only 2 bands (unmeasured for SED BF) and must score 0, not top-ranked.
     phot[3, names.index("f115w")] = (2.0, 0.2)
     phot[3, names.index("f444w")] = (2.0, 0.2)
-    out = vars(stage_e34)["_sed_surprise"](phot, 4)
+    out = vars(stage_e34)["_sed_bayes_table"](phot, 4)[0]
     assert sorted(seen_widths) == [4, 5]
     assert np.all(np.isfinite(out))
     assert float(out[3]) == 0.0
@@ -2222,7 +2222,7 @@ def test_view_run_refuses_nonempty_dir_and_moved_positions(tmp_path: Path) -> No
     (out / "keep.txt").unlink()
     assert view_run.main(args) == 0
     save_verdict(out, "cosmos_000000", "interesting")
-    # Re-running with identical positions succeeds; shifting the sky fails both guards.
+    # Re-running with identical positions succeeds. Shifting the sky fails both guards.
     assert view_run.main(args) == 0
     rep_path = work / "blind_discovery_report.json"
     rep = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -2308,7 +2308,7 @@ def test_a_blind_run_opens_in_the_viewer(tmp_path: Path) -> None:
         )
         assert png0.shape == (384, 384, 3)
         assert not png0[256:].any()
-        # Sample 0 aligns wide+core star upper-right; sample 1 puts core lower-left.
+        # Sample 0 aligns wide+core star upper-right. Sample 1 puts core lower-left.
         assert min(int(png0[48:58, 72:82, c].max()) for c in (0, 2)) > 100
         assert int(png1[90:100, 28:38, 2].max()) > 100
         assert int(png1[48:58, 72:82, 2].max()) == 0
@@ -3081,7 +3081,7 @@ def test_stage_e34_stratified_weights_autocorr_and_flagged_recall() -> None:
     fids = np.array([0] * 12 + [1] * 64 + [4] * 12, dtype=np.intp)
     strata = np.array([0] * 10 + [1, 1] + [0] * 32 + [1] * 32 + [0] * 12, dtype=np.intp)
     groups = vars(stage_e34)["_stratified_groups"](fids, strata)
-    # Sparse 2-row stratum merges; 32/32 stays split and never collides with fid 4.
+    # Sparse 2-row stratum merges. The 32/32 stratum stays split and never collides.
     assert len(np.unique(groups[:12])) == 1
     assert len(np.unique(groups[12:76])) == 2
     assert set(groups[12:76]).isdisjoint(set(groups[76:]))
@@ -3901,7 +3901,7 @@ def test_wave_m21_per_prog_cohort_search() -> None:
     from jwst_peculiar.tierb import manifold
 
     rng = np.random.default_rng(21)
-    # 50 tight in-cone rows in prog 1 force _expand_prog; 55 distant in-cone + 5 clean
+    # 50 tight in-cone rows in prog 1 force _expand_prog. Another 55 distant + 5 clean
     # rows in multi-bit prog 3 hit the cutoff skip and bitwise mask exclusion.
     ref_m = manifold.ReferenceMetadata(
         ra_deg=np.concatenate([
@@ -4236,7 +4236,7 @@ def test_wave_m23_lane_diversity_ref_guard_and_queue_id_check(tmp_path: Path) ->
     from jwst_peculiar.tierb import view_run
 
     n = 40
-    # Group 0 dominates top scores; H4 caps must pull group 1 into exploit/disagree.
+    # Group 0 dominates top scores. Group caps must pull group 1 into exploit/disagree.
     groups = np.array([0] * 30 + [1] * 10, dtype=np.intp)
     scores = np.concatenate([np.linspace(100.0, 71.0, 30), np.linspace(50.0, 41.0, 10)])
     q = split_budget_queue(
@@ -4924,7 +4924,7 @@ def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
     assert np.isfinite(z_od).all()
     assert float(np.max(np.abs(z_od))) < 50.0
 
-    # BOM-prefixed manifest reads cleanly in stage_e34.
+    # BOM-prefixed manifest loads in stage_e34.
     bom_manifest = tmp_path / "bom.json"
     bom_manifest.write_bytes(
         b'\xef\xbb\xbf{"train": ["file:///a.tar"], "shard_sha256": {"a.tar": "aa"}}'
@@ -4992,3 +4992,96 @@ def test_wave_m35_het_host_centering() -> None:
     wht_sparse[:, 24:40, 24:40] = 1.0
     centered_sparse = vars(stage_e34)["_center_het_host"](flux, host_biased, wht_sparse)
     assert np.allclose(centered_sparse, host_biased)
+
+
+def _phot_stub_arch(bp: npt.NDArray[np.float32]) -> stage_e34.ExtractedArchive:
+    n = len(bp)
+    return stage_e34.ExtractedArchive(
+        sample_ids=[f"s{i}" for i in range(n)],
+        field_names=["f"] * n,
+        ra_deg=np.zeros(n, dtype=np.float64),
+        dec_deg=np.zeros(n, dtype=np.float64),
+        z_cls=np.zeros((n, 4), dtype=np.float32),
+        z_spec=np.zeros((n, 0), dtype=np.float32),
+        u_obs=np.zeros((n, 11), dtype=np.float64),
+        e3c_scores=np.zeros((n, 4), dtype=np.float32),
+        phot_vec=np.zeros((n, 4), dtype=np.float32),
+        band_phot=bp,
+    )
+
+
+def test_wave_m38_phot_chi2_knn() -> None:
+    """Verify empirical LOO phot chi2 k-NN scoring, SNR gating, and subset fallback."""
+    rng = np.random.default_rng(38)
+    cols = [0, 2, 5, 9, 14, 20]
+    lam = stage_e34.SED_LAM_UM[cols]
+    ref_phot = np.full((240, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    for i in range(240):
+        f = float(rng.uniform(20.0, 80.0)) * np.power(
+            lam / 2.0, float(rng.normal(0.2, 0.25))
+        )
+        ref_phot[i, cols, 0] = (f + rng.normal(0.0, 0.5, size=len(cols))).astype(
+            np.float32
+        )
+        ref_phot[i, cols, 1] = 0.5
+    bl_phot = np.full((4, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    base = 40.0 * np.power(lam / 2.0, 0.2)
+    notch = base.copy()
+    notch[3] *= 0.05
+    # Row 0: normal, Row 1: notch, Row 2: negative flux, Row 3: two extra bands.
+    for r_i, arr in enumerate((base, notch, np.full_like(lam, -5.0), notch)):
+        bl_phot[r_i, cols, 0] = arr.astype(np.float32)
+        bl_phot[r_i, cols, 1] = 0.5
+    bl_phot[3, 1] = (35.0, 0.5)
+    bl_phot[3, 3] = (35.0, 0.5)
+    z_phot = vars(stage_e34)["_phot_chi2_knn_ood"](
+        _phot_stub_arch(ref_phot), _phot_stub_arch(bl_phot), seed=38
+    )
+    assert np.isfinite(z_phot[0])
+    assert z_phot[1] > z_phot[0] + 2.0
+    assert np.isnan(z_phot[2])
+    assert np.isclose(z_phot[3], z_phot[1], atol=1e-6)
+
+
+def test_wave_m38_diagnostics_and_viewer_balmer(tmp_path: Path) -> None:
+    """Verify diagnostic array persistence and viewer Balmer subtraction parity."""
+    from jwst_peculiar.tierb import view_run
+
+    n_bands = len(stage_e34.PHOT_BANDS)
+    bl_phot = np.full((4, n_bands, 2), np.nan, dtype=np.float32)
+    _, sed_lnb = vars(stage_e34)["_sed_bayes_table"](bl_phot, 4)
+    assert sed_lnb.shape == (4, len(spectral_mod.SED_CLASS_KEYS))
+    sc = vars(stage_e34)["_BlindScores"](
+        ax1=np.zeros(4),
+        ax2=np.zeros(4),
+        ax3=np.zeros(4),
+        ax4=np.zeros(4),
+        ax_patch=np.zeros(4),
+        components=np.zeros((7, 4)),
+        combined=np.zeros(4),
+        ranks=np.arange(1, 5, dtype=np.intp),
+        rho_art=np.zeros(4),
+        quarantine=np.zeros(4, dtype=np.bool_),
+        fids=np.zeros(4, dtype=np.intp),
+        sae_rho=np.full(4, 0.1),
+        spike=np.full(4, 0.2),
+        sed_lnb=sed_lnb,
+        phot_ood=np.zeros(4),
+    )
+    npz_path = tmp_path / "blind_scores.npz"
+    vars(stage_e34)["_save_blind_scores"](
+        npz_path, _phot_stub_arch(bl_phot), sc, summary={}
+    )
+    with np.load(npz_path, allow_pickle=False) as z:
+        for key in ("sae_rho", "spike", "sed_lnb", "sed_keys", "phot_ood"):
+            assert key in z.files
+        assert z["sed_lnb"].shape == (4, len(spectral_mod.SED_CLASS_KEYS))
+    bb_phot = np.full((n_bands, 2), np.nan, dtype=np.float64)
+    bb_cols = [0, 1, 2, 4, 8, 12, 17, 22]
+    bb_phot[bb_cols, 0] = np.where(
+        stage_e34.SED_LAM_UM[bb_cols] < 0.3646 * 7.0, 12.0, 100.0
+    )
+    bb_phot[bb_cols, 1] = 2.0
+    _, text = vars(view_run)["_sed"](bb_phot)
+    assert "[O III]" not in text
+    assert "He II" not in text

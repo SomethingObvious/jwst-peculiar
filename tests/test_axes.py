@@ -475,7 +475,7 @@ def test_check_stale_tiles_ignores_unreadable_mosaic_under_tile(
     vars(cut)["_check_stale_tiles"](cfg, ["a"])
     with pytest.raises(SystemExit, match="Stale field/tile"):
         vars(cut)["_check_stale_tiles"](cfg, ["a~0-1"])
-    # Shrinking tile size (4000 -> 2000) keeps old names as a subset; stamp catches it.
+    # Shrinking tile size from 4000 to 2000 leaves a subset. The stamp catches it.
     (cfg.out / cut.TILE_STAMP).write_text("4000\n", encoding="utf-8")
     smaller = replace(cfg, tile=2000)
     with pytest.raises(SystemExit, match="tile: 4000, not 2000"):
@@ -1091,7 +1091,7 @@ def test_wave_m28_union_miri_rejects_overlap() -> None:
     shifted = np.pad(base_map[1:, :], ((0, 1), (0, 0)))
     assert len(union((base_t, base_map), (extra_t, shifted), b_ref)[0]) == 1
     # Sub-threshold base noise must not suppress a bright overlapping MIRI source,
-    # while a fully covered ring still drops cleanly via the post-mask orphan guard.
+    # while a fully covered ring still drops via the post-mask orphan guard.
     faint_t = base_t.assign(sn=[3.0])
     assert len(union((faint_t, base_map), (extra_t, shifted), b_ref)[0]) == 2
     assert len(union((faint_t, base_map), (extra_t, base_map.copy()), b_ref)[0]) == 1

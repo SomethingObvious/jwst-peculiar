@@ -33,7 +33,7 @@ export type Incoming = Partial<Omit<VerdictRecord, 'verdict'>> & {
   verdict?: string | null;
 };
 
-export function toVerdictRecord(v: Incoming): VerdictRecord {
+function toVerdictRecord(v: Incoming): VerdictRecord {
   return {
     verdict: isVerdict(v.verdict) ? v.verdict : null,
     star: Boolean(v.star),
@@ -42,9 +42,9 @@ export function toVerdictRecord(v: Incoming): VerdictRecord {
   };
 }
 
-export type LocalRecord = VerdictRecord & { ra?: number; dec?: number };
+type LocalRecord = VerdictRecord & { ra?: number; dec?: number };
 
-export function readLocalVerdicts(
+function readLocalVerdicts(
   localKey: string,
   coords: ReadonlyMap<string, [number, number]>,
 ): [string, VerdictRecord][] {
@@ -61,32 +61,6 @@ export function readLocalVerdicts(
     out.push([k, toVerdictRecord(rec)]);
   }
   return out;
-}
-
-export function writeLocalVerdicts(
-  localKey: string,
-  entries: Iterable<[string, VerdictRecord]>,
-  coords: ReadonlyMap<string, [number, number]>,
-): boolean {
-  const existing = (readJson(localKey) as Record<string, LocalRecord> | null) ?? {};
-  const out: Record<string, LocalRecord> = { ...existing };
-  for (const [k, v] of entries) {
-    const pos = coords.get(k);
-    const prev = existing[k];
-    if (!pos) {
-      out[k] = prev ? { ...prev, ...v } : v;
-      continue;
-    }
-    if (
-      prev &&
-      recordMoved(prev as unknown as Record<string, unknown>, pos) &&
-      (prev.updated || '') > v.updated
-    ) {
-      continue;
-    }
-    out[k] = { ...v, ra: pos[0], dec: pos[1] };
-  }
-  return writeJson(localKey, out);
 }
 
 export function applySnapshotToMap(
@@ -127,9 +101,9 @@ export function mergeLocalIntoMap(
     }
     // Older builds stored every published verdict alongside visitor edits using
     // server stamps without milliseconds. Let local win outright only for
-    // millisecond browser stamps; compare older stamps against verdicts.json.
-    // ponytail: starring a published verdict still copies the full record locally;
-    // split into per-field overlays if published corrections must flow under stars.
+    // millisecond browser stamps. Compare older stamps against verdicts.json.
+    // ponytail: starring a published verdict still copies the full record locally.
+    // Split into per-field overlays if published corrections must flow under stars.
     const pub = published.get(k);
     if (pub !== undefined && !/\.\d{3}Z$/u.test(v.updated) && pub >= v.updated) {
       continue;
@@ -148,14 +122,29 @@ export function writeChangedLocal(
   map: ReadonlyMap<string, VerdictRecord>,
   coords: ReadonlyMap<string, [number, number]>,
 ): boolean {
-  const entries: [string, VerdictRecord][] = [];
+  const existing = (readJson(localKey) as Record<string, LocalRecord> | null) ?? {};
+  const out: Record<string, LocalRecord> = { ...existing };
   for (const k of changedKeys) {
     const v = map.get(k);
-    if (v) {
-      entries.push([k, v]);
+    if (!v) {
+      continue;
     }
+    const pos = coords.get(k);
+    const prev = existing[k];
+    if (!pos) {
+      out[k] = prev ? { ...prev, ...v } : v;
+      continue;
+    }
+    if (
+      prev &&
+      recordMoved(prev as unknown as Record<string, unknown>, pos) &&
+      (prev.updated || '') > v.updated
+    ) {
+      continue;
+    }
+    out[k] = { ...v, ra: pos[0], dec: pos[1] };
   }
-  return writeLocalVerdicts(localKey, entries, coords);
+  return writeJson(localKey, out);
 }
 
 export function formatOrphanNotice(
@@ -194,18 +183,18 @@ export interface WrittenSlot {
   stale: boolean;
 }
 
-export interface RecoveredSlot {
+interface RecoveredSlot {
   storageKey: string;
   item: Pending;
 }
 
-export function samePending(a: Pending, b: Pending): boolean {
+function samePending(a: Pending, b: Pending): boolean {
   return (
     a.key === b.key && a.verdict === b.verdict && a.star === b.star && a.note === b.note
   );
 }
 
-export function matchesTile(
+function matchesTile(
   p: Pending,
   coords: ReadonlyMap<string, [number, number]>,
 ): boolean {
@@ -249,23 +238,6 @@ export function resolvePendingStorageKey(
   return `${primary}@${suffix}`;
 }
 
-export function mergeSlotForWrite(
-  slot: OwnSlot,
-  written: WrittenSlot | undefined,
-  item: Pending,
-  delta: Pending,
-): Pending {
-  if (slot.status !== 'ok') {
-    return { ...item, ...delta };
-  }
-  if (!written) {
-    return { ...item, ...slot.item, ...delta };
-  }
-  return written.stale
-    ? { ...slot.item, ...item, ...delta }
-    : { ...slot.item, ...delta };
-}
-
 export function resolveSlotForSend(
   slot: OwnSlot,
   written: WrittenSlot | undefined,
@@ -278,6 +250,15 @@ export function resolveSlotForSend(
     return { ...item, ...slot.item };
   }
   return written.stale ? { ...slot.item, ...item } : slot.item;
+}
+
+export function mergeSlotForWrite(
+  slot: OwnSlot,
+  written: WrittenSlot | undefined,
+  item: Pending,
+  delta: Pending,
+): Pending {
+  return { ...resolveSlotForSend(slot, written, item), ...delta };
 }
 
 export function loadStoredPending(
@@ -341,7 +322,7 @@ export function shouldClearSlot(
   );
 }
 
-export const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 15_000;
 
 export function fetchVerdicts(url: string): Promise<Response> {
   return fetch(url, {

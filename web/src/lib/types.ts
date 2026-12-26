@@ -1,6 +1,6 @@
 import type { WcsCards } from './wcs';
 
-export interface RunInfo {
+interface RunInfo {
   name: string;
   /**
    * This is what verdicts are filed under when `--name` gave the list a name for show.
@@ -37,7 +37,7 @@ export interface TileInfo {
   description?: string;
   /** This is true for a multi-panel compact tile or band sheet, where each panel spans `size`. */
   compact?: boolean;
-  /** Each value is −log10 of the object's tail probability on a test or group of tests. */
+  /** Each value is -log10 of the object's tail probability on a test or group of tests. */
   axes?: Record<string, number>;
   /** This runs from 0 to 1, where 1 is most like an artefact. */
   artefact?: number;
@@ -77,7 +77,7 @@ export const VERDICTS: { id: Verdict; label: string; key: string }[] = [
 export const THEMES = ['Atlas', 'Plate', 'Classic'] as const;
 export type Theme = Lowercase<(typeof THEMES)[number]>;
 
-export type VerdictFilter = 'all' | 'unreviewed' | 'starred' | Verdict;
+type VerdictFilter = 'all' | 'unreviewed' | 'starred' | Verdict;
 export interface Filters {
   text: string;
   verdict: VerdictFilter;

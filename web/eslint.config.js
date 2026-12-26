@@ -38,7 +38,7 @@ export default defineConfig(
       'sort-keys': 'off',
       // Image and sky math is full of plain constants that read better inline.
       'no-magic-numbers': 'off',
-      // x, y and i are the clearest names in pixel loops.
+      // x, y, and i are the clearest names in pixel loops.
       'id-length': 'off',
       // This rule asks for combined declarations, which fights keeping one per line.
       'one-var': 'off',
@@ -66,7 +66,7 @@ export default defineConfig(
       'prefer-destructuring': 'off',
       // A let filled in by the branches below it reads fine.
       'init-declarations': 'off',
-      // FITS decoding, PNG checksums and the seeded generator need bit operations.
+      // FITS decoding, PNG checksums, and the seeded generator need bit operations.
       'no-bitwise': 'off',
       // Skipping a bad pixel early keeps the loop bodies flat.
       'no-continue': 'off',

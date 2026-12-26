@@ -492,7 +492,7 @@ def _cached_band_filters(
     rk_bytes: bytes, rk_shape: tuple[int, int], fwhm_q: float
 ) -> _BandFilterCache:
     rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
-    # Taper only for PSD design; raw rk gives the true correlated variance.
+    # Taper only for PSD design. Raw rk gives the true correlated variance.
     rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
     psd = _psd_from_autocorr(rk_psd)
     r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)

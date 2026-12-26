@@ -28,7 +28,7 @@ from safetensors.torch import save_file
 from scipy.ndimage import gaussian_filter, label, maximum_filter
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
-from scipy.stats import chi2, rankdata
+from scipy.stats import chi2, norm, rankdata
 import torch
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 
@@ -99,6 +99,7 @@ from jwst_peculiar.tierb.residuals import (
 )
 from jwst_peculiar.tierb.spectral import (
     MIN_SED_BANDS,
+    SED_CLASS_KEYS,
     SPECTRAL_PRESETS,
     FrozenInlineSpectralReadout,
     analytical_sed_bayes_factors,
@@ -217,12 +218,22 @@ SED_DLAM_UM = np.array([s.dlam_um for s in SED_BANDS])
 PHOT_BANDS = (*SED_BANDS, BAND_REGISTRY["f444w"], BAND_REGISTRY["f770w"])
 PHOT_LAM_UM = np.array([s.lam_um for s in PHOT_BANDS])
 PHOT_WIDE = np.arange(len(PHOT_BANDS)) >= len(SED_BANDS)
-# Legacy shards omit src_pix_arcsec; fall back to DJA's 0.02" SW / 0.04" LW scales.
+# Legacy shards omit src_pix_arcsec. Fall back to DJA's 0.02" SW / 0.04" LW scales.
 DJA_SW_PIX = 0.02
 DJA_LW_PIX = 0.04
 PHOT_MOSAIC_PIX = np.where(PHOT_LAM_UM < SW_MAX_UM, DJA_SW_PIX, DJA_LW_PIX)
 # Balmer breaks are common, so that class would bury the rare ones.
 SED_RARE_KEYS = ("lrd", "brown_dwarf", "dropout_z10", "oiii", "pop3_heii")
+PHOT_KNN_K = 10
+PHOT_KNN_MAX_BANK = 2000
+PHOT_KNN_MAX_CAL = 4000
+PHOT_KNN_MIN_BANK = 200
+PHOT_KNN_MIN_CAL = 30
+PHOT_KNN_MIN_BIN = 10
+PHOT_KNN_BANK_SNR = 15.0
+PHOT_KNN_QUERY_SNR = 5.0
+PHOT_KNN_SYS_FLOOR = 0.06
+PHOT_KNN_CHUNK = 256
 TENSION_SPLITS = 3
 TOP_SHORTLIST = 200
 FLAGGED_PREVIEW = 50
@@ -643,7 +654,7 @@ def _empty_core_score(
         return 1.0
     # Measure both core excess and outer sky noise on the same (G_1 - G_8)
     # band-pass so smooth neighbour wings subtract out while correlated drizzled
-    # sky noise cancels cleanly in the ratio.
+    # sky noise cancels out in the ratio.
     diff = np.asarray(gaussian_filter(snr, sigma=1.0), dtype=np.float64) - np.asarray(
         gaussian_filter(snr, sigma=EMPTY_BG_SIGMA), dtype=np.float64
     )
@@ -906,7 +917,7 @@ def _sample_structure(sample: Sample) -> tuple[Float32s, float]:
         flux[core], wht[core], _core_effective_fwhm_px(sample, core)
     )
     wide = np.flatnonzero(sample["stream_id"].numpy() >= NUM_CORE_STREAMS)
-    # MIRI-only objects have no core stamps, so the wide ones stand in; when both
+    # MIRI-only objects have no core stamps, so the wide ones stand in. When both
     # exist, pass wide/MIRI stamps to the empty-core check so NIRCam-dark MIRI
     # detections are not penalised as empty sky.
     use = core if len(core) > 0 else np.arange(len(flux), dtype=np.intp)
@@ -1027,7 +1038,7 @@ def _stream_sky_autocorr(
             ok, f_i - float(np.median(f_i[ok])), 0.0
         )
         mos_w[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, w_i, 0.0)
-    # Store the raw empirical kernel so variance calibration stays exact; residuals
+    # Store the raw empirical kernel so variance calibration stays exact. Residuals
     # applies the Bartlett taper only when estimating the prewhitening PSD.
     _, alpha, rk_raw = calibrate_sky_noise(mos_f, mos_w)
     return rk_raw.astype(np.float64), float(alpha)
@@ -1383,7 +1394,7 @@ def _extract_shard(
     dev = next(models[0].parameters()).device
     sample_ids = [r[0] for r in rows]
     samples = [r[3] for r in rows]
-    # Gold recuts must be ranked against their parent field, not only each other.
+    # Rank gold recuts against their full parent field.
     fields = [sid.rsplit("_", 1)[0].removesuffix("_gold") for sid in sample_ids]
     band_phot = np.stack([_band_photometry(s) for s in samples])
     # Validate and compute E3C before GPU embedding so gold-only errors fail fast.
@@ -1821,7 +1832,7 @@ def _field_ids(names: list[str], *, offset: int = 0) -> Ints:
 def _program_masks(
     names: list[str], prog_lut: dict[str, int]
 ) -> npt.NDArray[np.uint64]:
-    # ponytail: DJA prefix as programme; merged mosaics such as gds need a PID table.
+    # ponytail: DJA prefix as programme. Merged mosaics such as gds need a PID table.
     bits = np.array([prog_lut[f.split("-", 1)[0]] for f in names], dtype=np.uint64)
     return np.left_shift(np.uint64(1), bits)
 
@@ -2175,7 +2186,7 @@ def _spectral_ood(
 
 
 def _lw_colours(phot_vec: AnyFloats) -> Floats:
-    """Return arcsinh colours against F444W; faint colours compress near 0."""
+    """Return arcsinh colours against F444W, where faint colours compress near 0."""
     phot = np.where(phot_vec == 0.0, np.nan, phot_vec).astype(np.float64)
     return np.asarray(phot[:, :3] - phot[:, 3:4], dtype=np.float64)
 
@@ -2203,17 +2214,18 @@ def _tension_scores(
     return model.score(m_bl, bl_phot), model.oof_predict_r2
 
 
-def _sed_surprise(band_phot: AnyFloats | None, n: int) -> Floats:
-    """Return the largest surprise over the rare-class SED log Bayes factors."""
+def _sed_bayes_table(band_phot: AnyFloats | None, n: int) -> tuple[Floats, Float32s]:
+    """Return rare-class EVT surprise and the (N, 7) SED log Bayes factor table."""
     # ponytail: no compactness cut, add one if red extended galaxies fill the list.
+    table = np.full((n, len(SED_CLASS_KEYS)), np.nan, dtype=np.float32)
     if band_phot is None:
-        return np.zeros(n, dtype=np.float64)
+        return np.zeros(n, dtype=np.float64), table
     sed = np.asarray(band_phot[:, : len(SED_BANDS)], dtype=np.float64)
     valid = np.isfinite(sed[..., 0]) & np.isfinite(sed[..., 1]) & (sed[..., 1] > 0.0)
     # Group by observed filter set so unobserved medium bands cannot pass line guards.
     patterns, inv = np.unique(valid, axis=0, return_inverse=True)
     # Leave unmeasured rows NaN so evt_surprise excludes them instead of ranking 0 high.
-    bf_all = {k: np.full(n, np.nan, dtype=np.float64) for k in SED_RARE_KEYS}
+    bf_all = {k: np.full(n, np.nan, dtype=np.float64) for k in SED_CLASS_KEYS}
     for p_i, pat in enumerate(patterns):
         if int(np.sum(pat)) < MIN_SED_BANDS:
             continue
@@ -2225,23 +2237,265 @@ def _sed_surprise(band_phot: AnyFloats | None, n: int) -> Floats:
             dlam_um=SED_DLAM_UM[pat],
         )
         balm_pos = np.maximum(np.nan_to_num(sub["balmer_break"], nan=0.0), 0.0)
-        for k in SED_RARE_KEYS:
+        for k in SED_CLASS_KEYS:
             # Suppress ordinary Balmer-break galaxies from masquerading as line
             # emitters while leaving LRD (real LRDs can carry breaks) untouched.
             vals = sub[k] - balm_pos if k in ("oiii", "pop3_heii") else sub[k]
             bf_all[k][rows] = vals
-    return np.asarray(
+    for col_i, k in enumerate(SED_CLASS_KEYS):
+        table[:, col_i] = bf_all[k].astype(np.float32)
+    surp = np.asarray(
         np.maximum(
             np.max([evt_surprise(bf_all[k]) for k in SED_RARE_KEYS], axis=0), 0.0
         ),
         dtype=np.float64,
     )
+    return surp, table
+
+
+@dataclass(frozen=True)
+class _PhotTable:
+    flux: Floats
+    err: Floats
+    valid: Bools
+
+
+@dataclass(frozen=True)
+class _PhotKnnBank:
+    f_bank: Floats
+    e_bank: Floats
+    snr_edges: tuple[float, float]
+    all_sorted: Floats
+    terciles: tuple[Floats, ...]
+
+
+def _phot_signed_snr(flux: Floats, err: Floats) -> Floats:
+    ivar = 1.0 / np.maximum(err**2, 1e-24)
+    return np.asarray(
+        (flux * ivar).sum(axis=1) / np.sqrt(np.maximum(ivar.sum(axis=1), 1e-24)),
+        dtype=np.float64,
+    )
+
+
+def _phot_chi2_chunk(
+    fq: Floats,
+    s0_sq: Floats,
+    *,
+    bank: tuple[Floats, Floats],
+) -> Floats:
+    iv0 = 1.0 / np.maximum(s0_sq, 1e-24)
+    c_hat = np.maximum(
+        0.0, ((iv0 * fq) @ bank[0].T) / np.maximum(iv0 @ (bank[0] ** 2).T, 1e-24)
+    )
+    ch = c_hat[:, :, None]
+    diff = fq[:, None, :] - ch * bank[0][None, :, :]
+    var_tot = s0_sq[:, None, :] + (ch * bank[1][None, :, :]) ** 2
+    mat = np.sum((diff**2) / np.maximum(var_tot, 1e-24), axis=2)
+    return np.asarray(np.where(c_hat > 0.0, mat, np.inf), dtype=np.float64)
+
+
+def _phot_chi2_knn_raw(
+    query: tuple[Floats, Floats],
+    bank: tuple[Floats, Floats],
+    *,
+    k: int = PHOT_KNN_K,
+    self_cols: Ints | None = None,
+) -> Floats:
+    """Return mean k-nearest profile-ML chi2 carrying both query and template errors."""
+    fq, eq = query
+    chi2_k = np.full(len(fq), np.nan, dtype=np.float64)
+    k_eff = min(k, len(bank[0]) - (1 if self_cols is not None else 0))
+    if len(fq) == 0 or k_eff < 1:
+        return chi2_k
+    s0_sq = eq**2 + (PHOT_KNN_SYS_FLOOR * np.abs(fq)) ** 2
+    for st in range(0, len(fq), PHOT_KNN_CHUNK):
+        ed = min(len(fq), st + PHOT_KNN_CHUNK)
+        mat = _phot_chi2_chunk(fq[st:ed], s0_sq[st:ed], bank=bank)
+        if self_cols is not None:
+            has_self = self_cols[st:ed] >= 0
+            if np.any(has_self):
+                mat[np.flatnonzero(has_self), self_cols[st:ed][has_self]] = np.inf
+        part = np.partition(mat, k_eff - 1, axis=1)[:, :k_eff]
+        chi2_k[st:ed] = np.where(
+            np.isfinite(part).all(axis=1), part.mean(axis=1), np.nan
+        )
+    return chi2_k
+
+
+def _empirical_tail_z(ref_sorted: Floats, query_vals: Floats) -> Floats:
+    """Map query chi2 to N(0, 1) via reference empirical ranks with smooth tail."""
+    m = len(ref_sorted)
+    out = np.full(len(query_vals), np.nan, dtype=np.float64)
+    fin = np.isfinite(query_vals)
+    if m < PHOT_KNN_MIN_BIN or not np.any(fin):
+        return out
+    q = query_vals[fin]
+    pos = 0.5 * (
+        np.searchsorted(ref_sorted, q, side="left")
+        + np.searchsorted(ref_sorted, q, side="right")
+    )
+    p = np.clip((pos + 0.5) / (m + 1.0), 1e-6, 1.0 - 1e-6)
+    z_bulk = np.asarray(norm.ppf(p), dtype=np.float64)
+    r_max = float(ref_sorted[-1])
+    scale_hi = max(r_max - float(np.median(ref_sorted)), 1e-6)
+    z_top = float(norm.ppf((m + 0.5) / (m + 1.0)))
+    out[fin] = np.where(
+        q > r_max, z_top + np.log1p(np.maximum(q - r_max, 0.0) / scale_hi), z_bulk
+    )
+    return out
+
+
+def _resolve_phot_cols(cols_in: list[int], ref: _PhotTable) -> tuple[int, ...]:
+    """Return maximal subset of cols_in with enough high-SNR reference templates."""
+    cols = list(cols_in)
+    while len(cols) >= MIN_SED_BANDS:
+        has_all = ref.valid[:, cols].all(axis=1)
+        if int(np.sum(has_all)) >= PHOT_KNN_MIN_BANK:
+            s_snr = _phot_signed_snr(
+                ref.flux[has_all][:, cols], ref.err[has_all][:, cols]
+            )
+            if int(np.sum(s_snr >= PHOT_KNN_BANK_SNR)) >= PHOT_KNN_MIN_BANK:
+                return tuple(cols)
+        # Maximize joint overlap, breaking ties by dropping the rarest band.
+        joint = np.array([
+            int(np.sum(ref.valid[:, cols[:i] + cols[i + 1 :]].all(axis=1)))
+            for i in range(len(cols))
+        ])
+        counts = ref.valid[:, cols].sum(axis=0)
+        cols.pop(int(np.lexsort((counts, -joint))[0]))
+    return ()
+
+
+def _build_phot_terciles(
+    cal_snr: Floats, cal_chi2: Floats
+) -> tuple[tuple[float, float], Floats, tuple[Floats, ...]] | None:
+    fin_cal = np.isfinite(cal_chi2)
+    if int(np.sum(fin_cal)) < PHOT_KNN_MIN_CAL:
+        return None
+    q33, q67 = (
+        float(v) for v in np.percentile(cal_snr[fin_cal], [33.33, 66.67]).tolist()
+    )
+    bins = np.digitize(cal_snr, [q33, q67])
+    terciles = tuple(np.sort(cal_chi2[fin_cal & (bins == b)]) for b in range(3))
+    return (q33, q67), np.sort(cal_chi2[fin_cal]), terciles
+
+
+def _select_phot_templates(
+    f_r: Floats, e_r: Floats, s_snr: Floats, *, rng: np.random.Generator
+) -> tuple[Ints, Floats, Floats] | None:
+    hi = np.flatnonzero(s_snr >= PHOT_KNN_BANK_SNR)
+    f_pos = np.clip(f_r[hi], 0.0, None)
+    bnorm = np.linalg.norm(f_pos, axis=1, keepdims=True)
+    keep = bnorm[:, 0] > 0.0
+    hi, f_pos, bnorm = hi[keep], f_pos[keep], bnorm[keep]
+    if len(hi) < PHOT_KNN_MIN_BANK:
+        return None
+    if len(hi) > PHOT_KNN_MAX_BANK:
+        sel = np.sort(rng.choice(len(hi), size=PHOT_KNN_MAX_BANK, replace=False))
+        hi, f_pos, bnorm = hi[sel], f_pos[sel], bnorm[sel]
+    return hi, f_pos / bnorm, e_r[hi] / bnorm
+
+
+def _fit_phot_bank(
+    ref: _PhotTable, cols: tuple[int, ...], *, seed: int
+) -> _PhotKnnBank | None:
+    ref_rows = np.flatnonzero(ref.valid[:, list(cols)].all(axis=1))
+    f_r, e_r = ref.flux[ref_rows][:, list(cols)], ref.err[ref_rows][:, list(cols)]
+    s_snr = _phot_signed_snr(f_r, e_r)
+    rng = np.random.default_rng(seed)
+    picked = _select_phot_templates(f_r, e_r, s_snr, rng=rng)
+    cal_idx = np.flatnonzero(s_snr >= PHOT_KNN_QUERY_SNR)
+    if picked is None or len(cal_idx) < PHOT_KNN_MIN_CAL:
+        return None
+    if len(cal_idx) > PHOT_KNN_MAX_CAL:
+        cal_idx = np.sort(rng.choice(cal_idx, size=PHOT_KNN_MAX_CAL, replace=False))
+    bank_pos = np.full(len(f_r), -1, dtype=np.intp)
+    bank_pos[picked[0]] = np.arange(len(picked[0]), dtype=np.intp)
+    cal = _build_phot_terciles(
+        s_snr[cal_idx],
+        _phot_chi2_knn_raw(
+            (f_r[cal_idx], e_r[cal_idx]),
+            (picked[1], picked[2]),
+            self_cols=bank_pos[cal_idx],
+        ),
+    )
+    if cal is None:
+        return None
+    return _PhotKnnBank(
+        f_bank=picked[1],
+        e_bank=picked[2],
+        snr_edges=cal[0],
+        all_sorted=cal[1],
+        terciles=cal[2],
+    )
+
+
+def _phot_table(band_phot: AnyFloats, n_sed: int) -> _PhotTable:
+    core = np.asarray(band_phot[:, :n_sed, :], dtype=np.float64)
+    flux, err = core[:, :, 0], core[:, :, 1]
+    valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
+    return _PhotTable(flux=flux, err=err, valid=valid)
+
+
+def _score_phot_rows(
+    rows: Ints,
+    blind: _PhotTable,
+    *,
+    cols: tuple[int, ...],
+    bank: _PhotKnnBank,
+) -> tuple[Ints, Floats]:
+    col_list = list(cols)
+    fq, eq = blind.flux[rows][:, col_list], blind.err[rows][:, col_list]
+    signed_snr = _phot_signed_snr(fq, eq)
+    q_ok = np.flatnonzero(signed_snr >= PHOT_KNN_QUERY_SNR)
+    if len(q_ok) == 0:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float64)
+    chi2_q = _phot_chi2_knn_raw((fq[q_ok], eq[q_ok]), (bank.f_bank, bank.e_bank))
+    bins = np.digitize(signed_snr[q_ok], list(bank.snr_edges))
+    z_local = np.full(len(q_ok), np.nan, dtype=np.float64)
+    for b_id, terc in enumerate(bank.terciles):
+        bm = bins == b_id
+        if np.any(bm):
+            ref_s = terc if len(terc) >= PHOT_KNN_MIN_BIN else bank.all_sorted
+            z_local[bm] = _empirical_tail_z(ref_s, chi2_q[bm])
+    return rows[q_ok], z_local
+
+
+def _phot_chi2_knn_ood(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive, *, seed: int = 42
+) -> Floats:
+    """Return empirical LOO-calibrated multi-band photometric chi2 k-NN z-scores."""
+    out = np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
+    if ref_arch.band_phot is None or blind_arch.band_phot is None:
+        return out
+    n_sed = min(
+        len(SED_BANDS), ref_arch.band_phot.shape[1], blind_arch.band_phot.shape[1]
+    )
+    if n_sed < MIN_SED_BANDS:
+        return out
+    ref = _phot_table(ref_arch.band_phot, n_sed)
+    blind = _phot_table(blind_arch.band_phot, n_sed)
+    pats, inv = np.unique(blind.valid, axis=0, return_inverse=True)
+    banks: dict[tuple[int, ...], _PhotKnnBank | None] = {}
+    for p_i, pat in enumerate(pats):
+        cols = _resolve_phot_cols(np.flatnonzero(pat).tolist(), ref)
+        if not cols:
+            continue
+        if cols not in banks:
+            banks[cols] = _fit_phot_bank(ref, cols, seed=seed)
+        bank = banks[cols]
+        if bank is not None:
+            hit_rows, z_vals = _score_phot_rows(
+                np.flatnonzero(inv == p_i), blind, cols=cols, bank=bank
+            )
+            out[hit_rows] = z_vals
+    return out
 
 
 def _miri_colour(arch: ExtractedArchive, *, allow_f444w_limit: bool = False) -> Floats:
     """Return ln(F770W / F444W) in a 0.36-arcsec beam.
 
-    Reference calls require 3 sigma in both bands; blind calls with
+    Reference calls require 3 sigma in both bands. Blind calls with
     `allow_f444w_limit=True` substitute the 3-sigma F444W upper limit when F770W is
     detected so NIRCam-dark MIRI sources still register as red instead of NaN.
     Longer MIRI bands (F1280W, F1500W) are excluded because their PSFs exceed 0.36
@@ -2287,7 +2541,7 @@ def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> F
     )
     c_exact = _miri_colour(blind_arch, allow_f444w_limit=False)
     c_lim = _miri_colour(blind_arch, allow_f444w_limit=True)
-    # Upper-limit F444W gives a lower bound on ln(F770W/F444W); keep only red
+    # Upper-limit F444W gives a lower bound on ln(F770W/F444W). Keep only red
     # limits above the predicted colour so shallow F444W never scores falsely blue.
     is_lim = np.isfinite(c_lim) & ~np.isfinite(c_exact)
     if np.any(is_lim):
@@ -2385,6 +2639,10 @@ class _BlindScores:
     rho_art: Floats
     quarantine: Bools
     fids: Ints
+    sae_rho: Floats | None = None
+    spike: Floats | None = None
+    sed_lnb: Float32s | None = None
+    phot_ood: Floats | None = None
 
 
 def _rank_descending(scores: Floats, *, quarantine: Bools | None = None) -> Ints:
@@ -2407,15 +2665,21 @@ def _coverage_strata(blind_arch: ExtractedArchive) -> Ints:
 
 
 def _assemble_scores(
-    blind_arch: ExtractedArchive, steer: _SteeredArchives, components: Floats
+    blind_arch: ExtractedArchive,
+    steer: _SteeredArchives,
+    components: Floats,
+    *,
+    sed_lnb: Float32s | None = None,
+    phot_ood: Floats | None = None,
 ) -> _BlindScores:
-    cohort, midpc, patch, e3c, spec, tension, sae = components
     fids = _field_ids(blind_arch.field_names, offset=BLIND_FIELD_OFFSET)
-    rho_art = steer.blind.rho_art.numpy().astype(np.float64)
-    if blind_arch.spike is not None:
-        rho_art = np.maximum(
-            rho_art, np.clip(blind_arch.spike.astype(np.float64), 0.0, 1.0)
-        )
+    sae_rho = steer.blind.rho_art.numpy().astype(np.float64)
+    spike = (
+        np.clip(blind_arch.spike.astype(np.float64), 0.0, 1.0)
+        if blind_arch.spike is not None
+        else np.zeros(len(sae_rho), dtype=np.float64)
+    )
+    rho_art = np.maximum(sae_rho, spike) if blind_arch.spike is not None else sae_rho
     # NIRSpec gallery targets rare sources (LRDs, lenses), so gallery distance is kept
     # in ax3 for twin matching but omitted from the anomaly rank fusion.
     combined = _fuse_components_by_field(
@@ -2426,17 +2690,21 @@ def _assemble_scores(
     ) * (1.0 - ART_RHO_PENALTY * rho_art)
     quarantine = steer.blind.quarantine.numpy().astype(np.bool_)
     return _BlindScores(
-        ax1=np.maximum(evt_surprise(cohort), midpc),
-        ax2=e3c,
-        ax3=evt_surprise(spec),
-        ax4=np.maximum(tension, sae),
-        ax_patch=patch,
+        ax1=np.maximum(evt_surprise(components[0]), components[1]),
+        ax2=components[3],
+        ax3=evt_surprise(components[4]),
+        ax4=np.maximum(components[5], components[6]),
+        ax_patch=components[2],
         components=components,
         combined=combined,
         ranks=_rank_descending(combined, quarantine=quarantine),
         rho_art=rho_art,
         quarantine=quarantine,
         fids=fids,
+        sae_rho=sae_rho,
+        spike=spike,
+        sed_lnb=sed_lnb,
+        phot_ood=phot_ood,
     )
 
 
@@ -2455,6 +2723,27 @@ def _recovery_without_templates(
     )
 
 
+def _learned_tension_bundle(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
+) -> tuple[Floats, Floats, float]:
+    n = len(blind_arch.sample_ids)
+    opt_t, tension_r2 = _tension_scores(ref_arch, blind_arch)
+    phot_ood = _phot_chi2_knn_ood(ref_arch, blind_arch)
+    learned = np.asarray(
+        np.max(
+            [
+                evt_surprise(opt_t),
+                evt_surprise(_miri_tension(ref_arch, blind_arch)),
+                evt_surprise(phot_ood),
+                np.zeros(n, dtype=np.float64),
+            ],
+            axis=0,
+        ),
+        dtype=np.float64,
+    )
+    return learned, phot_ood, tension_r2
+
+
 def _score_blind(
     ref_arch: ExtractedArchive,
     blind_arch: ExtractedArchive,
@@ -2464,46 +2753,36 @@ def _score_blind(
 ) -> tuple[_BlindScores, dict[str, Any]]:
     """Score all axes and return them with the diagnostics for the report."""
     n = len(blind_arch.sample_ids)
-    midpc = np.max(
-        [
-            _midpc_surprise(steer.z_ref, steer.z_blind, n),
-            _midpc_surprise(ref_arch.z_layers, blind_arch.z_layers, n),
-            _midpc_surprise(ref_arch.z_band, blind_arch.z_band, n),
-        ],
-        axis=0,
-    )
     patch = _midpc_surprise(ref_arch.z_patch, blind_arch.z_patch, n)
     if blind_arch.patch_peak is not None:
         patch = np.maximum(patch, evt_surprise(blind_arch.patch_peak))
-    # Separate calibration per map stops z_chi2 from drowning out the other three.
-    e3c = np.max([evt_surprise(c) for c in blind_arch.e3c_scores.T], axis=0)
     spec, gallery = _spectral_ood(blind_arch, nirspec_gallery_path)
-    tension, tension_r2 = _tension_scores(ref_arch, blind_arch)
-    tension = np.asarray(
+    tension, phot_ood, tension_r2 = _learned_tension_bundle(ref_arch, blind_arch)
+    cohort, cohort_nan = _cohort_ood(ref_arch, blind_arch, steer)
+    sed_surp, sed_lnb = _sed_bayes_table(blind_arch.band_phot, n)
+    # Separate calibration per map stops z_chi2 from drowning out the other three.
+    components = np.stack([
+        cohort,
         np.max(
             [
-                evt_surprise(tension),
-                evt_surprise(_miri_tension(ref_arch, blind_arch)),
-                np.zeros(n, dtype=np.float64),
+                _midpc_surprise(steer.z_ref, steer.z_blind, n),
+                _midpc_surprise(ref_arch.z_layers, blind_arch.z_layers, n),
+                _midpc_surprise(ref_arch.z_band, blind_arch.z_band, n),
             ],
             axis=0,
         ),
-        dtype=np.float64,
-    )
-    sae = np.maximum(
-        evt_surprise(steer.blind.r_sae.numpy()), evt_surprise(_pair_surprisal(steer))
-    )
-    cohort, cohort_nan = _cohort_ood(ref_arch, blind_arch, steer)
-    components = np.stack([
-        cohort,
-        midpc,
         patch,
-        e3c,
+        np.max([evt_surprise(c) for c in blind_arch.e3c_scores.T], axis=0),
         spec,
-        np.maximum(tension, _sed_surprise(blind_arch.band_phot, n)),
-        sae,
+        np.maximum(tension, sed_surp),
+        np.maximum(
+            evt_surprise(steer.blind.r_sae.numpy()),
+            evt_surprise(_pair_surprisal(steer)),
+        ),
     ])
-    return _assemble_scores(blind_arch, steer, components), {
+    return _assemble_scores(
+        blind_arch, steer, components, sed_lnb=sed_lnb, phot_ood=phot_ood
+    ), {
         "tension_r2": round(tension_r2, 4),
         "ax3_gallery": gallery,
         "cohort_nan": cohort_nan,
@@ -2582,6 +2861,15 @@ def _save_blind_scores(
         payload["provenance_json"] = np.array(json.dumps(prov, sort_keys=True))
     if blind_arch.band_phot is not None:
         payload["band_phot"] = blind_arch.band_phot
+    if scores.sae_rho is not None:
+        payload["sae_rho"] = scores.sae_rho.astype(np.float32)
+    if scores.spike is not None:
+        payload["spike"] = scores.spike.astype(np.float32)
+    if scores.sed_lnb is not None:
+        payload["sed_lnb"] = scores.sed_lnb
+        payload["sed_keys"] = np.array(SED_CLASS_KEYS)
+    if scores.phot_ood is not None:
+        payload["phot_ood"] = scores.phot_ood.astype(np.float32)
     with written(dst) as tmp, tmp.open("wb") as fh:
         np.savez_compressed(fh, **payload)
 

@@ -50,7 +50,7 @@ def _microns(band: str) -> float:
 
 
 def split_name(name: str) -> tuple[str, str, str] | None:
-    """Split a mosaic's file name into its field, pattern and known JWST band."""
+    """Split a mosaic's file name into its field, pattern, and known JWST band."""
     hits = [m for m in BAND.finditer(name) if band_wavelength(m.group(0)) is not None]
     if not hits:
         return None
@@ -134,7 +134,7 @@ def _image_hdu(path: Path) -> int:
 
 
 def guess(folder: Path, *, all_bands: bool = False) -> dict[str, object]:
-    """Work out a config's pattern, bands, detect band and colour from file names."""
+    """Work out a config's pattern, bands, detect band, and colour from file names."""
     seen = _scan(folder)
     if not seen:
         msg = f"No .fits or .fits.gz in {folder} has a filter like f277w in its name."

@@ -882,12 +882,14 @@ def _score_features(
     ref_xy: tuple[Floats, Floats] | None = None,
     use_xd: bool = False,
 ) -> Floats:
+    ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
+    score = np.where(ok, 0.0, -np.inf)
+    rx, rxe = ref_xy if ref_xy is not None else (x, xe)
+    rok = np.isfinite(rx).all(axis=1)
     if use_xd:
-        ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
-        score = np.where(ok, 0.0, -np.inf)
-        rx, rxe = ref_xy if ref_xy is not None else (x, xe)
-        rok = np.isfinite(rx).all(axis=1) & np.isfinite(rxe).all(axis=1)
-        if ok.any() and rok.sum() > 1:
+        rok &= np.isfinite(rxe).all(axis=1)
+    if ok.any() and rok.sum() > 1:
+        if use_xd:
             n_comp = min(COMPONENTS, max(1, int(rok.sum()) // 10))
             fits_ = [
                 score_xd_gmm(
@@ -897,14 +899,8 @@ def _score_features(
                 )
                 for seed in range(FITS)
             ]
-            score[ok] = np.mean(fits_, axis=0)
-        return np.asarray(score, dtype=float)
-    ok = np.isfinite(x).all(axis=1) & np.isfinite(xe).all(axis=1)
-    score = np.where(ok, 0.0, -np.inf)
-    rx = ref_xy[0] if ref_xy is not None else x
-    rok = np.isfinite(rx).all(axis=1)
-    if ok.any() and rok.sum() > 1:
-        fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
+        else:
+            fits_ = [rarity(fit(rx[rok], seed), x[ok], xe[ok]) for seed in range(FITS)]
         score[ok] = np.mean(fits_, axis=0)
     return np.asarray(score, dtype=float)
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 import difflib
 from functools import lru_cache
 import glob
@@ -576,9 +576,10 @@ def _settings(path: Path, raw: object) -> Settings:
         msg = f"{path}'s settings should be keys like compact_sn: 10, not {raw!r}."
         raise SystemExit(msg)
     _unknown(path, raw, {f.name for f in fields(Settings)}, what="settings key")
+    defaults = asdict(Settings())
     args: dict[str, Any] = {}
     for key, value in raw.items():
-        default = getattr(Settings(), key)
+        default = defaults[key]
         try:
             args[key] = _setting_value(default, key, value)
         except (TypeError, ValueError) as err:
@@ -618,7 +619,7 @@ def _path_arg(path: Path, key: str, value: str, *, here: Path) -> Path:
     if value == str(HUB):
         if key in {"artefacts", "label_model"}:
             return HUB
-        msg = f"{path}'s {key} can't be 'hub'; give a file path."
+        msg = f"{path}'s {key} can't be 'hub'. Give a file path."
         raise SystemExit(msg)
     if not value.strip():
         msg = f"{path}'s {key} can't be blank."

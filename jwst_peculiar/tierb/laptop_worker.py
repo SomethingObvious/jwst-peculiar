@@ -418,9 +418,18 @@ def _write_ensemble_outputs(
         ).to_csv(q_tmp, index=False)
 
 
+def _ckpt_meta(path: Path) -> dict[str, Any]:
+    if path.suffix == ".safetensors":
+        return dict(read_safetensors_metadata(path))
+    if path.suffix in {".pt", ".pth"}:
+        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        return dict(raw) if isinstance(raw, dict) else {}
+    return {}
+
+
 def _backbone_train_manifest_sha256(path: Path) -> str:
     if path.suffix == ".safetensors":
-        return read_safetensors_metadata(path).get("manifest_sha256", "").strip()
+        return str(_ckpt_meta(path).get("manifest_sha256") or "").strip()
     return ""
 
 
@@ -490,28 +499,18 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
 def _check_backbones(backbones: list[str], preset: str) -> None:
     for p_str in backbones:
         path = Path(p_str)
+        meta = _ckpt_meta(path)
         if path.suffix == ".safetensors":
-            meta = read_safetensors_metadata(path)
             unit = meta.get("flux_unit")
             if unit != "nJy":
                 msg = f"{path} has flux_unit={unit!r}, expected 'nJy'."
                 raise RuntimeError(msg)
-            got_p = meta.get("preset")
-            if got_p and got_p != preset:
-                msg = (
-                    f"{path} has preset={got_p!r}, but ensemble.json requested "
-                    f"{preset!r}."
-                )
-                raise ValueError(msg)
-        elif path.suffix in {".pt", ".pth"}:
-            raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            got_p = raw.get("preset") if isinstance(raw, dict) else None
-            if got_p and str(got_p) != preset:
-                msg = (
-                    f"{path} has preset={got_p!r}, but ensemble.json requested "
-                    f"{preset!r}."
-                )
-                raise ValueError(msg)
+        got_p = str(meta.get("preset") or "")
+        if got_p and got_p != preset:
+            msg = (
+                f"{path} has preset={got_p!r}, but ensemble.json requested {preset!r}."
+            )
+            raise ValueError(msg)
 
 
 def _check_unet_units(unets: list[str]) -> None:
@@ -539,13 +538,8 @@ def _check_unet_units(unets: list[str]) -> None:
 
 
 def _checkpoint_seed(path: Path) -> str:
-    if path.suffix == ".safetensors":
-        return read_safetensors_metadata(path).get("seed", "").strip()
-    if path.suffix in {".pt", ".pth"}:
-        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        seed = raw.get("seed") if isinstance(raw, dict) else None
-        return "" if seed is None else str(seed).strip()
-    return ""
+    seed = _ckpt_meta(path).get("seed")
+    return "" if seed is None else str(seed).strip()
 
 
 def _check_distinct_seeds(paths: list[str], *, kind: str) -> None:
@@ -592,7 +586,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--pass-name", required=True)
-    p.add_argument("--chunk-idx", type=int, default=0)
     p.add_argument("--start-row", type=int, default=0)
     p.add_argument("--end-row", type=int, default=0)
     p.add_argument("--n-objects", type=int, required=True)

@@ -137,16 +137,14 @@ def band_optical_meta(
     pix_arcsec: float,
     sigma_med: float,
     is_wide: bool,
-    fwhm_emp_arcsec: float | None = None,
 ) -> Float32s:
     """Return the 6D optical metadata vector `m_opt` for Engine 1 DOFA."""
     spec = BAND_REGISTRY[band_name.lower()]
-    fwhm = spec.fwhm_nom_arcsec if fwhm_emp_arcsec is None else fwhm_emp_arcsec
     return np.array(
         [
             math.log(spec.lam_um / 2.0),
             math.log(spec.dlam_um / spec.lam_um),
-            math.log(max(fwhm / max(pix_arcsec, 1e-6), 1e-3)),
+            math.log(max(spec.fwhm_nom_arcsec / max(pix_arcsec, 1e-6), 1e-3)),
             math.log(max(pix_arcsec, 1e-6) / REF_PIX_ARCSEC),
             log_depth(sigma_med),
             1.0 if is_wide else 0.0,
@@ -593,7 +591,6 @@ def _measure_crop_autocorr(
     img: npt.NDArray[np.floating[Any]],
     wht_diag: npt.NDArray[np.floating[Any]],
     *,
-    source_mask: Bools | None,
     bounds: tuple[slice, slice],
     calib: tuple[Floats | None, Floats],
 ) -> Float32s:
@@ -601,8 +598,6 @@ def _measure_crop_autocorr(
     f_c = np.asarray(img[sy, sx], dtype=np.float64)
     w_c = np.asarray(wht_diag[sy, sx], dtype=np.float64)
     sky_c = np.isfinite(f_c) & np.isfinite(w_c) & (w_c > 0.0)
-    if source_mask is not None:
-        sky_c &= ~np.asarray(source_mask[sy, sx], dtype=bool)
     if int(sky_c.sum()) < MIN_SKY_PIX:
         return identity_autocorr()
     a_c = _alpha_for_block(w_c, calib[0], calib[1])
@@ -614,7 +609,6 @@ def calibrate_sky_noise(
     img: npt.NDArray[np.floating[Any]],
     wht_diag: npt.NDArray[np.floating[Any]],
     *,
-    source_mask: Bools | None = None,
     inplace: bool = False,
 ) -> tuple[Float32s, float, Float32s]:
     """Calibrate sky-only W_cal via standardised blank-sky MAD and measure 9x9 R_k."""
@@ -622,8 +616,6 @@ def calibrate_sky_noise(
     f_sub = np.asarray(img[::stride, ::stride], dtype=np.float64)
     w_sub = np.asarray(wht_diag[::stride, ::stride], dtype=np.float64)
     sky_sub = np.isfinite(f_sub) & np.isfinite(w_sub) & (w_sub > 0.0)
-    if source_mask is not None:
-        sky_sub &= ~np.asarray(source_mask[::stride, ::stride], dtype=bool)
     if int(sky_sub.sum()) < MIN_SKY_PIX:
         return (
             _apply_wht_calibration_chunked(
@@ -640,7 +632,6 @@ def calibrate_sky_noise(
     autocorr = _measure_crop_autocorr(
         img,
         wht_diag,
-        source_mask=source_mask,
         bounds=_autocorr_crop_bounds((img.shape[0], img.shape[1]), sky_sub, stride),
         calib=(inner_edges, lut),
     )

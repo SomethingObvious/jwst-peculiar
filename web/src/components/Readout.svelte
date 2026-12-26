@@ -129,7 +129,7 @@
       zero: clampY(0),
       pts,
       ticks,
-      summary: `Flux by wavelength: ${pts.map((p) => p.label).join('; ')}`,
+      summary: `Flux by wavelength: ${pts.map((p) => p.label).join(', ')}`,
     };
   });
 
@@ -479,11 +479,9 @@
         rows="3"
         placeholder="What you see here, for whoever follows it up"></textarea>
     </label>
-    <div class="saverow">
-      <label class="check">
-        <input type="checkbox" bind:checked={advance} /> Next object after a verdict
-      </label>
-    </div>
+    <label class="check">
+      <input type="checkbox" bind:checked={advance} /> Next object after a verdict
+    </label>
     {#if !bundle.writable}
       <div class="io">
         <button class="ctl" onclick={exportCsv}>Export CSV</button>
@@ -669,7 +667,6 @@
   }
   .fl {
     color: var(--chalk-3);
-    padding-top: 6px;
   }
   .check {
     display: inline-flex;
@@ -746,8 +743,6 @@
   .file:focus-within {
     outline: 1px solid var(--anno);
   }
-  /* This is centred on the first line because a wrapped name makes the row several
-     lines tall. */
   .links {
     list-style: none;
     margin: 0;

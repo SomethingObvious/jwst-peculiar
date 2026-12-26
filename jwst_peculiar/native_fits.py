@@ -36,7 +36,6 @@ def _valid_pixel_weights(
     wht_f: torch.Tensor,
     *,
     pm_f: torch.Tensor,
-    density_w: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     valid = (
         torch.isfinite(wht_f)
@@ -45,10 +44,6 @@ def _valid_pixel_weights(
         & torch.isfinite(pm_f)
         & (pm_f > 0.0)
     )
-    if density_w is not None:
-        dw_f = density_w.float()
-        valid = valid & torch.isfinite(dw_f)
-        return valid, torch.where(valid, pm_f, 0.0) * torch.where(valid, dw_f, 0.0)
     return valid, torch.where(valid, pm_f, 0.0)
 
 
@@ -58,13 +53,10 @@ def pseudo_huber_wht_loss(
     wht_cal: torch.Tensor,
     *,
     pix_mask: torch.Tensor,
-    density_w: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute depth-invariant overflow-proof pseudo-Huber WHT-NLL in physical flux."""
     flux_ref, wht_cal = flux_ref.float(), wht_cal.float()
-    valid, w_pix = _valid_pixel_weights(
-        flux_ref, wht_cal, pm_f=pix_mask.float(), density_w=density_w
-    )
+    valid, w_pix = _valid_pixel_weights(flux_ref, wht_cal, pm_f=pix_mask.float())
     f_pred = _CANONICAL_F0 * torch.sinh(u_phys_pred.float().clamp(-12.0, 12.0))
     inv_sig = torch.rsqrt(
         (

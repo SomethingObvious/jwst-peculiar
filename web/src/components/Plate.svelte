@@ -243,21 +243,15 @@
 
 <section class="plate" aria-label="Plate">
   <div class="toolbar">
-    <div class="group">
-      <button class="ctl" onclick={fit} title="Fit the stamp to the view (f)">
-        Fit
-      </button>
-      <button
-        class="ctl"
-        onclick={oneToOne}
-        title="One image pixel per screen pixel (0)"
-      >
-        1:1
-      </button>
-      <span class="zoom num" title="Screen pixels per image pixel">
-        {#if data}{zoom.toFixed(2)}<span class="u">&times;</span>{:else}—{/if}
-      </span>
-    </div>
+    <button class="ctl" onclick={fit} title="Fit the stamp to the view (f)">
+      Fit
+    </button>
+    <button class="ctl" onclick={oneToOne} title="One image pixel per screen pixel (0)">
+      1:1
+    </button>
+    <span class="zoom num" title="Screen pixels per image pixel">
+      {#if data}{zoom.toFixed(2)}<span class="u">&times;</span>{:else}--{/if}
+    </span>
   </div>
 
   <div class="stage">
@@ -372,26 +366,10 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 14px;
+    gap: 6px;
     padding: 6px 12px;
     border-bottom: 1px solid var(--rule);
     min-height: 37px;
-  }
-  .group {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  @media (max-width: 820px) {
-    .toolbar {
-      gap: 6px;
-    }
-    /* On a phone every control flows in one wrap, so a group's last row is not left
-       half empty. */
-    .group {
-      display: contents;
-    }
   }
   .zoom {
     color: var(--anno);

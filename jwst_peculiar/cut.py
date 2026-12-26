@@ -1042,12 +1042,7 @@ def _margin_big(m: Measured, s: Settings) -> pd.DataFrame:
     if m.core is None or m.all_seg is None:
         return m.seg.iloc[:0].copy()
     margin = m.all_seg.loc[~m.all_seg.label.isin(set(m.seg.label))]
-    big = (
-        (margin.area >= s.stamp_area)
-        & (margin.sn > s.stamp_sn)
-        & (margin.a_arcsec > s.stamp_a)
-    )
-    out = margin.loc[big.to_numpy()].reset_index(drop=True)
+    out = margin.loc[_stamp_mask(margin, s)].reset_index(drop=True)
     out["half"] = np.maximum(MIN_HALF, HALF_PER_A * out.a_arcsec)
     return out
 
@@ -1167,7 +1162,7 @@ def _stamp_mask(seg: pd.DataFrame, s: Settings) -> pd.Series:
 def cut_objects(
     cfg: Config, name: str, m: Measured, *, lone: pd.DataFrame
 ) -> pd.DataFrame:
-    """Cut, flag and write one field's stamped objects."""
+    """Cut, flag, and write one field's stamped objects."""
     seg, bands = m.seg, m.bands
     s = cfg.settings
     big = _stamp_mask(seg, s)
@@ -1255,7 +1250,7 @@ def _clear_empty_tile(out: Path) -> None:
 
 
 def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
-    """Detect, measure, flag and cut one field into the run folder."""
+    """Detect, measure, flag, and cut one field into the run folder."""
     # A field already cut keeps its stamps, so its embeddings stay good.
     out = cfg.out / "fields" / name
     try:
@@ -1457,7 +1452,7 @@ def _prepare_cut_dir(cfg: Config, *, redo: bool = False) -> None:
             )
     else:
         print(
-            f"note: {cfg.out} has older cut fields without {CUT_STAMP}; "
+            f"note: {cfg.out} has older cut fields without {CUT_STAMP}. "
             f"re-run with --redo to stamp its config",
             flush=True,
         )

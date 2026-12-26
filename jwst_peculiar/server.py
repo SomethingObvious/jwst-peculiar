@@ -176,7 +176,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             )
             and rev_vals[0] != self.bundle.rev
         ):
-            self._error(HTTPStatus.CONFLICT, "This tab loaded an older list; reload it")
+            self._error(HTTPStatus.CONFLICT, "This tab loaded an older list. Reload it")
             return
         try:
             body, ctype, cache = self._read(path)
@@ -227,7 +227,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             msg = "Expected a JSON object"
             raise TypeError(msg)
         if "rev" in body and str(body["rev"]) != self.bundle.rev:
-            msg = "This tab loaded an older list; reload to save verdicts"
+            msg = "This tab loaded an older list. Reload to save verdicts."
             raise _ConflictError(msg)
         key = str(body["key"])
         if key not in self.bundle.tile_keys:

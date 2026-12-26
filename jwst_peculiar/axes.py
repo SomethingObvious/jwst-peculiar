@@ -637,7 +637,7 @@ def _sed_overdensity(xy: Floats, colours: Floats) -> Floats:
             )
     med = float(np.median(excess))
     # Sparse or edge tiles can leave over half the rows at zero (MAD = 0), so
-    # floor the scale at 1.0 instead of 1e-6 while keeping MAD robust to clusters.
+    # floor the scale at 1.0 instead of 1e-6 so dense clusters do not skew MAD.
     scale = max(MAD_TO_SIGMA * float(np.median(np.abs(excess - med))), 1.0)
     return np.asarray((excess - med) / scale, dtype=np.float64)
 
@@ -815,7 +815,7 @@ def _dedup_cross_field(
 
 
 def graph_anomalies(table: pd.DataFrame, bands: tuple[str, ...]) -> pd.DataFrame:
-    """Compute lens, SED overdensity, knot-chain and pair-bridge graph scores."""
+    """Compute lens, SED overdensity, knot-chain, and pair-bridge graph scores."""
     if table.empty:
         zeros = np.zeros(0, float)
         return pd.DataFrame(

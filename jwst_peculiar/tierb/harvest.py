@@ -71,7 +71,7 @@ MAX_SHARD_LANES = 4
 SHUFFLE_BUFFER_SAMPLES = 2048
 # Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) are never written to
 # train shards. Existing DJA training shards already contain public UDS, EGS, and
-# GOODS-N sky, so adding those cones requires re-harvesting the training archive;
+# GOODS-N sky, so adding those cones requires re-harvesting the training archive.
 # downstream scoring enforces strict_blind / ref_overlap_dropped checks instead.
 DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
     (150.12, 2.25, 1200.0),  # PRIMER-COSMOS is a blind holdout core.
@@ -277,7 +277,7 @@ def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
     if scale is None or scale <= 0.0:
         # Shards hold MJy/sr only, so an unusable BUNIT is read as the DJA 10 nJy.
         warnings.warn(
-            f"{sci_path} has an unusable BUNIT; assuming DJA 10 nJy per pixel.",
+            f"{sci_path} has an unusable BUNIT. Assuming DJA 10 nJy per pixel.",
             stacklevel=2,
         )
         scale = 10.0 / (pix_arcsec**2 * MJY_SR_TO_NJY_ARCSEC2)

@@ -630,6 +630,6 @@ def label_main(cfg: Config, argv: list[str]) -> int:
 
 
 def main(cfg: Config, argv: list[str]) -> int:
-    """Run rank, like or label, named first in `argv`."""
+    """Run rank, like, or label, named first in `argv`."""
     steps = {"rank": rank_main, "like": like_main, "label": label_main}
     return steps[argv[0]](cfg, argv[1:])

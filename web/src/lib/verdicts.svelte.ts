@@ -103,7 +103,7 @@ export class Verdicts {
         );
       }
     } catch {
-      // Transient refresh failures are harmless; the next focus retries.
+      // Transient refresh failures are harmless. The next focus retries.
     }
   }
 
@@ -228,7 +228,7 @@ export class Verdicts {
     this.touchedAt.set(key, this.editEpoch);
     this.map.set(key, next);
     if (this.writable) {
-      // ponytail: edits made mid-flight re-send in-flight fields; split in-flight
+      // ponytail: edits made mid-flight re-send in-flight fields. Split in-flight
       // vs queued maps if multi-tab edits on the same tile ever race sub-second.
       const pos = this.coords.get(key);
       const posFields = pos ? { ra: pos[0], dec: pos[1] } : {};

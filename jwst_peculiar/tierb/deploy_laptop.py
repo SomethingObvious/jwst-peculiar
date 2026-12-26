@@ -103,17 +103,10 @@ def pending_chunks(
     return out
 
 
-def run_isolated_pass(
-    module_entry: str,
-    args: list[str],
-    *,
-    env_extra: dict[str, str] | None = None,
-) -> int:
+def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     """Execute one deployment pass in an isolated child process to reset WDDM VRAM."""
     env = os.environ.copy()
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_ALLOC_CONF)
-    if env_extra:
-        env.update(env_extra)
     cmd = [sys.executable, "-m", module_entry, *args]
     res = subprocess.run(cmd, env=env, check=False)  # noqa: S603 Command runs the local interpreter.
     return int(res.returncode)
@@ -189,8 +182,6 @@ def run_pipeline(cfg: LaptopDeployConfig, worker_map: dict[str, str]) -> dict[st
                     str(cfg.work_dir),
                     "--pass-name",
                     pass_name,
-                    "--chunk-idx",
-                    str(chunk_idx),
                     "--start-row",
                     str(start_row),
                     "--end-row",

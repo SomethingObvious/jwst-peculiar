@@ -156,7 +156,12 @@ def _sed(phot: Floats | None) -> tuple[list[list[float]], str]:
         lam_um=SED_LAM_UM[ok],
         dlam_um=SED_DLAM_UM[ok],
     )
-    ln_b = {k: float(np.nan_to_num(bf[k][0], nan=-np.inf)) for k in SED_NAMES}
+    balm_pos = max(float(np.nan_to_num(bf["balmer_break"][0], nan=0.0)), 0.0)
+    ln_b = {
+        k: float(np.nan_to_num(bf[k][0], nan=-np.inf))
+        - (balm_pos if k in ("oiii", "pop3_heii") else 0.0)
+        for k in SED_NAMES
+    }
     best = max(ln_b, key=lambda k: ln_b[k])
     if ln_b[best] <= 0.0:
         return points, (

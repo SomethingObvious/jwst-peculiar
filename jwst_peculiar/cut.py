@@ -29,7 +29,12 @@ from photutils.segmentation import SourceCatalog, deblend_sources, detect_source
 from PIL import Image
 import pyvo
 import requests
-from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from scipy.ndimage import (
+    affine_transform,
+    gaussian_filter,
+    map_coordinates,
+    maximum_filter,
+)
 from scipy.ndimage import maximum as ndimage_max
 from scipy.spatial import cKDTree
 from typing_extensions import override
@@ -304,19 +309,19 @@ def _same_grid(a: Band, b: Band) -> bool:
     )
 
 
-def _grid_coords(band: Band, ref: Band) -> list[Floats]:
+def _grid_affine(band: Band, ref: Band) -> tuple[Floats, Floats]:
     ny, nx = ref.data.shape
     corners = ref.wcs.pixel_to_world([0, nx - 1, 0], [0, 0, ny - 1])
     cx, cy = (np.asarray(v, float) for v in band.wcs.world_to_pixel(corners))
-    gy, gx = np.mgrid[:ny, :nx]
-    return [
-        cy[0]
-        + (gx / max(nx - 1, 1)) * (cy[1] - cy[0])
-        + (gy / max(ny - 1, 1)) * (cy[2] - cy[0]),
-        cx[0]
-        + (gx / max(nx - 1, 1)) * (cx[1] - cx[0])
-        + (gy / max(ny - 1, 1)) * (cx[2] - cx[0]),
-    ]
+    dx, dy = float(max(nx - 1, 1)), float(max(ny - 1, 1))
+    matrix = np.array(
+        [
+            [(cy[2] - cy[0]) / dy, (cy[1] - cy[0]) / dx],
+            [(cx[2] - cx[0]) / dy, (cx[1] - cx[0]) / dx],
+        ],
+        dtype=np.float64,
+    )
+    return matrix, np.array([cy[0], cx[0]], dtype=np.float64)
 
 
 def _align_to_ref(
@@ -324,7 +329,16 @@ def _align_to_ref(
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     if _same_grid(band, ref):
         return band.data, band.rms
-    data = map_coordinates(band.data, _grid_coords(band, ref), order=1, cval=np.nan)
+    matrix, offset = _grid_affine(band, ref)
+    data = affine_transform(
+        band.data,
+        matrix,
+        offset=offset,
+        output_shape=ref.data.shape,
+        order=1,
+        mode="constant",
+        cval=np.nan,
+    )
     # Recompute RMS after resampling so finer-grid bands (e.g. 20 mas onto 40 mas)
     # do not keep their higher native pixel noise and lose S/N in the chi2 stack.
     rms = _chi2_rms(data, np.isnan(data)) if need_rms else np.empty((0, 0), np.float32)
@@ -483,8 +497,17 @@ def _detect_miri_native(
     except NoData:
         return None
     if not _same_grid(band, ref):
+        matrix, offset = _grid_affine(band, ref)
         m_map = np.asarray(
-            map_coordinates(m_map, _grid_coords(band, ref), order=0, cval=0),
+            affine_transform(
+                m_map,
+                matrix,
+                offset=offset,
+                output_shape=ref.data.shape,
+                order=0,
+                mode="constant",
+                cval=0,
+            ),
             np.int32,
         )
         m_t["area"] = m_t["area"] * (band.scale / ref.scale) ** 2
@@ -724,6 +747,23 @@ def _fetch_gaia_cached(cfg: Config, mosaic: str, cone: str) -> pd.DataFrame:
     return got
 
 
+def _tiled_gaia(
+    cfg: Config, name: str, t: pd.DataFrame, *, mosaic: str
+) -> pd.DataFrame:
+    gaia_dir = cfg.out / "gaia"
+    tile_cache = gaia_dir / f"{name}.csv"
+    if tile_cache.exists():
+        return pd.read_csv(tile_cache)
+    trunc_mark = gaia_dir / f"{mosaic}.truncated"
+    if not trunc_mark.exists() and cfg.band_path(mosaic, cfg.ref_band()).is_file():
+        try:
+            return _fetch_gaia_cached(cfg, mosaic, _mosaic_cone(cfg, mosaic))
+        except _GaiaTruncated:
+            gaia_dir.mkdir(parents=True, exist_ok=True)
+            trunc_mark.touch()
+    return _fetch_gaia_cached(cfg, name, _cone(t))
+
+
 def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     """Return Gaia DR3 sources to G 21 over the field, cached in the run folder."""
     cols = list(_GAIA_COLS)
@@ -735,12 +775,11 @@ def gaia_stars(cfg: Config, name: str, t: pd.DataFrame) -> pd.DataFrame:
     cache = cfg.out / "gaia" / f"{mosaic}.csv"
     if cache.exists():
         return pd.read_csv(cache)
-    cone = (
-        _mosaic_cone(cfg, mosaic)
-        if tile is not None and cfg.band_path(mosaic, cfg.ref_band()).is_file()
-        else _cone(t)
+    return (
+        _tiled_gaia(cfg, name, t, mosaic=mosaic)
+        if tile is not None
+        else _fetch_gaia_cached(cfg, mosaic, _cone(t))
     )
-    return _fetch_gaia_cached(cfg, mosaic, cone)
 
 
 def _gaia_once(url: str, q: str) -> pd.DataFrame:
@@ -1201,6 +1240,20 @@ def _unflagged(t: pd.DataFrame, s: Settings) -> int:
     return int((~s.flagged(t)).sum())
 
 
+def _clear_empty_tile(out: Path) -> None:
+    _clear_field_markers(out)
+    for stale in (
+        "objects.csv",
+        "segments.csv",
+        "noise.json",
+        "field.png",
+        "field.json",
+        compact.LIST,
+        f".{compact.LIST}.prev",
+    ):
+        (out / stale).unlink(missing_ok=True)
+
+
 def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
     """Detect, measure, flag and cut one field into the run folder."""
     # A field already cut keeps its stamps, so its embeddings stay good.
@@ -1220,6 +1273,7 @@ def cut_field(cfg: Config, name: str, *, redo: bool = False) -> str:
             )
             raise SystemExit(msg) from err
         out.mkdir(parents=True, exist_ok=True)
+        _clear_empty_tile(out)
         (out / EMPTY).touch()
         return f"{name}: left out at the mosaic's edge. {err}"
     out.mkdir(parents=True, exist_ok=True)
@@ -1445,14 +1499,27 @@ def _prefetch_gaia(cfg: Config, waiting: list[tuple[str, bool]]) -> None:
     if cfg.gaia is not True:
         return
     mosaics = sorted({split_tile(name)[0] for name, _ in waiting})
+    tiled = {
+        split_tile(name)[0] for name, _ in waiting if split_tile(name)[1] is not None
+    }
     for mosaic in mosaics:
         cache = cfg.out / "gaia" / f"{mosaic}.csv"
-        if cache.exists() or not cfg.band_path(mosaic, cfg.ref_band()).is_file():
+        trunc = cfg.out / "gaia" / f"{mosaic}.truncated"
+        if (
+            cache.exists()
+            or (mosaic in tiled and trunc.exists())
+            or not cfg.band_path(mosaic, cfg.ref_band()).is_file()
+        ):
             continue
         try:
             _fetch_gaia_cached(cfg, mosaic, _mosaic_cone(cfg, mosaic))
-        except (_GaiaTruncated, OSError, KeyError, IndexError, ValueError, TypeError):
-            # Leave per-mosaic failures and cone truncations for the field worker.
+        except _GaiaTruncated:
+            if mosaic in tiled:
+                # Record truncation so tiled workers fall back to per-tile cones.
+                (cfg.out / "gaia").mkdir(parents=True, exist_ok=True)
+                trunc.touch()
+        except (OSError, KeyError, IndexError, ValueError, TypeError):
+            # Network outages fail fast, while unreadable mosaics fall back per field.
             continue
 
 

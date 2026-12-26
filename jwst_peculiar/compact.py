@@ -669,15 +669,30 @@ def features(t: pd.DataFrame, *, s: Settings = DEFAULT) -> tuple[Floats, Floats]
     return x, xe
 
 
+def _fit_gmm(x: Floats, n: int, seed: int) -> Any:  # noqa: ANN401 scikit-learn has no types
+    last_err: ValueError | None = None
+    for reg in (1e-6, 1e-4, 1e-2):
+        mix: Any = GaussianMixture(
+            n, covariance_type="full", reg_covar=reg, random_state=seed, max_iter=500
+        )
+        try:
+            mix.fit(x)
+        except ValueError as err:
+            last_err = err
+        else:
+            return mix
+    if last_err is not None:
+        raise last_err
+    msg = "Failed to fit GaussianMixture."
+    raise RuntimeError(msg)
+
+
 def fit(x: Floats, seed: int = 0) -> Any:  # noqa: ANN401 scikit-learn has no types
     """Return the mixture the candidates are ranked under, fitted to `x`."""
     # Use fewer components for a run of fewer than 200 candidates, with at least
     # 10 candidates per component.
     n = min(COMPONENTS, max(1, len(x) // 10))
-    mix: Any = GaussianMixture(
-        n, covariance_type="full", random_state=seed, max_iter=500
-    )
-    mix.fit(x)
+    mix = _fit_gmm(x, n, seed)
     # Drop tiny components so lone outliers cannot vouch for themselves.
     tiny = mix.weights_ * len(x) < min(10.0, len(x) / (2.0 * n))
     if bool(np.any(tiny)) and not bool(np.all(tiny)):
@@ -808,18 +823,24 @@ def _mosaic_rows(top: pd.DataFrame) -> dict[str, npt.NDArray[np.int_]]:
 def _open_hdus(
     cfg: Config, name: str
 ) -> tuple[list[FitsHDUList], list[tuple[Any, Any, float]]]:
-    opened: list[FitsHDUList] = [
-        fits.open(cfg.band_path(name, b), memmap=True)
-        for b in cfg.settings.compact_bands
-    ]
-    hdus = [
-        (
-            h[cfg.hdu].data,
-            sky_wcs(h[cfg.hdu].header),
-            to_mjy_sr(h[cfg.hdu].header) or 1.0,
+    opened: list[FitsHDUList] = []
+    try:
+        opened.extend(
+            fits.open(cfg.band_path(name, b), memmap=True)
+            for b in cfg.settings.compact_bands
         )
-        for h in opened
-    ]
+        hdus = [
+            (
+                h[cfg.hdu].data,
+                sky_wcs(h[cfg.hdu].header),
+                to_mjy_sr(h[cfg.hdu].header) or 1.0,
+            )
+            for h in opened
+        ]
+    except BaseException:
+        for h in opened:
+            h.close()
+        raise
     return opened, hdus
 
 

@@ -1133,3 +1133,119 @@ def test_wave_m28_known_siblings_and_sed_impute(tmp_path: Path) -> None:
     assert float(out[0, 1]) == pytest.approx(5.0)
     assert np.isnan(out[2]).all()
     assert np.isnan(out[3]).all()
+
+
+def test_wave_m36_affine_align() -> None:
+    """Verify affine alignment matches map_coordinates on a rotated non-square WCS."""
+    from astropy.wcs import WCS
+    from scipy.ndimage import map_coordinates
+
+    w_ref, w_sub = WCS(naxis=2), WCS(naxis=2)
+    w_ref.wcs.crpix, w_ref.wcs.crval = [11.0, 8.0], [150.0, 2.0]
+    w_ref.wcs.cd = [[-0.04 / 3600.0, 0.005 / 3600.0], [0.005 / 3600.0, 0.04 / 3600.0]]
+    w_ref.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w_sub.wcs.crpix, w_sub.wcs.crval = [22.0, 16.0], [150.0, 2.0]
+    w_sub.wcs.cdelt = [-0.02 / 3600.0, 0.02 / 3600.0]
+    w_sub.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    img_sub = np.random.default_rng(7).normal(size=(36, 44)).astype(np.float32)
+    z_ref = np.zeros((15, 22), np.float32)
+    b_ref = cut.Band(z_ref, z_ref, np.ones_like(z_ref), w_ref, 0.04, None)
+    b_sub = cut.Band(img_sub, img_sub, np.ones_like(img_sub), w_sub, 0.02, None)
+    got, _ = vars(cut)["_align_to_ref"](b_sub, b_ref, need_rms=False)
+    cx, cy = (
+        np.asarray(v, float)
+        for v in w_sub.world_to_pixel(w_ref.pixel_to_world([0, 21, 0], [0, 0, 14]))
+    )
+    gy, gx = np.mgrid[:15, :22]
+    assert np.allclose(
+        got,
+        map_coordinates(
+            img_sub,
+            [
+                cy[0] + (gx / 21.0) * (cy[1] - cy[0]) + (gy / 14.0) * (cy[2] - cy[0]),
+                cx[0] + (gx / 21.0) * (cx[1] - cx[0]) + (gy / 14.0) * (cx[2] - cx[0]),
+            ],
+            order=1,
+            cval=np.nan,
+        ),
+        atol=1e-5,
+        equal_nan=True,
+    )
+
+
+def test_wave_m36_compact_fit_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compact.fit steps up reg_covar on covariance ValueError."""
+    from sklearn.mixture import GaussianMixture
+
+    orig_fit = GaussianMixture.fit
+    seen_reg: list[float] = []
+
+    def _flaky_fit(self: object, x: object, y: object = None) -> object:
+        seen_reg.append(float(cast("Any", self).reg_covar))
+        if len(seen_reg) == 1:
+            msg = "ill-defined empirical covariance"
+            raise ValueError(msg)
+        return cast("Any", orig_fit)(self, x, y)
+
+    monkeypatch.setattr(GaussianMixture, "fit", _flaky_fit)
+    mix = compact.fit(np.random.default_rng(0).normal(size=(30, 5)), seed=0)
+    assert seen_reg == [1e-6, 1e-4]
+    assert mix.means_.shape[1] == 5
+
+
+def test_wave_m36_tiled_gaia_and_empty_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify tiled Gaia truncation fallback and stale-file cleanup on EMPTY."""
+    from jwst_peculiar.config import EMPTY
+
+    cfg = Config(
+        name="t",
+        out=tmp_path / "run",
+        pattern=f"{tmp_path.as_posix()}/{{field}}_{{band}}.fits",
+        gaia=True,
+    )
+    (tmp_path / "m_f277w.fits").write_bytes(b"")
+    seen_queries: list[str] = []
+
+    def _fake_cone(*_a: object) -> str:
+        return "CIRCLE('ICRS', 150, 2, 0.5)"
+
+    def _fake_query(_q: str, who: str) -> pd.DataFrame:
+        seen_queries.append(who)
+        if who == "m":
+            msg = "truncated"
+            raise vars(cut)["_GaiaTruncated"](msg)
+        return pd.DataFrame({
+            "ra": [150.0],
+            "dec": [2.0],
+            "phot_g_mean_mag": [18.0],
+            "classprob_dsc_combmod_star": [0.99],
+        })
+
+    monkeypatch.setattr(cut, "_mosaic_cone", _fake_cone)
+    monkeypatch.setattr(cut, "_query_gaia", _fake_query)
+    vars(cut)["_prefetch_gaia"](cfg, [("m~0-0", False), ("m~0-1", False)])
+    assert (cfg.out / "gaia" / "m.truncated").is_file()
+    vars(cut)["_prefetch_gaia"](cfg, [("m~0-0", False), ("m~0-1", False)])
+    assert (
+        len(cut.gaia_stars(cfg, "m~0-0", pd.DataFrame({"ra": [150.0], "dec": [2.0]})))
+        == 1
+    )
+    assert seen_queries == ["m", "m~0-0"]
+    assert (cfg.out / "gaia" / "m~0-0.csv").is_file()
+
+    tile_dir = cfg.out / "fields" / "m~0-0"
+    tile_dir.mkdir(parents=True)
+    stale_names = ("stamps.npy", "objects.csv", "compact.csv", "embeddings.npy")
+    for fname in stale_names:
+        (tile_dir / fname).write_bytes(b"stale")
+
+    def _no_data(*_a: object, **_k: object) -> object:
+        msg = "empty"
+        raise cut.NoData(msg)
+
+    monkeypatch.setattr(cut, "measure", _no_data)
+    cut.cut_field(cfg, "m~0-0", redo=True)
+    assert (tile_dir / EMPTY).is_file()
+    assert not any((tile_dir / fname).exists() for fname in stale_names)

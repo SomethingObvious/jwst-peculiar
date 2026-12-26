@@ -28,7 +28,6 @@ import zlib
 from astropy.io import fits
 import numpy as np
 from scipy.ndimage import maximum_filter
-from scipy.spatial import cKDTree
 import torch
 
 from jwst_peculiar.config import arcsec_per_pixel, sky_wcs, to_mjy_sr, written
@@ -40,7 +39,6 @@ from jwst_peculiar.tierb.backbone import (
 from jwst_peculiar.tierb.cloud import download_file, file_sha256, stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import (
     BAND_REGISTRY,
-    BLIND_LOCKOUT_ARCSEC,
     MJY_SR_TO_NJY_ARCSEC2,
     MJY_SR_TO_NJY_PIX,
     ResampleSpec,
@@ -50,7 +48,6 @@ from jwst_peculiar.tierb.harmonize import (
     log_depth,
     pack_sanitized_pair,
     resample_affine_area,
-    sky_xyz,
     unpack_sanitized_pair,
 )
 
@@ -88,7 +85,7 @@ _HREF_RE = re.compile(
 )
 _MOSAIC_RE = re.compile(
     r"^(?P<field>.+?)-(?:grizli-)?v(?P<ver>\d+\.\d+)-(?P<band>f\d{3,4}[wmn]2?)"
-    r"(?:-[a-z0-9]+)*_(?:dr[cz])_(?P<kind>sci|wht)\.fits\.gz$"
+    r"(?:-(?P<pupil>f\d{3,4}[wmn]2?))?(?:-[a-z0-9]+)*_(?:dr[cz])_(?P<kind>sci|wht)\.fits\.gz$"
 )
 _PHOT_RE = re.compile(
     r"^(?P<field>.+?)-grizli-v(?P<ver>\d+\.\d+)(?:-fix)?_phot(?P<ap>_apcorr)?\.fits$"
@@ -98,37 +95,6 @@ _PHOT_RE = re.compile(
 BAND_SLOT_MAP: dict[str, int] = {
     name: idx % NUM_BAND_TOKENS for idx, name in enumerate(sorted(BAND_REGISTRY))
 }
-
-
-def assert_blind_disjoint(  # noqa: PLR0917 Two coordinate pairs read in order.
-    ref_ra: Floats,
-    ref_dec: Floats,
-    blind_ra: Floats,
-    blind_dec: Floats,
-    min_arcsec: float = BLIND_LOCKOUT_ARCSEC,
-) -> float:
-    """Verify that every reference object lies beyond `min_arcsec` of the blind set.
-
-    Returns:
-        The minimum separation in arcsec, or infinity when either set is empty.
-
-    Raises:
-        ValueError: If a reference object is within `min_arcsec` of a blind object.
-    """
-    if len(ref_ra) == 0 or len(blind_ra) == 0:
-        return math.inf
-    chords, _ = cKDTree(sky_xyz(blind_ra, blind_dec)).query(sky_xyz(ref_ra, ref_dec))
-    sep = np.degrees(2.0 * np.arcsin(np.minimum(0.5 * chords, 1.0))) * 3600.0
-    worst = int(np.argmin(sep))
-    min_sep = float(sep[worst])
-    if min_sep <= min_arcsec:
-        msg = (
-            f"{int(np.sum(sep <= min_arcsec))} reference objects lie within "
-            f"{min_arcsec} arcsec of the blind set. The closest is at "
-            f"({ref_ra[worst]:.6f}, {ref_dec[worst]:.6f}), {min_sep:.3f} arcsec away."
-        )
-        raise ValueError(msg)
-    return min_sep
 
 
 @dataclass(frozen=True)
@@ -195,7 +161,7 @@ def _update_best_mosaic(
     url: str,
     match: re.Match[str],
 ) -> None:
-    band = match.group("band").lower()
+    band = (match.group("pupil") or match.group("band")).lower()
     if band not in BAND_REGISTRY:
         return
     key = (match.group("field"), band)
@@ -254,13 +220,6 @@ def fetch_dja_v7_index(url: str = DJA_V7_INDEX_URL) -> dict[str, DjaFieldAssets]
     with _open_url(url, timeout=30) as resp:
         html_text = resp.read().decode("utf-8", errors="ignore")
     return parse_dja_v7_index(html_text)
-
-
-def _download_file(url: str, dst: Path) -> Path:
-    if dst.exists() and dst.stat().st_size > 0:
-        return dst
-    download_file(url, dst)
-    return dst
 
 
 def _read_phot_catalog(
@@ -514,26 +473,6 @@ def _write_one_tar_shard(chunk: list[tuple[str, bytes]], dst: Path) -> str:
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
     return dst.as_uri()
-
-
-def write_tar_shards(
-    samples: list[tuple[str, bytes]],
-    *,
-    out_dir: Path,
-    prefix: str,
-    samples_per_shard: int,
-) -> list[str]:
-    """Write pre-serialized `(sample_id, npz_bytes)` pairs into `.tar` shards."""
-    if samples_per_shard < 1:
-        msg = f"samples_per_shard must be at least 1, got {samples_per_shard}."
-        raise ValueError(msg)
-    out_dir = out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    uris: list[str] = []
-    for s_idx, start in enumerate(range(0, len(samples), samples_per_shard)):
-        chunk = samples[start : start + samples_per_shard]
-        uris.append(_write_one_tar_shard(chunk, out_dir / f"{prefix}_{s_idx:04d}.tar"))
-    return uris
 
 
 SKY_SPLIT_CELL_DEG = 0.05
@@ -839,8 +778,10 @@ def _detect_coords_from_mosaic(
     max_sources: int,
     seed: int = 42,
 ) -> tuple[Floats, Floats]:
-    sci_p = _download_file(pair.sci_url, tmp / "det_sci.fits.gz")
-    wht_p = _download_file(pair.wht_url, tmp / "det_wht.fits.gz")
+    sci_p = tmp / "det_sci.fits.gz"
+    wht_p = tmp / "det_wht.fits.gz"
+    download_file(pair.sci_url, sci_p)
+    download_file(pair.wht_url, wht_p)
     try:
         return _detect_coords_from_loaded_mosaic(
             _load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
@@ -864,7 +805,8 @@ def harvest_dja_field(
     ) as tmp_s:
         tmp = Path(tmp_s)
         if assets.phot_url is not None:
-            phot_p = _download_file(assets.phot_url, tmp / "phot.fits")
+            phot_p = tmp / "phot.fits"
+            download_file(assets.phot_url, phot_p)
             ra, dec = _read_phot_catalog(
                 phot_p,
                 max_sources=0 if cfg.blind else cfg.max_sources_per_field,
@@ -886,8 +828,10 @@ def harvest_dja_field(
         store = _BandSpillStore(tmp)
         try:
             for band, pair in sorted(assets.bands.items()):
-                sci_p = _download_file(pair.sci_url, tmp / f"{band}_sci.fits.gz")
-                wht_p = _download_file(pair.wht_url, tmp / f"{band}_wht.fits.gz")
+                sci_p = tmp / f"{band}_sci.fits.gz"
+                wht_p = tmp / f"{band}_wht.fits.gz"
+                download_file(pair.sci_url, sci_p)
+                download_file(pair.wht_url, wht_p)
                 try:
                     _cut_band_objects(
                         band,

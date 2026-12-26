@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
 
 WALL_STOP_EXIT_CODE = 75
 SESSION_START_ENV = "TIERB_SESSION_START_EPOCH"
+MAX_WALL_SECONDS = 11.0 * 3600.0
+DEFAULT_MIN_REMAINING_SEC = 1800.0
+COMPLETE_UPLOAD_RETRIES = 3
 DEFAULT_HF_REPO = "hoyporti/jwst-tierb-runs"
 DEFAULT_QUEUE_REL = "colab/tierb/queue.json"
 DEFAULT_RETRY_WAIT_SEC = 600
@@ -41,6 +45,7 @@ class AutopilotConfig:
     retry_wait_sec: int = DEFAULT_RETRY_WAIT_SEC
     poll_sec: int = DEFAULT_POLL_SEC
     max_retries: int = DEFAULT_MAX_RETRIES
+    max_wall_sec: float = MAX_WALL_SECONDS
 
 
 def _utc_stamp() -> str:
@@ -98,9 +103,9 @@ _CREATED_HF_REPOS: set[str] = set()
 
 def _upload_hf_bytes(
     hf_repo: str, path_in_repo: str, payload: bytes, *, token: str | None
-) -> None:
+) -> bool:
     if not hf_repo or not token:
-        return
+        return True
     try:
         api = huggingface_hub.HfApi(token=token)
         if hf_repo not in _CREATED_HF_REPOS:
@@ -118,6 +123,8 @@ def _upload_hf_bytes(
     except Exception as exc:  # noqa: BLE001 Log upload errors must not crash training.
         sys.stderr.write(f"[autopilot] HF upload failed for {path_in_repo}: {exc}\n")
         sys.stderr.flush()
+        return False
+    return True
 
 
 def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any]:
@@ -128,11 +135,13 @@ def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any
     )
     try:
         local = Path(
+            # A failed check must raise, not return a stale cached copy.
             huggingface_hub.hf_hub_download(
                 repo_id=hf_repo,
                 filename="completed.json",
                 repo_type="dataset",
                 token=token,
+                force_download=True,
             )
         )
     except RemoteEntryNotFoundError:
@@ -176,6 +185,8 @@ def _run_job_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
     if proc.stdout is not None:
@@ -232,14 +243,69 @@ def _job_eligible(
         or not current_sha
         or (isinstance(rec, dict) and str(rec.get("git_sha", "")) == current_sha)
     )
-    done = rec is not None and same_sha and not bool(job.get("force", False))
+    done = rec is not None and same_sha
     if not job_id or done:
         return False
     has_cuda = bool(hw.get("cuda_available", False))
-    cpu_only = job.get("requires_gpu") is False and bool(job.get("cpu_only", False))
-    if (job.get("requires_gpu") is True and not has_cuda) or (cpu_only and has_cuda):
+    if job.get("requires_gpu") is True and not has_cuda:
         return False
     return float(hw.get("vram_gb", 0.0)) >= float(job.get("min_vram_gb", 0.0))
+
+
+def _session_remaining_sec(max_wall_sec: float) -> float:
+    raw = os.environ.get(SESSION_START_ENV, "").strip()
+    if not raw:
+        return max_wall_sec
+    try:
+        epoch = float(raw)
+    except ValueError:
+        return max_wall_sec
+    now = time.time()
+    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > now:
+        return max_wall_sec
+    return max_wall_sec - (now - epoch)
+
+
+def _job_min_remaining_sec(job: dict[str, Any]) -> float:
+    if "min_remaining_sec" in job:
+        return max(0.0, float(job["min_remaining_sec"]))
+    cmd = [str(x) for x in job.get("cmd", [])]
+    return 0.0 if "stage0" in cmd else DEFAULT_MIN_REMAINING_SEC
+
+
+def _done_utc(rec: object) -> str:
+    return str(rec.get("completed_utc", "")) if isinstance(rec, dict) else ""
+
+
+def _record_completion(
+    cfg: AutopilotConfig,
+    *,
+    job_id: str,
+    sha: str,
+    completed: dict[str, Any],
+    token: str | None,
+) -> None:
+    completed[job_id] = {"git_sha": sha, "completed_utc": _utc_stamp()}
+    for attempt in range(COMPLETE_UPLOAD_RETRIES):
+        try:
+            remote = _download_completed_ids(cfg.hf_repo, token=token)
+        except Exception as exc:  # noqa: BLE001 Retry instead of overwriting peers.
+            sys.stderr.write(f"[autopilot] HF completed.json fetch failed: {exc}\n")
+            sys.stderr.flush()
+        else:
+            for key, rec in remote.items():
+                if key not in completed or _done_utc(rec) > _done_utc(completed[key]):
+                    completed[key] = rec
+            ok = _upload_hf_bytes(
+                cfg.hf_repo,
+                "completed.json",
+                json.dumps(completed, indent=2).encode("utf-8"),
+                token=token,
+            )
+            if ok is not False:
+                return
+        if attempt + 1 < COMPLETE_UPLOAD_RETRIES:
+            time.sleep(0.5 * (attempt + 1))
 
 
 @dataclass(frozen=True)
@@ -316,6 +382,66 @@ def _try_head_sha(repo_dir: Path) -> str:
         return ""
 
 
+def _defer_if_low_time(
+    cfg: AutopilotConfig,
+    job: dict[str, Any],
+    *,
+    hw: dict[str, Any],
+    token: str | None,
+) -> bool:
+    remaining = _session_remaining_sec(cfg.max_wall_sec)
+    need = _job_min_remaining_sec(job)
+    if remaining > 0.0 and remaining >= need:
+        return False
+    job_id = str(job["id"])
+    _publish_status(
+        cfg,
+        token=token,
+        status={
+            "state": "wall_stopped_requeue",
+            "job_id": job_id,
+            "remaining_sec": round(remaining, 1),
+            "min_remaining_sec": round(need, 1),
+            "finished_utc": _utc_stamp(),
+            "hardware": hw,
+        },
+        log_text=(
+            f"Deferring job {job_id}: {remaining:.0f}s left in session, "
+            f"need {need:.0f}s.\n"
+        ),
+    )
+    return True
+
+
+def _next_pending_job(
+    cfg: AutopilotConfig, *, completed: dict[str, Any], hw: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    queue = _load_queue(cfg)
+    cur_sha = _try_head_sha(cfg.repo_dir)
+    for job in queue.get("jobs", []):
+        if _job_eligible(job, completed=completed, hw=hw, current_sha=cur_sha):
+            return queue, job
+    return queue, None
+
+
+def _resolve_fail_state(
+    cfg: AutopilotConfig,
+    queue: dict[str, Any],
+    *,
+    sha: str,
+    retries: int,
+) -> str | None:
+    if retries > cfg.max_retries:
+        return "failed_exhausted"
+    fixed = _wait_for_git_fix(
+        cfg.repo_dir,
+        current_sha=sha,
+        wait_sec=int(queue.get("retry_wait_sec", cfg.retry_wait_sec)),
+        poll_sec=int(queue.get("poll_interval_sec", cfg.poll_sec)),
+    )
+    return "failed_timeout" if fixed is None else None
+
+
 def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     """Execute queued jobs, upload logs to HF, and retry automatically on git fixes."""
     if not os.environ.get(SESSION_START_ENV, "").strip():
@@ -325,14 +451,8 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
     completed = _download_completed_ids(cfg.hf_repo, token=hf_tok)
     retries = 0
     while True:
-        queue = _load_queue(cfg)
-        cur_sha = _try_head_sha(cfg.repo_dir)
-        pending = [
-            j
-            for j in queue.get("jobs", [])
-            if _job_eligible(j, completed=completed, hw=hw, current_sha=cur_sha)
-        ]
-        if not pending:
+        queue, job = _next_pending_job(cfg, completed=completed, hw=hw)
+        if job is None:
             _publish_status(
                 cfg,
                 token=hf_tok,
@@ -345,15 +465,13 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
                 log_text="All eligible jobs in queue completed.\n",
             )
             return 0
-        job_id = str(pending[0]["id"])
-        out = _execute_one_job(cfg, pending[0], hw=hw, token=hf_tok)
+        job_id = str(job["id"])
+        if _defer_if_low_time(cfg, job, hw=hw, token=hf_tok):
+            return WALL_STOP_EXIT_CODE
+        out = _execute_one_job(cfg, job, hw=hw, token=hf_tok)
         if out.rc == 0:
-            completed[job_id] = {"git_sha": out.sha, "completed_utc": _utc_stamp()}
-            _upload_hf_bytes(
-                cfg.hf_repo,
-                "completed.json",
-                json.dumps(completed, indent=2).encode("utf-8"),
-                token=hf_tok,
+            _record_completion(
+                cfg, job_id=job_id, sha=out.sha, completed=completed, token=hf_tok
             )
             retries = 0
             _sync_repo_head(cfg.repo_dir)
@@ -361,17 +479,7 @@ def run_autopilot(cfg: AutopilotConfig, *, token: str | None = None) -> int:
         if out.rc == WALL_STOP_EXIT_CODE:
             return WALL_STOP_EXIT_CODE
         retries += 1
-        fail_state = "failed_exhausted" if retries > cfg.max_retries else None
-        if fail_state is None and (
-            _wait_for_git_fix(
-                cfg.repo_dir,
-                current_sha=out.sha,
-                wait_sec=int(queue.get("retry_wait_sec", cfg.retry_wait_sec)),
-                poll_sec=int(queue.get("poll_interval_sec", cfg.poll_sec)),
-            )
-            is None
-        ):
-            fail_state = "failed_timeout"
+        fail_state = _resolve_fail_state(cfg, queue, sha=out.sha, retries=retries)
         if fail_state is not None:
             _publish_status(
                 cfg,

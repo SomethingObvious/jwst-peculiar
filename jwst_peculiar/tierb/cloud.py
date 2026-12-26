@@ -33,7 +33,11 @@ from safetensors.torch import load_file, save_file
 import torch
 
 from jwst_peculiar.config import written
-from jwst_peculiar.tierb.autopilot import SESSION_START_ENV, WALL_STOP_EXIT_CODE
+from jwst_peculiar.tierb.autopilot import (
+    MAX_WALL_SECONDS,
+    SESSION_START_ENV,
+    WALL_STOP_EXIT_CODE,
+)
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     EMA_DEFAULT_DECAY,
@@ -62,7 +66,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
 DEFAULT_FIFO_SLOTS = 8
-MAX_WALL_SECONDS = 11.0 * 3600.0
 CKPT_INTERVAL_SECONDS = 35.0 * 60.0
 UPLOAD_JOIN_TIMEOUT = 900.0
 MAX_NONFINITE_STEPS = 4
@@ -278,21 +281,23 @@ def bf16_autocast(device: torch.device) -> torch.amp.autocast:
 
 
 def upload_hf_files(hf_repo: str | None, paths: Sequence[Path]) -> None:
-    """Create a private HF model repo if needed and upload each file to its root."""
-    if not hf_repo:
+    """Create a private HF model repo if needed and upload files in one commit."""
+    if not hf_repo or not paths:
         return
-    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
-    api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+    ops: list[CommitOperationAdd] = []
     for fp in paths:
         if not fp.exists():
             msg = f"Expected output artifact is missing: {fp}"
             raise FileNotFoundError(msg)
-        api.upload_file(
-            path_or_fileobj=str(fp),
-            path_in_repo=fp.name,
-            repo_id=hf_repo,
-            repo_type="model",
-        )
+        ops.append(CommitOperationAdd(path_in_repo=fp.name, path_or_fileobj=str(fp)))
+    api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
+    api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+    api.create_commit(
+        repo_id=hf_repo,
+        repo_type="model",
+        operations=ops,
+        commit_message=f"Upload {', '.join(fp.name for fp in paths)}",
+    )
 
 
 def _put_stop_aware(

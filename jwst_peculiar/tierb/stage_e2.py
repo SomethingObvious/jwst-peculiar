@@ -8,7 +8,10 @@ import io
 import json
 from pathlib import Path
 import sys
+import tarfile
 from typing import Any, cast
+import zipfile
+import zlib
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -48,6 +51,7 @@ from jwst_peculiar.tierb.spectral import (
     FrozenInlineSpectralReadout,
     OmniSpectraEncoder,
     ipsw_siglip_loss,
+    readout_sha256,
 )
 
 MAX_SPEC_LEN = 512
@@ -55,6 +59,7 @@ MATCH_RADIUS_ARCSEC = 0.35
 MASK_DROP_PROB = 0.35
 GRADE_HIGH = 3
 MIN_CONTRASTIVE_ROWS = 2
+MAX_CORRUPT_IMAGE_SHARDS = 3
 ALIGN_BATCH_SIZE = 128
 ALIGN_LR = 3e-4
 FROZEN_MICRO_BATCH = 32
@@ -311,6 +316,38 @@ def _match_tar_members(
     return hits
 
 
+def _try_match_shard(
+    tar_path: Path,
+    tree: Any,  # noqa: ANN401 The scipy cKDTree generic differs across stubs.
+    *,
+    chord: float,
+    limit: int,
+) -> list[tuple[bytes, int]] | None:
+    try:
+        return _match_tar_members(tar_path, tree, chord=chord, limit=limit)
+    except (
+        tarfile.TarError,
+        EOFError,
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+    ) as exc:
+        sys.stderr.write(
+            f"[tierb.stage_e2] skipping corrupt shard {tar_path.name}: {exc}\n"
+        )
+        sys.stderr.flush()
+        return None
+
+
+def _record_bad_shard(bad_shards: int, split: str) -> int:
+    count = bad_shards + 1
+    if count > MAX_CORRUPT_IMAGE_SHARDS:
+        msg = f"Aborted Engine 2 pairing after {count} corrupt {split} image shards."
+        raise RuntimeError(msg)
+    return count
+
+
 def match_image_spec_pairs(
     img_manifest: Path,
     records: list[SpecRecord],
@@ -333,17 +370,21 @@ def match_image_spec_pairs(
     pairs = [(f"{split}_{i:04d}.tar", u) for i, u in enumerate(urls)]
     matched: list[tuple[bytes, int]] = []
     capped = False
+    bad_shards = 0
     for tar_path in stream_shards_fifo(pairs, fifo_dir=fifo_dir, max_slots=4):
         rem = max_pairs - len(matched)
-        if rem <= 0:
-            capped = True
-            break
-        hits = _match_tar_members(tar_path, tree, chord=chord, limit=rem + 1)
+        hits = _try_match_shard(tar_path, tree, chord=chord, limit=rem + 1)
+        if hits is None:
+            bad_shards = _record_bad_shard(bad_shards, split)
+            continue
         if len(hits) > rem:
             matched.extend(hits[:rem])
             capped = True
             break
         matched.extend(hits)
+    if urls and bad_shards >= len(urls):
+        msg = f"All {bad_shards} {split} image shard(s) were corrupt."
+        raise RuntimeError(msg)
     if capped:
         sys.stderr.write(
             f"[tierb.stage_e2] reached max_pairs={max_pairs} across "
@@ -612,6 +653,8 @@ def _build_gallery(
     omni: OmniSpectraEncoder,
     records: list[SpecRecord],
     z_img_ref: Float32s,
+    *,
+    readout_sha: str,
 ) -> dict[str, Any]:
     """Build the gallery from grade 3 spectra, or from all spectra if none exist."""
     high = [r for r in records if r.grade >= GRADE_HIGH]
@@ -626,6 +669,7 @@ def _build_gallery(
         "grade": np.array([r.grade for r in rows], dtype=np.int32),
         "spec_id": np.array([r.spec_id for r in rows]),
         "gallery_grade_filtered": bool(high),
+        "readout_sha256": np.array(readout_sha),
     }
 
 
@@ -728,6 +772,7 @@ def _align_and_build_gallery(
         omni,
         records,
         encode_image_readouts(backbone, readout, [p[0] for p in pairs]),
+        readout_sha=readout_sha256(readout.state_dict()),
     )
     return readout, gallery, align_stats, backbone_sha
 
@@ -770,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
         "align_stats": align_stats,
         "gallery_grade_filtered": gallery["gallery_grade_filtered"],
         "backbone_sha256": backbone_sha,
+        "readout_sha256": str(gallery["readout_sha256"]),
         "git_sha": git_sha(),
         "seed": args.seed,
     }

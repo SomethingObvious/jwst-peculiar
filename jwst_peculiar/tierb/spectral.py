@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,7 +16,7 @@ from typing_extensions import override
 from jwst_peculiar.tierb.backbone import apply_axial_rope
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     import numpy.typing as npt
 
@@ -303,6 +304,17 @@ class FrozenInlineSpectralReadout(nn.Module):
             self.head(self.out_proj(attn.transpose(1, 2).reshape(bsz, dim))), dim=-1
         )
         return torch.where(row_has_valid, out, torch.zeros_like(out))
+
+
+def readout_sha256(state: Mapping[str, torch.Tensor]) -> str:
+    """Return a deterministic SHA-256 digest of a spectral readout state dict."""
+    digest = hashlib.sha256()
+    for name in sorted(state):
+        arr = state[name].detach().cpu().float().contiguous().numpy()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(arr.shape).encode("utf-8"))
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
 
 
 def ipsw_siglip_loss(

@@ -104,11 +104,12 @@ from jwst_peculiar.tierb.spectral import (
     FrozenInlineSpectralReadout,
     analytical_sed_bayes_factors,
     nonparametric_nirspec_retrieval,
+    readout_sha256,
 )
 from jwst_peculiar.triage import evt_surprise, split_budget_queue
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator, Sequence
+    from collections.abc import Generator, Iterator, Mapping, Sequence
 
     import numpy.typing as npt
 
@@ -140,7 +141,7 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 15
+CACHE_VERSION = 16
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -264,6 +265,7 @@ class ExtractedArchive:
     achrom_morph: AnyFloats | None = None
     spike: AnyFloats | None = None
     band_phot: AnyFloats | None = None
+    readout_sha256: str = ""
 
 
 ARCHIVE_ARRAYS = (
@@ -871,12 +873,37 @@ def _sample_u_obs_and_phot(
     return u, _compute_phot_bins(flux[core], wht[core], lam_log[core])
 
 
+def _core_effective_fwhm_px(sample: Sample, core: Ints) -> Floats:
+    """Return drizzle-broadened PSF widths for core bands, matching photometry."""
+    meta = np.exp(sample["m_opt"].numpy()[:, :3].astype(np.float64))
+    src_t = sample.get("src_pix_arcsec")
+    src_arr = src_t.numpy().astype(np.float64) if src_t is not None else None
+    out = meta[core, 2].copy()
+    for pos, b_i in enumerate(core.tolist()):
+        src_pix = (
+            float(src_arr[b_i]) if src_arr is not None and b_i < len(src_arr) else 0.0
+        )
+        near = np.flatnonzero(
+            np.isclose(PHOT_LAM_UM, 2.0 * meta[b_i, 0], atol=1e-3) & ~PHOT_WIDE
+        )
+        if len(near) > 0:
+            out[pos] = _effective_band_fwhm_px(
+                int(near[0]),
+                stored_fwhm_px=float(out[pos]),
+                wide=False,
+                src_pix=src_pix,
+            )
+    return out
+
+
 def _sample_structure(sample: Sample) -> tuple[Float32s, float]:
     """Return (achromatic morphology, outer-annulus spike score) for one object."""
     flux, wht = sample["flux"].numpy(), sample["wht"].numpy()
     fwhm = np.exp(sample["m_opt"].numpy()[:, 2].astype(np.float64))
     core = _core_bands(sample)
-    morph = _achromatic_morphology(flux[core], wht[core], fwhm[core])
+    morph = _achromatic_morphology(
+        flux[core], wht[core], _core_effective_fwhm_px(sample, core)
+    )
     wide = np.flatnonzero(sample["stream_id"].numpy() >= NUM_CORE_STREAMS)
     # MIRI-only objects have no core stamps, so the wide ones stand in; when both
     # exist, pass wide/MIRI stamps to the empty-core check so NIRCam-dark MIRI
@@ -1171,6 +1198,15 @@ def _load_backbone_and_readout(
         num_layers=len(model.cfg.readout_layers),
     ).to(dev)
     readout.load_state_dict(st2["readout"])
+    want_r = str(st2.get("readout_sha256", ""))
+    if want_r:
+        got_r = readout_sha256(readout.state_dict())
+        if got_r != want_r:
+            msg = (
+                f"{e2_ckpt} readout weights hash {got_r} does not match "
+                f"recorded {want_r}."
+            )
+            raise ValueError(msg)
     return model, readout.eval().requires_grad_(requires_grad=False)
 
 
@@ -1405,7 +1441,11 @@ def _load_archive(src: Path) -> ExtractedArchive:
 
 
 def _concat_archives(
-    parts: list[ExtractedArchive], *, embed_dim: int, limit: int
+    parts: list[ExtractedArchive],
+    *,
+    embed_dim: int,
+    limit: int,
+    readout_sha: str = "",
 ) -> ExtractedArchive:
     kept = [p for p in parts if p.sample_ids]
     if not kept:
@@ -1418,6 +1458,7 @@ def _concat_archives(
     return ExtractedArchive(
         sample_ids=[v for p in kept for v in p.sample_ids][:stop],
         field_names=[v for p in kept for v in p.field_names][:stop],
+        readout_sha256=readout_sha,
         **arrays,
     )
 
@@ -1725,7 +1766,10 @@ def extract_archive_features(
             if 0 < opts.max_objects <= n_rows:
                 break
     return _concat_archives(
-        parts, embed_dim=backbone.cfg.embed_dim, limit=opts.max_objects
+        parts,
+        embed_dim=backbone.cfg.embed_dim,
+        limit=opts.max_objects,
+        readout_sha=readout_sha256(readout.state_dict()) if readout is not None else "",
     )
 
 
@@ -2068,6 +2112,36 @@ def _midpc_surprise(
     return evt_surprise(raw)
 
 
+def _verify_gallery_readout(
+    gallery_path: Path,
+    readout_sha: str,
+    *,
+    loaded: Mapping[str, object] | None = None,
+) -> None:
+    if not readout_sha:
+        return
+    if loaded is None:
+        if not gallery_path.exists():
+            msg = f"NIRSpec gallery does not exist: {gallery_path}"
+            raise FileNotFoundError(msg)
+        with np.load(gallery_path, allow_pickle=False) as g:
+            _verify_gallery_readout(gallery_path, readout_sha, loaded=g)
+        return
+    gal_sha = (
+        str(np.asarray(loaded["readout_sha256"]).item())
+        if "readout_sha256" in loaded
+        else ""
+    )
+    if not gal_sha:
+        sys.stderr.write(f"[e4] {gallery_path} records no readout_sha256 to verify.\n")
+    elif gal_sha != readout_sha:
+        msg = (
+            f"{gallery_path} was built for readout {gal_sha}, "
+            f"but archive used {readout_sha}."
+        )
+        raise ValueError(msg)
+
+
 def _spectral_ood(
     blind_arch: ExtractedArchive, gallery_path: Path | None
 ) -> tuple[Floats, str]:
@@ -2083,6 +2157,7 @@ def _spectral_ood(
     if blind_arch.z_spec.shape[1] == 0:
         return np.zeros(n, dtype=np.float64), "none"
     with np.load(gallery_path, allow_pickle=False) as g:
+        _verify_gallery_readout(gallery_path, blind_arch.readout_sha256, loaded=g)
         has_img = "z_img_ref" in g.files and len(g["z_img_ref"]) > 0
         key = "z_img_ref" if has_img else "z_spec"
         gallery = np.asarray(g[key], dtype=np.float32)
@@ -2454,7 +2529,7 @@ def _save_blind_scores(
     blind_arch: ExtractedArchive,
     scores: _BlindScores,
     *,
-    summary: dict[str, Any] | None = None,
+    summary: dict[str, Any],
 ) -> None:
     payload: dict[str, Any] = {
         "sample_id": np.array(blind_arch.sample_ids),
@@ -2478,27 +2553,24 @@ def _save_blind_scores(
         "cache_version": np.int64(CACHE_VERSION),
         "git_sha": np.array(git_sha()),
     }
-    if summary is not None:
-        if "ref_overlap_dropped" in summary:
-            payload["ref_overlap_dropped"] = np.int64(
-                int(summary["ref_overlap_dropped"])
-            )
-        prov = {
-            k: summary[k]
-            for k in (
-                "git_sha",
-                "backbone_sha256",
-                "unet_sha256s",
-                "ref_manifest_sha256",
-                "blind_manifest_sha256",
-                "ref_overlap_dropped",
-                "strict_blind",
-                "max_ref",
-            )
-            if k in summary
-        }
-        if prov:
-            payload["provenance_json"] = np.array(json.dumps(prov, sort_keys=True))
+    if "ref_overlap_dropped" in summary:
+        payload["ref_overlap_dropped"] = np.int64(int(summary["ref_overlap_dropped"]))
+    prov = {
+        k: summary[k]
+        for k in (
+            "git_sha",
+            "backbone_sha256",
+            "unet_sha256s",
+            "ref_manifest_sha256",
+            "blind_manifest_sha256",
+            "ref_overlap_dropped",
+            "strict_blind",
+            "max_ref",
+        )
+        if k in summary
+    }
+    if prov:
+        payload["provenance_json"] = np.array(json.dumps(prov, sort_keys=True))
     if blind_arch.band_phot is not None:
         payload["band_phot"] = blind_arch.band_phot
     with written(dst) as tmp, tmp.open("wb") as fh:
@@ -2789,6 +2861,10 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
     backbone, readout = _load_backbone_and_readout(
         args.preset, args.backbone_ckpt, e2_ckpt=args.e2_ckpt, dev=dev
     )
+    if args.nirspec_gallery is not None and readout is not None:
+        _verify_gallery_readout(
+            args.nirspec_gallery, readout_sha256(readout.state_dict())
+        )
     ref_arch, blind_arch = (
         extract_archive_features(
             manifest,

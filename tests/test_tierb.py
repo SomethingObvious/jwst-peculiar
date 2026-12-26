@@ -84,7 +84,6 @@ from jwst_peculiar.tierb.harmonize import (
 )
 from jwst_peculiar.tierb.harvest import (
     HarvestConfig,
-    assert_blind_disjoint,
     harvest_local_mosaics_to_shards,
     iter_packed_shard_batches,
     parse_dja_v7_index,
@@ -1330,13 +1329,25 @@ def test_band_drop_consistency_training(tmp_path: Path) -> None:
         assert int(counts[1]) == 3
 
 
-def test_assert_blind_disjoint_measures_separation() -> None:
-    blind = (np.array([150.0, 151.0]), np.array([2.0, 2.0]))
-    ref_ra = np.array([150.0, 152.0])
-    with pytest.raises(ValueError, match=r"1 reference objects .* 59\.000 arcsec"):
-        assert_blind_disjoint(ref_ra, np.array([2.0 + 59.0 / 3600.0, 2.0]), *blind)
-    sep = assert_blind_disjoint(ref_ra, np.array([2.0 + 61.5 / 3600.0, 2.0]), *blind)
-    assert sep == pytest.approx(61.5, abs=1e-6)
+def _write_tar_shards(
+    samples: list[tuple[str, bytes]],
+    *,
+    out_dir: Path,
+    prefix: str,
+    samples_per_shard: int,
+) -> list[str]:
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_one = vars(harvest_mod)["_write_one_tar_shard"]
+    return [
+        str(
+            write_one(
+                samples[start : start + samples_per_shard],
+                out_dir / f"{prefix}_{i:04d}.tar",
+            )
+        )
+        for i, start in enumerate(range(0, len(samples), samples_per_shard))
+    ]
 
 
 def _packed_sample(
@@ -1371,7 +1382,7 @@ def test_shard_batches_interleave_shards(
 ) -> None:
     # A buffer smaller than one shard means that only open lanes can mix the shards.
     monkeypatch.setattr(harvest_mod, "SHUFFLE_BUFFER_SAMPLES", 1)
-    urls = harvest_mod.write_tar_shards(
+    urls = _write_tar_shards(
         [(f"s{i:02d}", _packed_sample(i, size=8)) for i in range(64)],
         out_dir=tmp_path / "train",
         prefix="mix",
@@ -1636,7 +1647,7 @@ def test_rebin_spectrum_keeps_ivar_and_red_lines() -> None:
 
 def test_gold_recuts_share_their_parent_field(tmp_path: Path) -> None:
     names = ["cosmos_east_00001", "cosmos_east_gold_00000", "gold_coast_00002"]
-    urls = harvest_mod.write_tar_shards(
+    urls = _write_tar_shards(
         [(n, _packed_sample(i, size=64, name=n)) for i, n in enumerate(names)],
         out_dir=tmp_path,
         prefix="gold",
@@ -1987,7 +1998,7 @@ def test_autopilot_git_ref_handles_annotated_tag_and_fetch_error(
 
 
 def test_training_loader_blocks_blind_cones(tmp_path: Path) -> None:
-    urls = harvest_mod.write_tar_shards(
+    urls = _write_tar_shards(
         [("blind_0", _packed_sample(0, size=8, ra=150.12, dec=2.25))],
         out_dir=tmp_path / "b",
         prefix="leak",
@@ -2189,7 +2200,7 @@ def _write_mini_blind_run(tmp_path: Path) -> tuple[Path, Path]:
         (ids[0], pack(ids[0], ra=150.0, dec=2.0, bands=_bands("core0", "wide0"))),
         (ids[1], pack(ids[1], ra=150.01, dec=2.0, bands=_bands("core1", "zero"))),
     ]
-    urls = harvest_mod.write_tar_shards(
+    urls = _write_tar_shards(
         records, out_dir=tmp_path, prefix="cosmos_blind", samples_per_shard=8
     )
     return tmp_path, write_shard_manifest(
@@ -2594,7 +2605,7 @@ def test_gold_stamp_whitened_by_parent_field(
         urls: list[str] = []
         for shard in shards:
             stem, cuts = stamps[shard]
-            urls += harvest_mod.write_tar_shards(
+            urls += _write_tar_shards(
                 [_mk(f"{stem}_{i:05d}", c) for i, c in enumerate(cuts)],
                 out_dir=root,
                 prefix=shard,
@@ -2706,7 +2717,7 @@ def test_stage_e2_blind_lockout_and_missing_omni_init(tmp_path: Path) -> None:
         grade=3,
         spec_id="blind_spec",
     )
-    urls = harvest_mod.write_tar_shards(
+    urls = _write_tar_shards(
         [("s0", buf.getvalue())], out_dir=tmp_path, prefix="sp", samples_per_shard=1
     )
     man = write_shard_manifest(tmp_path, {"train": urls, "val": []})
@@ -3116,17 +3127,13 @@ def test_wave_m11_sae_eval_sky_alpha_and_harvest(
     )
     assert s_scaled[0] == pytest.approx(s_base[0] * 0.5, rel=0.05)
 
-    # M3 + LOW #2: relative out_dir works; samples_per_shard < 1 raises ValueError.
+    # Relative out_dir works for tar shard writing.
     monkeypatch.chdir(tmp_path)
-    uris = harvest_mod.write_tar_shards(
+    uris = _write_tar_shards(
         [("a", b"123")], out_dir=Path("rel_shards"), prefix="p", samples_per_shard=1
     )
     assert len(uris) == 1
     assert uris[0].startswith("file://")
-    with pytest.raises(ValueError, match="at least 1"):
-        harvest_mod.write_tar_shards(
-            [("a", b"123")], out_dir=Path("rel_shards"), prefix="p", samples_per_shard=0
-        )
 
 
 def test_wave_m11_cohort_early_return_corrupt_ckpt_and_seeds(
@@ -4518,3 +4525,293 @@ def test_wave_m30_cloud_step_guard_and_squash_warning(
     vars(cloud_mod)["_upload_to_hf"](local_ckpt, "u/r", set())
     assert uploaded == ["ckpt_latest.pt", "ckpt_step.json"]
     assert "super_squash_history failed" in capsys.readouterr().err
+
+
+def test_wave_m32_autopilot_eligible_and_utf8(tmp_path: Path) -> None:
+    """Verify M1 force removal and L1 non-UTF-8 child stdout decoding."""
+    hw = {"cuda_available": True, "vram_gb": 24.0}
+    job = {"id": "j1", "force": True, "cmd": ["-c", "print(1)"]}
+    assert not vars(autopilot_mod)["_job_eligible"](
+        job, completed={"j1": {"git_sha": "aaa"}}, hw=hw, current_sha="aaa"
+    )
+    rc, log_text, _ = vars(autopilot_mod)["_run_job_subprocess"](
+        ["-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\n')"], cwd=tmp_path
+    )
+    assert rc == 0
+    assert "\ufffd" in log_text
+
+
+def test_wave_m32_autopilot_completion_and_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify L2 completion merge/retry and L7 remaining-time wall stop."""
+    remote_state: dict[str, Any] = {"peer_job": {"git_sha": "bbb"}}
+    attempts = {"n": 0}
+
+    def _fake_dl(_repo: str, *, token: str | None) -> dict[str, Any]:
+        del token
+        return dict(remote_state)
+
+    def _fake_up(_repo: str, _path: str, payload: bytes, *, token: str | None) -> bool:
+        del token
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return False
+        remote_state.clear()
+        remote_state.update(json.loads(payload.decode("utf-8")))
+        return True
+
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", _fake_dl)
+    monkeypatch.setattr(autopilot_mod, "_upload_hf_bytes", _fake_up)
+    completed: dict[str, Any] = {}
+    cfg_ap = AutopilotConfig(repo_dir=tmp_path, hf_repo="u/r", work_dir=tmp_path / "ap")
+    vars(autopilot_mod)["_record_completion"](
+        cfg_ap,
+        job_id="j1",
+        sha="ccc",
+        completed=completed,
+        token="tok",  # noqa: S106 Dummy token for monkeypatched test.
+    )
+    assert attempts["n"] == 2
+    assert set(completed) == set(remote_state) == {"peer_job", "j1"}
+
+    repo = tmp_path / "qrepo"
+    (repo / "colab" / "tierb").mkdir(parents=True)
+    (repo / "colab" / "tierb" / "queue.json").write_text(
+        '{"jobs": [{"id": "e3_job", "requires_gpu": false, '
+        '"cmd": ["-m", "jwst_peculiar.tierb.stage_e34"]}]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(autopilot_mod.SESSION_START_ENV, repr(time.time() - 39000.0))
+
+    def _cpu_hw() -> dict[str, Any]:
+        return {"cuda_available": False}
+
+    def _empty_done(*_a: object, **_k: object) -> dict[str, Any]:
+        return {}
+
+    def _noop_pub(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(autopilot_mod, "_hardware_summary", _cpu_hw)
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", _empty_done)
+    monkeypatch.setattr(autopilot_mod, "_publish_status", _noop_pub)
+    cfg_wall = AutopilotConfig(repo_dir=repo, hf_repo="", work_dir=tmp_path / "wall_ap")
+    assert run_autopilot(cfg_wall, token="") == autopilot_mod.WALL_STOP_EXIT_CODE
+
+
+def test_wave_m32_harvest_and_fwhm() -> None:
+    """Verify L6 DJA pupil filter parsing and L5 effective morphology FWHM."""
+    base = "https://s3.amazonaws.com/grizli-v2/JwstMosaics/v7/"
+    html = (
+        f'<a href="{base}f1-grizli-v7.2-f150w2-f162m_drc_sci.fits.gz">a</a>'
+        f'<a href="{base}f1-grizli-v7.2-f150w2-f162m_drc_wht.fits.gz">b</a>'
+        f'<a href="{base}f1-grizli-v7.2-f444w-f470n_drz_sci.fits.gz">c</a>'
+        f'<a href="{base}f1-grizli-v7.2-f444w-f470n_drz_wht.fits.gz">d</a>'
+        f'<a href="{base}f1-grizli-v7.2-f444w-clear_drz_sci.fits.gz">e</a>'
+        f'<a href="{base}f1-grizli-v7.2-f444w-clear_drz_wht.fits.gz">f</a>'
+    )
+    parsed = parse_dja_v7_index(html)
+    assert set(parsed["f1"].bands) == {"f162m", "f444w"}
+    assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
+
+    assert stage_e34.CACHE_VERSION == 16
+    m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
+    sample_eff = {
+        "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "src_pix_arcsec": torch.tensor([0.04], dtype=torch.float32),
+    }
+    eff_fwhm = vars(stage_e34)["_core_effective_fwhm_px"](
+        sample_eff, np.array([0], dtype=np.intp)
+    )
+    assert float(eff_fwhm[0]) > math.exp(float(m_f115w[2]))
+
+
+def test_wave_m32_readout_hash_and_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify L3 readout_sha256 gallery validation and single-commit upload."""
+    from jwst_peculiar.tierb import spectral as spec_mod
+
+    ro = spec_mod.FrozenInlineSpectralReadout(16, out_dim=8, num_layers=2)
+    r_sha = spec_mod.readout_sha256(ro.state_dict())
+    gal_ok = tmp_path / "gal_ok.npz"
+    gal_bad = tmp_path / "gal_bad.npz"
+    np.savez(
+        gal_ok, z_spec=np.ones((2, 8), dtype=np.float32), readout_sha256=np.array(r_sha)
+    )
+    np.savez(
+        gal_bad,
+        z_spec=np.ones((2, 8), dtype=np.float32),
+        readout_sha256=np.array("0" * 64),
+    )
+    arch = _blind_archive(4, seed=2)
+    arch_r = stage_e34.ExtractedArchive(
+        sample_ids=arch.sample_ids,
+        field_names=arch.field_names,
+        ra_deg=arch.ra_deg,
+        dec_deg=arch.dec_deg,
+        z_cls=arch.z_cls,
+        z_spec=np.ones((4, 8), dtype=np.float32),
+        u_obs=arch.u_obs,
+        e3c_scores=arch.e3c_scores,
+        phot_vec=arch.phot_vec,
+        readout_sha256=r_sha,
+    )
+    ood, _ = vars(stage_e34)["_spectral_ood"](arch_r, gal_ok)
+    assert np.isfinite(ood).all()
+    with pytest.raises(ValueError, match="was built for readout"):
+        vars(stage_e34)["_spectral_ood"](arch_r, gal_bad)
+
+    commits: list[list[str]] = []
+
+    def _rec_single_commit(**kw: object) -> None:
+        ops = cast("list[Any]", kw["operations"])
+        commits.append([str(op.path_in_repo) for op in ops])
+
+    def _noop_repo(**_kw: object) -> None:
+        return None
+
+    def _make_single_api(**_kw: object) -> SimpleNamespace:
+        return SimpleNamespace(create_repo=_noop_repo, create_commit=_rec_single_commit)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _make_single_api)
+    monkeypatch.setenv("HF_TOKEN", "tok")
+    cloud_mod.upload_hf_files("u/r", [gal_ok, gal_bad])
+    assert commits == [["gal_ok.npz", "gal_bad.npz"]]
+
+
+def test_wave_m32_stage_e2_corrupt_shard(tmp_path: Path) -> None:
+    """Verify L4 corrupt image shard skipping and abort threshold in Engine 2."""
+    from jwst_peculiar.tierb import stage_e2 as e2_mod
+
+    good_urls = _write_tar_shards(
+        [("s0", _packed_sample(0, size=8, ra=60.0, dec=10.0))],
+        out_dir=tmp_path / "e2_shards",
+        prefix="good",
+        samples_per_shard=1,
+    )
+    bad_tar = tmp_path / "e2_shards" / "bad.tar"
+    bad_tar.write_bytes(b"not a valid tar archive")
+    e2_manifest = write_shard_manifest(
+        tmp_path / "e2_shards", {"train": [bad_tar.as_uri(), *good_urls], "val": []}
+    )
+    rec = e2_mod.SpecRecord(
+        spec_id="sp0",
+        ra_deg=60.0,
+        dec_deg=10.0,
+        grade=3,
+        sn50=10.0,
+        z_spec=2.0,
+        lam_um=np.linspace(1.0, 5.0, 32, dtype=np.float32),
+        flux=np.ones(32, dtype=np.float32),
+        ivar=np.ones(32, dtype=np.float32),
+        res_r=np.full(32, 100.0, dtype=np.float32),
+    )
+    pairs = e2_mod.match_image_spec_pairs(
+        e2_manifest, [rec], fifo_dir=tmp_path / "e2_fifo", split="train"
+    )
+    assert len(pairs) == 1
+    bad_only = write_shard_manifest(
+        tmp_path / "e2_bad", {"train": [bad_tar.as_uri()], "val": []}
+    )
+    with pytest.raises(RuntimeError, match="corrupt"):
+        e2_mod.match_image_spec_pairs(
+            bad_only, [rec], fifo_dir=tmp_path / "e2_fifo_bad", split="train"
+        )
+
+
+def test_wave_m32_completion_timestamp_and_fetch_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify newer remote markers win and failed downloads never overwrite peers."""
+    cfg_ap = AutopilotConfig(repo_dir=tmp_path, hf_repo="u/r", work_dir=tmp_path / "ap")
+    uploads: list[dict[str, Any]] = []
+    dl_calls = {"n": 0}
+
+    def _flaky_dl(_repo: str, *, token: str | None) -> dict[str, Any]:
+        del token
+        dl_calls["n"] += 1
+        if dl_calls["n"] == 1:
+            msg = "503 temporary"
+            raise OSError(msg)
+        return {
+            "gate": {"git_sha": "new1", "completed_utc": "20261225T120000Z"},
+            "peer": {"git_sha": "p1", "completed_utc": "20261225T113000Z"},
+        }
+
+    def _rec_up(_repo: str, _path: str, payload: bytes, *, token: str | None) -> bool:
+        del token
+        uploads.append(json.loads(payload.decode("utf-8")))
+        return True
+
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", _flaky_dl)
+    monkeypatch.setattr(autopilot_mod, "_upload_hf_bytes", _rec_up)
+    completed: dict[str, Any] = {
+        "gate": {"git_sha": "old1", "completed_utc": "20261225T110000Z"}
+    }
+    vars(autopilot_mod)["_record_completion"](
+        cfg_ap,
+        job_id="local_job",
+        sha="loc1",
+        completed=completed,
+        token="tok",  # noqa: S106 Dummy token for monkeypatched test.
+    )
+    assert dl_calls["n"] == 2
+    assert len(uploads) == 1
+    assert uploads[0]["gate"]["git_sha"] == "new1"
+    assert set(uploads[0]) == {"gate", "peer", "local_job"}
+
+    def _always_fail_dl(_repo: str, *, token: str | None) -> dict[str, Any]:
+        del token
+        msg = "down"
+        raise OSError(msg)
+
+    uploads.clear()
+    monkeypatch.setattr(autopilot_mod, "_download_completed_ids", _always_fail_dl)
+    vars(autopilot_mod)["_record_completion"](
+        cfg_ap,
+        job_id="local_job_2",
+        sha="loc2",
+        completed=completed,
+        token="tok",  # noqa: S106 Dummy token for monkeypatched test.
+    )
+    assert not uploads
+    assert "local_job_2" in completed
+
+
+def test_wave_m32_force_download_and_gallery_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify completed.json bypasses stale cache and path-only gallery check."""
+    dl_kwargs: list[dict[str, object]] = []
+    cached = tmp_path / "completed.json"
+    cached.write_text('{"x": {"git_sha": "abc"}}', encoding="utf-8")
+
+    def _cap_dl(**kw: object) -> str:
+        dl_kwargs.append(dict(kw))
+        return str(cached)
+
+    def _noop_create(**_kw: object) -> None:
+        return None
+
+    def _fake_api(**_kw: object) -> SimpleNamespace:
+        return SimpleNamespace(create_repo=_noop_create)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _fake_api)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _cap_dl)
+    got = vars(autopilot_mod)["_download_completed_ids"](
+        "u/r",
+        token="tok",  # noqa: S106 Dummy token for monkeypatched test.
+    )
+    assert got == {"x": {"git_sha": "abc"}}
+    assert len(dl_kwargs) == 1
+    assert dl_kwargs[0].get("force_download") is True
+
+    gal = tmp_path / "gal.npz"
+    np.savez(gal, readout_sha256=np.array("a" * 64))
+    verify = vars(stage_e34)["_verify_gallery_readout"]
+    verify(gal, "a" * 64)
+    with pytest.raises(ValueError, match="was built for readout"):
+        verify(gal, "b" * 64)

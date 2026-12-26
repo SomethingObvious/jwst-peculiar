@@ -4043,14 +4043,16 @@ def test_wave_m21_ensemble_view_run_and_nan_redshifts(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     df = vars(view_run)["_listing"](tmp_path)
-    assert df["id"].tolist() == ["f_0"]
-    assert df["score"].tolist() == [8.5]
+    assert df["id"].tolist() == ["f_0", "f_1"]
+    assert df["score"].iloc[0] == pytest.approx(8.5)
+    assert bool(df["flagged"].iloc[1]) is True
     assert "ensemble combined score" in str(df["description"].iloc[0])
 
     z_csv = tmp_path / "z.csv"
     z_csv.write_text("ra,dec,z_phot\n,2.0,5.0\n150.0,2.0,6.2\n", encoding="utf-8")
     zs = vars(view_run)["_redshifts"](df, z_csv)
-    assert zs.tolist() == pytest.approx([6.2])
+    assert float(zs[0]) == pytest.approx(6.2)
+    assert np.isnan(float(zs[1]))
 
 
 def test_wave_m22_band_tie_and_verdict_sky_rerun(tmp_path: Path) -> None:
@@ -4909,9 +4911,8 @@ def test_wave_m33_sed_nulls_and_mapping() -> None:
 
 
 def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
-    """Verify sparse _sed_overdensity floor, cp1252 CSV, BOM manifests, and viewer."""
+    """Verify sparse _sed_overdensity floor, BOM manifests, and ensemble viewer."""
     from jwst_peculiar import axes as axes_mod
-    from jwst_peculiar import verdicts as verdicts_mod
     from jwst_peculiar.tierb import view_run
 
     # Sparse field (10 isolated objects + 1 tight pair) stays bounded instead of 1e6.
@@ -4922,17 +4923,6 @@ def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
     z_od = vars(axes_mod)["_sed_overdensity"](xy, np.empty((len(xy), 0)))
     assert np.isfinite(z_od).all()
     assert float(np.max(np.abs(z_od))) < 50.0
-
-    # Excel cp1252 verdicts.csv with accented note reads cleanly.
-    v_dir = tmp_path / "run_cp1252"
-    v_dir.mkdir()
-    (v_dir / "verdicts.csv").write_bytes(
-        "key,verdict,star,note,updated\nf:1,interesting,true,calf\xe9,2026-01-01\n".encode(
-            "cp1252"
-        )
-    )
-    rows = verdicts_mod.read_verdicts(v_dir)
-    assert rows["f:1"]["note"] == "calf\u00e9"
 
     # BOM-prefixed manifest reads cleanly in stage_e34.
     bom_manifest = tmp_path / "bom.json"

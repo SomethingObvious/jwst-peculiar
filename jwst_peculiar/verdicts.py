@@ -98,37 +98,26 @@ def _locked(run_dir: Path) -> Generator[None]:
                 lock.unlink(missing_ok=True)
 
 
-def _read_verdict_rows_encoding(path: Path, encoding: str) -> dict[str, dict[str, Any]]:
-    with path.open(newline="", encoding=encoding) as f:
-        return {
-            _csv_unescape(row["key"]): {
-                **{k: v for k, v in row.items() if k not in _FIELDS and k},
-                "verdict": row["verdict"] or None,
-                "star": (row["star"] or "").strip().lower() in TRUTHY,
-                "note": _csv_unescape(row["note"]),
-                "updated": row["updated"],
-            }
-            for row in csv.DictReader(f)
-        }
-
-
-def _read_verdict_rows(path: Path) -> dict[str, dict[str, Any]]:
-    # Excel on Windows saves plain CSV in cp1252, while UTF-8 exports prepend a BOM.
-    try:
-        return _read_verdict_rows_encoding(path, "utf-8-sig")
-    except UnicodeDecodeError:
-        return _read_verdict_rows_encoding(path, "cp1252")
-
-
 def read_verdicts(run_dir: Path) -> dict[str, dict[str, Any]]:
     """Read the verdicts saved in a run folder."""
     path = Path(run_dir) / "verdicts.csv"
     if not path.is_file():
         return {}
-    # Windows can briefly refuse reads while another viewer replaces the file.
+    # A spreadsheet saving CSV as UTF-8 puts a byte order mark before the header,
+    # and Windows can briefly refuse reads while another viewer replaces the file.
     for attempt in range(_READ_TRIES):
         try:
-            return _read_verdict_rows(path)
+            with path.open(newline="", encoding="utf-8-sig") as f:
+                return {
+                    _csv_unescape(row["key"]): {
+                        **{k: v for k, v in row.items() if k not in _FIELDS and k},
+                        "verdict": row["verdict"] or None,
+                        "star": (row["star"] or "").strip().lower() in TRUTHY,
+                        "note": _csv_unescape(row["note"]),
+                        "updated": row["updated"],
+                    }
+                    for row in csv.DictReader(f)
+                }
         except PermissionError:
             if attempt == _READ_TRIES - 1:
                 raise

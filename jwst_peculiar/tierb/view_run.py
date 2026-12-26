@@ -302,9 +302,12 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
     flagged = flagged[np.argsort(ens["ranks"][flagged], kind="stable")]
     items: list[tuple[int, str | None]] = [
         (idx, str(lane)) for idx, lane in zip(idxs, q["lane"].tolist(), strict=True)
-    ] + [(int(i), None) for i in flagged.tolist() if int(i) not in seen][
-        :FLAGGED_PREVIEW
     ]
+    items.extend(
+        [(int(i), None) for i in flagged.tolist() if int(i) not in seen][
+            :FLAGGED_PREVIEW
+        ]
+    )
     return pd.DataFrame([
         _ensemble_row(n, idx, lane, ens=ens, phot=phot)
         for n, (idx, lane) in enumerate(items)

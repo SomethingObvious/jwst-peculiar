@@ -225,7 +225,7 @@ def _run_localized_sweep(
     kind: str,
     snr_grid: tuple[float, ...],
     n_trials: int,
-) -> tuple[list[CeilingPoint], float]:
+) -> tuple[list[CeilingPoint], float, float]:
     fwhm_px = 1.67
     sky_cal, w_cal = _make_correlated_sky(rng, (256, 256), sigma_px=1.0)
     _, _, r_k = calibrate_sky_noise(sky_cal, w_cal)
@@ -256,7 +256,7 @@ def _run_localized_sweep(
         )
         for snr in snr_grid
     ]
-    return pts, float(kstest(null_arr, "norm").statistic)
+    return pts, float(kstest(null_arr, "norm").statistic), float(np.std(null_arr))
 
 
 def _sed_auroc(  # noqa: PLR0913 Negative/positive grids plus wavelength and key options.
@@ -625,17 +625,19 @@ def evaluate_detectability_ceiling(
 ) -> dict[str, Any]:
     """Run the physical-injection and Neyman-Pearson detectability ceiling benchmark."""
     rng = np.random.default_rng(seed)
-    pt_curve, pt_ks = _run_localized_sweep(
+    pt_curve, pt_ks, pt_std = _run_localized_sweep(
         rng, kind="point", snr_grid=snr_grid, n_trials=n_trials
     )
-    arc_curve, arc_ks = _run_localized_sweep(
+    arc_curve, arc_ks, arc_std = _run_localized_sweep(
         rng, kind="arc", snr_grid=snr_grid, n_trials=n_trials
     )
     return {
         "point_transient_curve": [pt.__dict__ for pt in pt_curve],
         "point_null_ks": pt_ks,
+        "point_null_std": pt_std,
         "einstein_arc_curve": [pt.__dict__ for pt in arc_curve],
         "arc_null_ks": arc_ks,
+        "arc_null_std": arc_std,
         "sed_class_aurocs": _evaluate_sed_classes(rng),
         "physics_invariants": _evaluate_physics_invariants(rng),
         "manifold_and_zhulong": _evaluate_manifold_and_zhulong(rng),

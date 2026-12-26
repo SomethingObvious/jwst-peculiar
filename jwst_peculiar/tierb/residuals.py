@@ -31,6 +31,7 @@ ARC_KERNEL_SIZE = 13
 PREWHITEN_KERNEL_SIZE = 13
 PREWHITEN_FFT_SIZE = 32
 PREWHITEN_PSD_FLOOR = 0.05
+AUTOCORR_MAT_EIG_FLOOR = 0.01
 MIN_QUAD_REL_FLOOR = 1e-4
 PATCH_CHI2_SIZE = 7
 MIN_VALID_VAR = 1e-24
@@ -365,16 +366,28 @@ def _arc_ridge_kernels(size: int = ARC_KERNEL_SIZE) -> list[Floats]:
     return kernels
 
 
-def _build_autocorr_matrix(rk: Floats, size: int) -> Floats:
+def _edge_fill_value(rk: Floats) -> float:
     kh, kw = rk.shape
-    ry, rx = kh // 2, kw // 2
+    if kh <= 2 or kw <= 2:  # noqa: PLR2004 Need interior pixels to define a perimeter.
+        return 0.0
+    border = np.ones((kh, kw), dtype=bool)
+    border[1:-1, 1:-1] = False
+    return float(np.clip(np.mean(rk[border]), 0.0, 1.0))
+
+
+def _build_autocorr_matrix(rk: Floats, size: int) -> Floats:
+    ry, rx = rk.shape[0] // 2, rk.shape[1] // 2
+    # Extend beyond the 9x9 window with the clipped boundary mean so long-range
+    # background correlations do not create a step discontinuity at lag 4 px.
     yy, xx = np.mgrid[:size, :size]
-    yf, xf = yy.ravel(), xx.ravel()
-    dy = yf[:, None] - yf[None, :]
-    dx = xf[:, None] - xf[None, :]
+    dy = yy.ravel()[:, None] - yy.ravel()[None, :]
+    dx = xx.ravel()[:, None] - xx.ravel()[None, :]
     inside = (np.abs(dy) <= ry) & (np.abs(dx) <= rx)
-    mat = np.zeros((size * size, size * size), dtype=np.float64)
+    mat = np.full((size * size, size * size), _edge_fill_value(rk), dtype=np.float64)
     mat[inside] = rk[dy[inside] + ry, dx[inside] + rx]
+    vals, vecs = np.linalg.eigh(0.5 * (mat + mat.T))
+    if float(vals[0]) < AUTOCORR_MAT_EIG_FLOOR:
+        mat = (vecs * np.maximum(vals, AUTOCORR_MAT_EIG_FLOOR)) @ vecs.T
     return mat
 
 
@@ -425,6 +438,14 @@ def _psd_from_autocorr(rk: Floats) -> Floats:
     return np.maximum(np.real(np.fft.rfft2(r_pad)), PREWHITEN_PSD_FLOOR)
 
 
+def _bartlett_taper_autocorr(rk: Floats) -> Floats:
+    """Apply a 2D Bartlett taper so sky pedestals do not distort the PSD."""
+    kh, kw = rk.shape
+    ty = 1.0 - np.abs(np.arange(-(kh // 2), kh // 2 + 1)) / (kh // 2 + 1)
+    tx = 1.0 - np.abs(np.arange(-(kw // 2), kw // 2 + 1)) / (kw // 2 + 1)
+    return np.asarray(rk * np.outer(ty, tx), dtype=np.float64)
+
+
 def floor_autocorr_psd(rk: Floats) -> Floats:
     """Shrink towards white noise until the PSD is positive definite."""
     half = rk.shape[0] // 2
@@ -453,7 +474,11 @@ def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, floa
         )
     )
     corr = cov / (sig_arcs[:, None] * sig_arcs[None, :])
-    chol = np.linalg.cholesky(corr + 1e-9 * np.eye(ARC_ANGLES))
+    vals, vecs = np.linalg.eigh(0.5 * (corr + corr.T))
+    corr_psd = (vecs * np.maximum(vals, 1e-6)) @ vecs.T
+    diag = np.sqrt(np.maximum(np.diag(corr_psd), 1e-12))
+    corr_psd = corr_psd / (diag[:, None] * diag[None, :])
+    chol = np.linalg.cholesky(corr_psd + 1e-9 * np.eye(ARC_ANGLES))
     arc_max = np.max(_arc_mc_normals() @ chol.T, axis=1)
     return (
         w_arcs / sig_arcs[:, None, None],
@@ -466,9 +491,11 @@ def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, floa
 def _cached_band_filters(
     rk_bytes: bytes, rk_shape: tuple[int, int], fwhm_q: float
 ) -> _BandFilterCache:
-    rk = floor_autocorr_psd(np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape))
-    psd = _psd_from_autocorr(rk)
-    r_mat = _build_autocorr_matrix(rk, PREWHITEN_KERNEL_SIZE)
+    rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
+    # Taper only for PSD design; raw rk gives the true correlated variance.
+    rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
+    psd = _psd_from_autocorr(rk_psd)
+    r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)
     pk = _gaussian_psf_kernel(fwhm_q)
     w_pt = _prewhiten_kernel(pk, psd)
     sig_pt = _quad_sigma(w_pt.ravel(), r_mat)

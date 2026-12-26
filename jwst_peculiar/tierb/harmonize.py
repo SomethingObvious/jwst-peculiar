@@ -5,6 +5,7 @@ This module also defines the split manifest.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any
@@ -14,8 +15,6 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     import numpy.typing as npt
 
     Floats = npt.NDArray[np.float64]
@@ -949,7 +948,7 @@ class SplitManifest:
         splits = np.full(len(ra), "train", dtype="<U16")
         val_set = (
             {k for k, v in val_tiles.items() if v}
-            if isinstance(val_tiles, dict)
+            if isinstance(val_tiles, Mapping)
             else set(val_tiles)
         )
         splits[np.isin(np.asarray(tile_ids, dtype=np.intp), list(val_set))] = "val"

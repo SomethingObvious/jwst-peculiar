@@ -94,7 +94,6 @@ from jwst_peculiar.tierb.residuals import (
     azimuthal_host_subtract,
     chromatic_excess,
     direct_heteroscedastic_nll,
-    floor_autocorr_psd,
     make_guarded_checkerboard_masks,
     whitened_localization_maps,
 )
@@ -141,7 +140,7 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 16
+CACHE_VERSION = 17
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
 FAMILY_WEIGHTS = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.5, 0.5])
 MIN_STRATUM_ROWS = 32
@@ -893,7 +892,7 @@ def _core_effective_fwhm_px(sample: Sample, core: Ints) -> Floats:
                 wide=False,
                 src_pix=src_pix,
             )
-    return out
+    return np.asarray(out, dtype=np.float64)
 
 
 def _sample_structure(sample: Sample) -> tuple[Float32s, float]:
@@ -1026,13 +1025,10 @@ def _stream_sky_autocorr(
             ok, f_i - float(np.median(f_i[ok])), 0.0
         )
         mos_w[y0 : y0 + STAMP_PX, x0 : x0 + STAMP_PX] = np.where(ok, w_i, 0.0)
-    # A smooth sky pedestal keeps the correlation high out to the crop edge. Without
-    # a Bartlett taper, the PSD floor would then shrink the kernel to white noise.
-    tri = 1.0 - np.abs(np.arange(-4, 5)) / 5.0
+    # Store the raw empirical kernel so variance calibration stays exact; residuals
+    # applies the Bartlett taper only when estimating the prewhitening PSD.
     _, alpha, rk_raw = calibrate_sky_noise(mos_f, mos_w)
-    return floor_autocorr_psd(rk_raw.astype(np.float64) * np.outer(tri, tri)), float(
-        alpha
-    )
+    return rk_raw.astype(np.float64), float(alpha)
 
 
 def _measure_sky_autocorr(samples: list[Sample]) -> tuple[Floats, Floats]:
@@ -1118,7 +1114,7 @@ def _quick_e3c_max_scores(
     )
     if rk.ndim == 3:  # noqa: PLR2004 A 3D stack holds one kernel per stream.
         rk = rk[streams]
-    fwhm = np.exp(sample["m_opt"].numpy()[sel, 2].astype(np.float64))
+    fwhm = _core_effective_fwhm_px(sample, sel)
     maps = whitened_localization_maps(
         flux,
         azimuthal_host_subtract(flux, wht) if host is None else host[0],

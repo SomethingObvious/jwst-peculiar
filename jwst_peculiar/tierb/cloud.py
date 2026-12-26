@@ -79,6 +79,7 @@ CROSS_ARM_SW_PROB = 0.15
 CROSS_ARM_TOTAL_PROB = 0.30
 CEILING_PT_KS_MAX = 0.10
 CEILING_ARC_KS_MAX = 0.12
+CEILING_NULL_STD_TOL = 0.10
 CEILING_SED_AUC_MIN = 0.80
 CEILING_WHT_TOL = 1e-2
 CEILING_BRIGHT_TOL = 0.05
@@ -1413,6 +1414,8 @@ def _ceiling_passes(ceil: dict[str, Any]) -> bool:
     ks_ok = (
         float(ceil.get("point_null_ks", 1.0)) < CEILING_PT_KS_MAX
         and float(ceil.get("arc_null_ks", 1.0)) < CEILING_ARC_KS_MAX
+        and abs(float(ceil.get("point_null_std", 0.0)) - 1.0) <= CEILING_NULL_STD_TOL
+        and abs(float(ceil.get("arc_null_std", 0.0)) - 1.0) <= CEILING_NULL_STD_TOL
     )
     inv_ok = (
         abs(float(inv.get("wht_1e4x_loss_ratio", 0.0)) - 1.0) < CEILING_WHT_TOL

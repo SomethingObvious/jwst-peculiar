@@ -579,6 +579,22 @@ def _heii_coupled_templates(
     )
 
 
+def _lya_null_bank(
+    lam: Floats, null_cont: Floats, *, z_hi: float, steps: int
+) -> Floats:
+    lya_masks: dict[bytes, Floats] = {}
+    for zf in np.linspace(5.0, z_hi, steps).tolist():
+        blue = lam < LYA_1216_REST_UM * (1.0 + zf)
+        if bool(np.any(blue)) and bool(np.any(~blue)):
+            cm = np.where(blue, 1e-3, 1.0)
+            lya_masks.setdefault(cm.tobytes(), cm)
+    return (
+        np.vstack([null_cont * cm[None, :] for cm in lya_masks.values()])
+        if lya_masks
+        else np.empty((0, len(lam)), dtype=np.float64)
+    )
+
+
 def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
     oiii_masks = _line_masks_for_rest(
         lam,
@@ -596,22 +612,15 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         ]
     )
     heii_cont, heii_line, heii_null = _heii_coupled_templates(lam, dlam, null_cont)
-    # Keep Lyman-alpha-absorbed continua (z = 5..10) in a separate bank so taking
-    # max(smooth, lya) avoids diluting smooth-galaxy priors by filter-set size.
-    lya_masks: dict[bytes, Floats] = {}
-    for zf in np.linspace(5.0, 10.0, 41).tolist():
-        blue = lam < LYA_1216_REST_UM * (1.0 + zf)
-        if bool(np.any(blue)) and bool(np.any(~blue)):
-            cm = np.where(blue, 1e-3, 1.0)
-            lya_masks.setdefault(cm.tobytes(), cm)
-    null_lya = (
-        np.vstack([null_cont * cm[None, :] for cm in lya_masks.values()])
-        if lya_masks
-        else np.empty((0, len(lam)), dtype=np.float64)
-    )
+    # Keep Lyman-alpha-absorbed continua (z = 5..10) separate so taking max(smooth,
+    # lya) avoids diluting smooth-galaxy priors; line classes also get z = 5..16 so
+    # z > 10 dropouts never mimic [O III].
+    null_lya = _lya_null_bank(lam, null_cont, z_hi=10.0, steps=41)
+    null_lya_hi = _lya_null_bank(lam, null_cont, z_hi=16.0, steps=61)
     return {
         "null": null_cont,
         "null_lya": null_lya,
+        "null_lya_hi": null_lya_hi,
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff, heating)
             for t_eff in BD_TEFF_GRID_K
@@ -824,6 +833,11 @@ def _score_sed_chunk(
         if len(bank["null_lya"]) > 0
         else z_null_smooth
     )
+    z_null_line = (
+        np.maximum(z_null, _one_param_log_evidence(ctx, bank["null_lya_hi"]))
+        if len(bank["null_lya_hi"]) > 0
+        else z_null
+    )
     z_lrd = _one_param_log_evidence(ctx, bank["lrd"])
     z_bd = _one_param_log_evidence(ctx, bank["brown_dwarf"])
     has_lrd = len(bank["lrd"]) > 0
@@ -833,7 +847,7 @@ def _score_sed_chunk(
         "lrd_vs_bd": _break_bf(z_lrd, z_bd, eligible=eligible, has_templates=has_lrd),
         "dropout_z10": _break_bf(
             _one_param_log_evidence(ctx, bank["dropout_z10"]),
-            z_null_smooth,
+            z_null,
             eligible=eligible,
             has_templates=len(bank["dropout_z10"]) > 0,
         ),
@@ -843,10 +857,12 @@ def _score_sed_chunk(
             eligible=eligible,
             has_templates=len(bank["balmer_break"]) > 0,
         ),
-        "oiii": _line_log_bf(ctx, bank, "oiii_lines", z_null=z_null, eligible=eligible),
+        "oiii": _line_log_bf(
+            ctx, bank, "oiii_lines", z_null=z_null_line, eligible=eligible
+        ),
         "pop3_heii": _break_bf(
             _paired_two_param_log_evidence(ctx, bank["heii_cont"], bank["heii_lines"]),
-            np.maximum(z_null, _one_param_log_evidence(ctx, bank["heii_null"])),
+            np.maximum(z_null_line, _one_param_log_evidence(ctx, bank["heii_null"])),
             eligible=eligible,
             has_templates=len(bank["heii_lines"]) > 0,
         ),

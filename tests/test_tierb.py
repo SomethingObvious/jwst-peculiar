@@ -2425,6 +2425,8 @@ def test_ceiling_gate_enforces_detectability() -> None:
         {"efficiency_ratio": 0.1, "measured_recall_at_1pct": 0.0}
     ]
     assert not gate(broken)
+    for key in ("point_null_std", "arc_null_std"):
+        assert not gate({**ceil, key: 1.3}), key
     for section, key, bad in (
         ("physics_invariants", "bright_1000sig_calib_ratio", 1.5),
         ("physics_invariants", "sae_art_rho_med", 0.1),
@@ -4615,7 +4617,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 16
+    assert stage_e34.CACHE_VERSION == 17
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -4815,3 +4817,92 @@ def test_wave_m32_force_download_and_gallery_path(
     verify(gal, "a" * 64)
     with pytest.raises(ValueError, match="was built for readout"):
         verify(gal, "b" * 64)
+
+
+def test_wave_m33_e3c_unit_scatter() -> None:
+    """Verify H1 SW/LW E3C unit scatter with tapered PSD and raw variance."""
+    rng = np.random.default_rng(33)
+    stamps = []
+    for _ in range(32):
+        sky = gaussian_filter(rng.normal(0.0, 1.0, (64, 64)), 1.0)
+        flux = (sky / sky.std()).astype(np.float32)
+        stamps.append((flux, np.ones((64, 64), dtype=np.float32)))
+    rk_raw, _ = vars(stage_e34)["_stream_sky_autocorr"](stamps)
+    for fwhm in (1.7, 4.8):
+        samples: list[float] = []
+        for _ in range(40):
+            sky = gaussian_filter(rng.normal(0.0, 1.0, (64, 64)), 1.0)
+            img = (sky / sky.std())[None, :, :]
+            maps = whitened_localization_maps(
+                img,
+                np.zeros_like(img),
+                np.ones_like(img),
+                ctx=LocalizationContext(autocorr_9x9=rk_raw, fwhm_px=np.array([fwhm])),
+            )
+            samples.extend(maps["s_pt"][0, 16:48, 16:48].ravel().tolist())
+        assert 0.92 <= float(np.std(samples)) <= 1.08
+
+
+def test_wave_m33_large_scale_sky_scatter() -> None:
+    """Verify edge-filled raw autocorr keeps s_pt and s_arc O(1) under strong bg."""
+    rng = np.random.default_rng(34)
+
+    def _bg_sky() -> np.ndarray[Any, np.dtype[np.float64]]:
+        bg = gaussian_filter(rng.normal(0.0, 1.0, (64, 64)), 6.0)
+        lo = gaussian_filter(rng.normal(0.0, 1.0, (64, 64)), 1.0)
+        sky = 0.8 * (bg / bg.std()) + 0.6 * (lo / lo.std())
+        return np.asarray(sky / sky.std(), dtype=np.float64)
+
+    stamps = [
+        (_bg_sky().astype(np.float32), np.ones((64, 64), dtype=np.float32))
+        for _ in range(32)
+    ]
+    rk_bg, _ = vars(stage_e34)["_stream_sky_autocorr"](stamps)
+    for fwhm in (1.7, 4.8):
+        pt_bg: list[float] = []
+        arc_bg: list[float] = []
+        for _ in range(25):
+            img = _bg_sky()[None, :, :]
+            maps = whitened_localization_maps(
+                img,
+                np.zeros_like(img),
+                np.ones_like(img),
+                ctx=LocalizationContext(autocorr_9x9=rk_bg, fwhm_px=np.array([fwhm])),
+            )
+            pt_bg.extend(maps["s_pt"][0, 16:48, 16:48].ravel().tolist())
+            arc_bg.extend(maps["s_arc"][0, 16:48, 16:48].ravel().tolist())
+        assert 0.7 <= float(np.std(pt_bg)) <= 1.3
+        assert 0.7 <= float(np.std(arc_bg)) <= 1.4
+
+
+def test_wave_m33_sed_nulls_and_mapping() -> None:
+    """Verify M2/L1 dropout/OIII nulls and L3 MappingProxyType split assignment."""
+    from types import MappingProxyType
+
+    from jwst_peculiar.tierb import spectral as spec_mod
+
+    bands = ("f090w", "f115w", "f150w", "f200w", "f277w", "f356w", "f410m", "f444w")
+    lam = np.array([BAND_REGISTRY[b].lam_um for b in bands], dtype=np.float64)
+    dlam = np.array([BAND_REGISTRY[b].dlam_um for b in bands], dtype=np.float64)
+    gal_z9 = np.where(lam < 0.1216 * 10.0, 1e-3, 1.0) * 20.0
+    drop_z12 = vars(spec_mod)["_dropout_template"](lam, 12.0) * 20.0
+    drop_z14 = vars(spec_mod)["_dropout_template"](lam, 14.0) * 20.0
+    drop_z16 = vars(spec_mod)["_dropout_template"](lam, 16.0) * 20.0
+    bf = analytical_sed_bayes_factors(
+        np.vstack([gal_z9, drop_z12, drop_z14, drop_z16]),
+        np.ones((4, len(bands))),
+        lam_um=lam,
+        dlam_um=dlam,
+    )
+    assert float(bf["dropout_z10"][0]) < 1.0
+    assert float(bf["dropout_z10"][1]) > 10.0
+    assert float(bf["oiii"][2]) < 1.0
+    assert float(bf["pop3_heii"][3]) < 1.0
+
+    splits = SplitManifest([]).assign_splits(
+        np.array([10.0, 11.0]),
+        np.array([0.0, 0.0]),
+        np.array([1, 2]),
+        val_tiles=MappingProxyType({1: False, 2: True}),
+    )
+    assert splits.tolist() == ["train", "val"]

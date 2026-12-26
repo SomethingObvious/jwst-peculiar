@@ -565,20 +565,14 @@ class DeconfoundedReferenceIndex:
         valid_idx = np.flatnonzero(n_valid >= take)
         if len(valid_idx) < min(n_pool, 20):
             return math.nan
-        base = np.array(
-            [
-                1.0
-                - float(
-                    np.mean(
-                        np.partition(
-                            sim[i],
-                            -(tk := max(1, round(take * int(n_valid[i]) / n_pool))),
-                        )[-tk:]
-                    )
-                )
-                for i in valid_idx.tolist()
-            ],
-            dtype=np.float64,
+        sub = np.sort(sim[valid_idx], axis=1)[:, ::-1]
+        tk = np.maximum(1, np.rint(take * n_valid[valid_idx] / n_pool).astype(np.intp))
+        base = (
+            1.0
+            - np.cumsum(np.where(np.isfinite(sub), sub, 0.0), axis=1)[
+                np.arange(len(valid_idx)), tk - 1
+            ]
+            / tk
         )
         med = float(np.median(base))
         mad = 1.4826 * float(np.median(np.abs(base - med)))

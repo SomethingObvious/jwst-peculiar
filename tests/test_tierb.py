@@ -5204,3 +5204,33 @@ def test_v7_engine3_cr_proof_5d_e3c() -> None:
     assert float(np.max(cr_sc)) < 3.5
     assert sn_sc[0] > 7.0
     assert sn_sc[1] > 10.0
+
+
+def test_v7_engine1_p8_p4_two_moment_and_vjepa_dense(tmp_path: Path) -> None:
+    """Verify v7 T%16 presets, 2-moment stem, dense arm, betas, and head strip."""
+    assert BACKBONE_PRESETS["vit_l_p8_36"].seq_len == 240
+    assert BACKBONE_PRESETS["vit_l_p4_36"].seq_len == 624
+    dev = torch.device("cpu")
+    packed = vars(cloud_mod)["_make_dummy_packed"](dev, batch_size=2)
+    for preset in ("tiny_v7_p8", "tiny_v7_p4"):
+        st = JWSTFoundationBackbone(BACKBONE_PRESETS[preset])
+        te = JWSTFoundationBackbone(BACKBONE_PRESETS[preset])
+        loss, stats = vars(cloud_mod)["_forward_engine1_loss"](
+            st,
+            te,
+            packed,
+            device=dev,
+            record_health=True,
+            vjepa_dense_weight=0.25,
+        )
+        assert torch.isfinite(loss)
+        assert {"jepa", "jepa_band", "sigreg", "wht_ph", "vjepa_dense"} <= set(stats)
+        loss.backward()
+    m_p8 = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny_v7_p8"])
+    opt = vars(cloud_mod)["_build_optimizer"](m_p8, lr=3e-4, device=dev)
+    assert opt.param_groups[0]["betas"] == (0.9, 0.95)
+    out_p = export_inference_safetensors(
+        m_p8, tmp_path / "v7_p8.safetensors", preset="tiny_v7_p8"
+    )
+    assert read_safetensors_metadata(out_p)["stem_version"] == "v7"
+    load_backbone_checkpoint(m_p8, out_p, preset="tiny_v7_p8")

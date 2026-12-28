@@ -34,10 +34,15 @@ WIDE_PITCH_SCALE = 3.0
 SIGREG_SLICES = 256
 SIGREG_KNOTS = 17
 SIGREG_T_MAX = 3.0
+SIGREG_V7_N_REF = 16.0
+V7_SLOPE_RIDGE = 0.15
 EMA_DEFAULT_DECAY = 0.9998
 D4_FLIP_START = 4
 MIN_SIGREG_BATCH = 2
 LAYERSCALE_INIT = 1e-4
+STAMP_SIDE = 64
+V7_CONTROL_TOKENS = 12
+V7_PATCH_ACTIVE_SNR = 5.0
 
 RopeTable = tuple[torch.Tensor, torch.Tensor]
 
@@ -54,9 +59,48 @@ class BackboneConfig:
     dec_dim: int = 384
     dec_heads: int = 6
     patch_size: int = 8
+    patch_size_core: int = 8
+    patch_size_wide: int = 8
     readout_layers: tuple[int, ...] = (12, 18, 24)
     grad_checkpointing: bool = False
     num_band_tokens: int = NUM_BAND_TOKENS
+    num_control_tokens: int = NUM_CONTROL_TOKENS
+    stem_version: str = "v6"
+
+    @property
+    def core_grid_side(self) -> int:
+        """Return spatial grid side for SW and LW core streams."""
+        return STAMP_SIDE // self.patch_size_core
+
+    @property
+    def wide_grid_side(self) -> int:
+        """Return spatial grid side for the wide/MIRI stream."""
+        return STAMP_SIDE // self.patch_size_wide
+
+    @property
+    def n_core_tokens(self) -> int:
+        """Return spatial token count for one core stream."""
+        return self.core_grid_side * self.core_grid_side
+
+    @property
+    def n_wide_tokens(self) -> int:
+        """Return spatial token count for the wide/MIRI stream."""
+        return self.wide_grid_side * self.wide_grid_side
+
+    @property
+    def n_spatial_tokens(self) -> int:
+        """Return total spatial tokens across SW core, LW core, and wide."""
+        return 2 * self.n_core_tokens + self.n_wide_tokens
+
+    @property
+    def cls_idx(self) -> int:
+        """Return the index of the first control (CLS) token."""
+        return self.n_spatial_tokens + self.num_band_tokens
+
+    @property
+    def seq_len(self) -> int:
+        """Return full Transformer sequence length."""
+        return self.cls_idx + self.num_control_tokens
 
 
 _TINY_CFG = BackboneConfig(
@@ -68,6 +112,30 @@ _TINY_CFG = BackboneConfig(
     dec_dim=64,
     dec_heads=4,
     readout_layers=(2, 3, 4),
+)
+
+_V7_VIT_L_BASE = BackboneConfig(
+    depth=24,
+    embed_dim=1024,
+    num_heads=16,
+    mlp_dim=2816,
+    dec_depth=4,
+    dec_dim=384,
+    dec_heads=6,
+    patch_size=8,
+    patch_size_core=8,
+    patch_size_wide=8,
+    readout_layers=(12, 18, 24),
+    num_band_tokens=36,
+    num_control_tokens=V7_CONTROL_TOKENS,
+    stem_version="v7",
+)
+
+_TINY_V7_P8 = replace(
+    _TINY_CFG,
+    num_band_tokens=36,
+    num_control_tokens=V7_CONTROL_TOKENS,
+    stem_version="v7",
 )
 
 BACKBONE_PRESETS: dict[str, BackboneConfig] = {
@@ -86,6 +154,10 @@ BACKBONE_PRESETS: dict[str, BackboneConfig] = {
         readout_layers=(18, 27, 36),
         num_band_tokens=36,
     ),
+    "tiny_v7_p8": _TINY_V7_P8,
+    "tiny_v7_p4": replace(_TINY_V7_P8, patch_size_core=4),
+    "vit_l_p8_36": _V7_VIT_L_BASE,
+    "vit_l_p4_36": replace(_V7_VIT_L_BASE, patch_size_core=4),
 }
 
 
@@ -125,22 +197,33 @@ def apply_d4_transform(x: torch.Tensor, k: int) -> torch.Tensor:
     return torch.flip(out, dims=(-1,)) if k >= D4_FLIP_START else out
 
 
-def unified_physical_rope_coords(
+def unified_physical_rope_coords(  # noqa: PLR0913 Grid options are keyword-only.
     device: torch.device,
     dtype: torch.dtype = torch.float32,
     *,
     num_band_tokens: int = NUM_BAND_TOKENS,
+    patch_size_core: int = 8,
+    patch_size_wide: int = 8,
+    num_control_tokens: int = NUM_CONTROL_TOKENS,
 ) -> torch.Tensor:
-    """Return unified FP32 2D RoPE coordinates at 0.24-arcsec pitch."""
+    """Return unified FP32 2D RoPE coordinates in 0.24-arcsec physical units."""
     _ = dtype
-    base = torch.linspace(-3.5, 3.5, 8, device=device, dtype=torch.float32)
-    gy, gx = torch.meshgrid(base, base, indexing="ij")
-    core = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)
-    wide = core * WIDE_PITCH_SCALE
+    c_side, w_side = STAMP_SIDE // patch_size_core, STAMP_SIDE // patch_size_wide
+    c_span = 3.5 * (1.0 - 1.0 / c_side) / (1.0 - 1.0 / 8.0)
+    gy_c, gx_c = torch.meshgrid(
+        torch.linspace(-c_span, c_span, c_side, device=device, dtype=torch.float32),
+        torch.linspace(-c_span, c_span, c_side, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+    core = torch.stack([gx_c.reshape(-1), gy_c.reshape(-1)], dim=-1)
+    gy_w, gx_w = torch.meshgrid(
+        torch.linspace(-3.5, 3.5, w_side, device=device, dtype=torch.float32),
+        torch.linspace(-3.5, 3.5, w_side, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+    wide = torch.stack([gx_w.reshape(-1), gy_w.reshape(-1)], dim=-1) * WIDE_PITCH_SCALE
     zeros = torch.zeros(
-        (num_band_tokens + NUM_CONTROL_TOKENS, 2),
-        device=device,
-        dtype=torch.float32,
+        (num_band_tokens + num_control_tokens, 2), device=device, dtype=torch.float32
     )
     return torch.cat([core, core, wide, zeros], dim=0)
 
@@ -222,33 +305,72 @@ class SwiGLUBlock(nn.Module):
         return cast("torch.Tensor", h + self.ls2 * self.w3(F.silu(g) * u))
 
 
+def _core_gauss_weights(
+    side: int, *, sigma_cells: float, device: torch.device
+) -> torch.Tensor:
+    coords = torch.arange(side, device=device, dtype=torch.float32) - (side - 1) / 2.0
+    gy, gx = torch.meshgrid(coords, coords, indexing="ij")
+    r2 = gx.square() + gy.square()
+    return (
+        torch.exp(-0.5 * r2 / (sigma_cells**2)).reshape(1, side * side).clamp(min=1e-4)
+    )
+
+
 class PackedFilmDofaStem(nn.Module):
     """Run a dynamic ragged-packed FiLM+Linear dual-scale DOFA tokeniser."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 Stem geometry options are keyword-only.
         self,
         embed_dim: int,
         *,
         num_band_tokens: int = NUM_BAND_TOKENS,
+        patch_size_core: int = 8,
+        patch_size_wide: int = 8,
+        num_control_tokens: int = NUM_CONTROL_TOKENS,
+        stem_version: str = "v6",
     ) -> None:
         super().__init__()
         self.embed_dim = embed_dim
         self.num_band_tokens = num_band_tokens
-        self.conv = nn.Sequential(
-            nn.Conv2d(4, 64, kernel_size=2, stride=2, padding=0),
-            nn.GELU(),
-            nn.Conv2d(64, 128, kernel_size=2, stride=2, padding=0),
-            nn.GELU(),
-            nn.Conv2d(128, STEM_DIM, kernel_size=2, stride=2, padding=0),
-        )
+        self.patch_size_core = patch_size_core
+        self.patch_size_wide = patch_size_wide
+        self.num_control_tokens = num_control_tokens
+        self.stem_version = stem_version
+        self.core_side = STAMP_SIDE // patch_size_core
+        self.wide_side = STAMP_SIDE // patch_size_wide
+        self.n_core = self.core_side * self.core_side
+        self.n_wide = self.wide_side * self.wide_side
+        if patch_size_core == 4:  # noqa: PLR2004 p=4 core uses 2 stride-2 conv stages.
+            self.conv = nn.Sequential(
+                nn.Conv2d(4, 96, kernel_size=2, stride=2, padding=0),
+                nn.GELU(),
+                nn.Conv2d(96, STEM_DIM, kernel_size=2, stride=2, padding=0),
+            )
+            self.wide_down: nn.Module | None = nn.Conv2d(
+                STEM_DIM, STEM_DIM, kernel_size=2, stride=2, padding=0
+            )
+        else:
+            self.conv = nn.Sequential(
+                nn.Conv2d(4, 64, kernel_size=2, stride=2, padding=0),
+                nn.GELU(),
+                nn.Conv2d(64, 128, kernel_size=2, stride=2, padding=0),
+                nn.GELU(),
+                nn.Conv2d(128, STEM_DIM, kernel_size=2, stride=2, padding=0),
+            )
+            self.wide_down = None
         self.film = nn.Sequential(
             nn.Linear(OPT_META_DIM, 128),
             nn.GELU(),
             nn.Linear(128, 2 * STEM_DIM),
         )
-        self.out_proj = nn.Linear(STEM_DIM, embed_dim)
+        self.out_proj = nn.Linear(
+            2 * STEM_DIM if stem_version == "v7" else STEM_DIM, embed_dim
+        )
+        self.band_meta_proj: nn.Module | None = (
+            nn.Linear(3, embed_dim) if stem_version == "v7" else None
+        )
         self.control_tokens = nn.Parameter(
-            torch.randn(1, NUM_CONTROL_TOKENS, embed_dim) * 0.02
+            torch.randn(1, num_control_tokens, embed_dim) * 0.02
         )
         self.stream_emb = nn.Parameter(torch.randn(3, 1, embed_dim) * 0.02)
         self.mask_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
@@ -328,7 +450,7 @@ class PackedFilmDofaStem(nn.Module):
                     ),
                     b_cnt.view(bsz, nb) > 0.0,
                     torch.ones(
-                        (bsz, NUM_CONTROL_TOKENS),
+                        (bsz, self.num_control_tokens),
                         device=dev,
                         dtype=torch.bool,
                     ),
@@ -342,11 +464,253 @@ class PackedFilmDofaStem(nn.Module):
     ) -> torch.Tensor:
         if spatial_mask is None:
             return s_proj
-        stream_flat = self.stream_emb.repeat_interleave(
-            NUM_SPATIAL_STREAM, dim=1
-        ).reshape(1, 3 * NUM_SPATIAL_STREAM, self.embed_dim)
+        stream_flat = torch.cat(
+            [
+                self.stream_emb[0:1].expand(1, self.n_core, self.embed_dim),
+                self.stream_emb[1:2].expand(1, self.n_core, self.embed_dim),
+                self.stream_emb[2:3].expand(1, self.n_wide, self.embed_dim),
+            ],
+            dim=1,
+        )
         masked_tok = (self.mask_token + stream_flat).to(dtype=s_proj.dtype)
         return torch.where(spatial_mask.unsqueeze(-1), masked_tok, s_proj)
+
+    def _two_moment_stream(
+        self,
+        feat_full: torch.Tensor,
+        feat_nobeta: torch.Tensor,
+        *,
+        lam: torch.Tensor,
+        s_idx: torch.Tensor,
+        n_groups: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute FP32 [mu, ridge-normalised wavelength slope] per (obj, stream)."""
+        dev, n_tok = feat_full.device, feat_full.shape[1]
+        lam_f = lam.float()
+        cnt = torch.zeros((n_groups,), device=dev).index_add_(
+            0, s_idx, torch.ones_like(lam_f)
+        )
+        inv = cnt.clamp(min=1.0)
+        mu = (
+            torch.zeros((n_groups, n_tok, STEM_DIM), device=dev).index_add_(
+                0, s_idx, feat_full.float()
+            )
+            / inv[:, None, None]
+        )
+        fn = feat_nobeta.float()
+        mu_nb = (
+            torch.zeros((n_groups, n_tok, STEM_DIM), device=dev).index_add_(
+                0, s_idx, fn
+            )
+            / inv[:, None, None]
+        )
+        d_lam = (
+            lam_f
+            - (torch.zeros((n_groups,), device=dev).index_add_(0, s_idx, lam_f) / inv)[
+                s_idx
+            ]
+        )
+        var_lam = (
+            torch.zeros((n_groups,), device=dev).index_add_(0, s_idx, d_lam.square())
+            / inv
+        )
+        cov = (
+            torch.zeros((n_groups, n_tok, STEM_DIM), device=dev).index_add_(
+                0, s_idx, d_lam[:, None, None] * (fn - mu_nb[s_idx])
+            )
+            / inv[:, None, None]
+        )
+        slope = cov / torch.sqrt(var_lam + V7_SLOPE_RIDGE**2)[:, None, None]
+        return torch.cat([mu, slope], dim=-1).to(dtype=feat_full.dtype), cnt > 0.0
+
+    def _v7_band_pool(
+        self,
+        feat: torch.Tensor,
+        vis_mask: torch.Tensor | None,
+        *,
+        side: int,
+        sigma_cells: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        g_w = _core_gauss_weights(side, sigma_cells=sigma_cells, device=feat.device)
+        if vis_mask is None:
+            w_g = g_w.expand(feat.shape[0], -1)
+            w_u = torch.ones_like(w_g)
+            has_vis = torch.ones((feat.shape[0], 1), device=feat.device)
+        else:
+            vf = vis_mask.float()
+            w_g = g_w * vf
+            w_u = vf
+            has_vis = (vf.sum(dim=1, keepdim=True) > 0.0).float()
+        f32 = feat.float()
+        g_pool = (f32 * w_g.unsqueeze(-1)).sum(dim=1) / w_g.sum(
+            dim=1, keepdim=True
+        ).clamp(min=1e-6)
+        u_pool = (f32 * w_u.unsqueeze(-1)).sum(dim=1) / w_u.sum(
+            dim=1, keepdim=True
+        ).clamp(min=1.0)
+        return torch.cat([g_pool, u_pool], dim=-1).to(dtype=feat.dtype), has_vis
+
+    def _v7_scatter_bands(
+        self,
+        pooled: torch.Tensor,
+        has_vis: torch.Tensor,
+        packed: PackedBandInputs,
+        *,
+        keep_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, nb, dev = packed.batch_size, self.num_band_tokens, pooled.device
+        b_flat = (
+            packed.batch_idx[keep_idx] * nb + self._resolve_band_slots(packed)[keep_idx]
+        )
+        # Deduplicate LW core + wide by giving core records (stream_id < 2) priority.
+        is_core = (packed.stream_id[keep_idx] < 2).float()  # noqa: PLR2004 Stream 2 is wide.
+        has_core = torch.zeros((bsz * nb,), device=dev).index_add_(0, b_flat, is_core)
+        w_rec = has_vis * (
+            (has_core[b_flat] == 0.0) | (is_core > 0.0)
+        ).float().unsqueeze(-1)
+        cnt = torch.zeros((bsz * nb, 1), device=dev).index_add_(0, b_flat, w_rec)
+        inv = cnt.clamp(min=1.0)
+        tok_n = (
+            torch.zeros((bsz * nb, 2 * STEM_DIM), device=dev).index_add_(
+                0, b_flat, pooled.float() * w_rec
+            )
+            / inv
+        ).to(dtype=pooled.dtype)
+        proj = self.out_proj(tok_n)
+        if self.band_meta_proj is not None:
+            meta_n = (
+                torch.zeros((bsz * nb, 3), device=dev).index_add_(
+                    0, b_flat, packed.m_opt[keep_idx, :3].float() * w_rec
+                )
+                / inv
+            ).to(dtype=pooled.dtype)
+            proj = proj + self.band_meta_proj(meta_n)
+        return proj.view(bsz, nb, self.embed_dim), (cnt.view(bsz, nb) > 0.0)
+
+    def _v7_encode_subset(
+        self,
+        conv_map: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        idx: torch.Tensor,
+        downsample: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        sub = conv_map[idx]
+        if downsample and self.wide_down is not None and idx.numel() > 0:
+            sub = self.wide_down(sub)
+        h = sub.flatten(2).transpose(1, 2)
+        fn = (1.0 + gamma[idx, None, :]) * h
+        return fn + beta[idx, None, :], fn
+
+    def _v7_encode_stream(
+        self,
+        packed: PackedBandInputs,
+        conv_map: torch.Tensor,
+        *,
+        film_gb: tuple[torch.Tensor, torch.Tensor],
+        idx: torch.Tensor,
+        is_wide: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz = packed.batch_size
+        ff, fn = self._v7_encode_subset(
+            conv_map, film_gb[0], film_gb[1], idx=idx, downsample=is_wide
+        )
+        s_idx = (
+            packed.batch_idx[idx]
+            if is_wide
+            else packed.batch_idx[idx] * 2 + packed.stream_id[idx]
+        )
+        sp, ok = self._two_moment_stream(
+            ff,
+            fn,
+            lam=packed.m_opt[idx, 0],
+            s_idx=s_idx,
+            n_groups=bsz if is_wide else bsz * 2,
+        )
+        if is_wide:
+            s_tok = self.out_proj(sp) + self.stream_emb[2:3, :, :]
+            ok_tok = ok.view(bsz, 1).repeat_interleave(self.n_wide, dim=1)
+        else:
+            s_tok = (
+                self.out_proj(sp).view(bsz, 2, self.n_core, self.embed_dim)
+                + self.stream_emb[None, :2, :, :]
+            ).reshape(bsz, 2 * self.n_core, self.embed_dim)
+            ok_tok = ok.view(bsz, 2).repeat_interleave(self.n_core, dim=1)
+        return s_tok, ok_tok, ff
+
+    def _v7_encode_bands(
+        self,
+        packed: PackedBandInputs,
+        feats: tuple[torch.Tensor, torch.Tensor],
+        idx_pair: tuple[torch.Tensor, torch.Tensor],
+        *,
+        spatial_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = packed.batch_size
+        ff_c, ff_w = feats
+        core_i, wide_i = idx_pair
+        bp_c, hv_c = self._v7_band_pool(
+            ff_c,
+            None
+            if spatial_mask is None
+            else ~spatial_mask[:, : 2 * self.n_core].view(bsz, 2, self.n_core)[
+                packed.batch_idx[core_i], packed.stream_id[core_i]
+            ],
+            side=self.core_side,
+            sigma_cells=0.24 / (0.03 * self.patch_size_core),
+        )
+        bp_w, hv_w = self._v7_band_pool(
+            ff_w,
+            None
+            if spatial_mask is None
+            else ~spatial_mask[:, 2 * self.n_core :][packed.batch_idx[wide_i]],
+            side=self.wide_side,
+            sigma_cells=1.0,
+        )
+        return self._v7_scatter_bands(
+            torch.cat([bp_c, bp_w], dim=0),
+            torch.cat([hv_c, hv_w], dim=0),
+            packed,
+            keep_idx=torch.cat([core_i, wide_i], dim=0),
+        )
+
+    def _forward_v7(
+        self,
+        packed: PackedBandInputs,
+        *,
+        spatial_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        conv_map = self.conv(
+            derive_four_channel_inputs(packed.flux_ref, packed.wht_cal)
+        )
+        film_gb = self.film(packed.m_opt).chunk(2, dim=-1)
+        idx_pair = (
+            torch.nonzero(packed.stream_id < 2, as_tuple=False).flatten(),  # noqa: PLR2004 Stream 2 is wide.
+            torch.nonzero(packed.stream_id == 2, as_tuple=False).flatten(),  # noqa: PLR2004 Stream 2 is wide.
+        )
+        core = self._v7_encode_stream(
+            packed, conv_map, film_gb=film_gb, idx=idx_pair[0], is_wide=False
+        )
+        wide = self._v7_encode_stream(
+            packed, conv_map, film_gb=film_gb, idx=idx_pair[1], is_wide=True
+        )
+        band_proj, band_ok = self._v7_encode_bands(
+            packed, (core[2], wide[2]), idx_pair, spatial_mask=spatial_mask
+        )
+        ctrl_ok = torch.ones(
+            (packed.batch_size, self.num_control_tokens),
+            device=packed.flux_ref.device,
+            dtype=torch.bool,
+        )
+        s_proj = self._mask_spatial_tokens(
+            torch.cat([core[0], wide[0]], dim=1), spatial_mask
+        )
+        tokens = torch.cat(
+            [s_proj, band_proj, self.control_tokens.expand(packed.batch_size, -1, -1)],
+            dim=1,
+        )
+        return tokens, torch.cat([core[1], wide[1], band_ok, ctrl_ok], dim=1)
 
     @override
     def forward(
@@ -355,6 +719,8 @@ class PackedFilmDofaStem(nn.Module):
         *,
         spatial_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.stem_version == "v7":
+            return self._forward_v7(packed, spatial_mask=spatial_mask)
         x4 = derive_four_channel_inputs(packed.flux_ref, packed.wht_cal)
         h = self.conv(x4).flatten(2).transpose(1, 2)
         gamma, beta = self.film(packed.m_opt).chunk(2, dim=-1)
@@ -373,6 +739,7 @@ class JEPAPredictor(nn.Module):
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
+        self.cfg = cfg
         self.num_band_tokens = cfg.num_band_tokens
         pred_dim = cfg.dec_dim
         pred_heads = cfg.dec_heads
@@ -380,6 +747,11 @@ class JEPAPredictor(nn.Module):
         self.head_dim = pred_dim // pred_heads
         self.in_proj = nn.Linear(cfg.embed_dim, pred_dim)
         self.pred_mask_token = nn.Parameter(torch.randn(1, 1, pred_dim) * 0.02)
+        self.band_query_emb: nn.Parameter | None = (
+            nn.Parameter(torch.randn(1, cfg.num_band_tokens, pred_dim) * 0.02)
+            if cfg.stem_version == "v7"
+            else None
+        )
         self.blocks = nn.ModuleList([
             SwiGLUBlock(
                 BackboneConfig(
@@ -400,25 +772,45 @@ class JEPAPredictor(nn.Module):
         tokens: torch.Tensor,
         spatial_mask: torch.Tensor,
         pad_valid: torch.Tensor | None = None,
+        *,
+        band_query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict target latent representations at masked spatial positions."""
+        """Predict target latent representations at masked spatial and band slots."""
         h = self.in_proj(tokens)
-        n_sp = 3 * NUM_SPATIAL_STREAM
+        n_sp, n_b = self.cfg.n_spatial_tokens, self.num_band_tokens
         q_tok = self.pred_mask_token.to(dtype=h.dtype)
         h_sp = torch.where(spatial_mask.unsqueeze(-1), h[:, :n_sp] + q_tok, h[:, :n_sp])
-        h = torch.cat([h_sp, h[:, n_sp:]], dim=1)
-        coords = unified_physical_rope_coords(
-            tokens.device,
-            torch.float32,
-            num_band_tokens=self.num_band_tokens,
+        h_band = h[:, n_sp : n_sp + n_b]
+        if band_query_mask is not None and self.band_query_emb is not None:
+            h_band = torch.where(
+                band_query_mask.unsqueeze(-1),
+                (self.band_query_emb + q_tok).to(dtype=h.dtype),
+                h_band,
+            )
+        h = torch.cat([h_sp, h_band, h[:, n_sp + n_b :]], dim=1)
+        rope = _precompute_axial_rope(
+            unified_physical_rope_coords(
+                tokens.device,
+                torch.float32,
+                num_band_tokens=n_b,
+                patch_size_core=self.cfg.patch_size_core,
+                patch_size_wide=self.cfg.patch_size_wide,
+                num_control_tokens=self.cfg.num_control_tokens,
+            ),
+            self.head_dim,
         )
-        rope = _precompute_axial_rope(coords, self.head_dim)
         attn_mask = None if pad_valid is None else pad_valid[:, None, None, :]
         for blk in self.blocks:
             h = blk(h, rope, attn_mask=attn_mask)
         out = cast("torch.Tensor", self.out_proj(self.norm(h)))
         if pad_valid is not None:
-            out = out * pad_valid.to(dtype=out.dtype).unsqueeze(-1)
+            keep = pad_valid
+            if band_query_mask is not None:
+                full_q = torch.zeros_like(pad_valid)
+                full_q[:, :n_sp] = spatial_mask
+                full_q[:, n_sp : n_sp + n_b] = band_query_mask
+                keep = pad_valid | full_q
+            out = out * keep.to(dtype=out.dtype).unsqueeze(-1)
         return out
 
 
@@ -427,6 +819,7 @@ class PixelReconstructionDecoder(nn.Module):
 
     def __init__(self, cfg: BackboneConfig) -> None:
         super().__init__()
+        self.cfg = cfg
         self.head_dim = cfg.dec_dim // cfg.dec_heads
         self.proj = nn.Linear(cfg.embed_dim, cfg.dec_dim)
         self.blocks = nn.ModuleList([
@@ -441,12 +834,22 @@ class PixelReconstructionDecoder(nn.Module):
             for _ in range(cfg.dec_depth)
         ])
         self.norm = nn.RMSNorm(cfg.dec_dim, eps=1e-6)
+        p_core = cfg.patch_size_core if cfg.stem_version == "v7" else cfg.patch_size
         self.band_head = nn.Sequential(
             nn.Linear(cfg.dec_dim + OPT_META_DIM, cfg.dec_dim),
             nn.GELU(),
-            nn.Linear(cfg.dec_dim, cfg.patch_size * cfg.patch_size),
+            nn.Linear(cfg.dec_dim, p_core * p_core),
         )
-        self.patch_size = cfg.patch_size
+        self.band_head_wide: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(cfg.dec_dim + OPT_META_DIM, cfg.dec_dim),
+                nn.GELU(),
+                nn.Linear(cfg.dec_dim, cfg.patch_size_wide * cfg.patch_size_wide),
+            )
+            if p_core != cfg.patch_size_wide
+            else None
+        )
+        self.patch_size = p_core
 
     def encode_tokens(
         self,
@@ -465,6 +868,29 @@ class PixelReconstructionDecoder(nn.Module):
             h = h * pad_valid.to(dtype=h.dtype).unsqueeze(-1)
         return cast("torch.Tensor", h)
 
+    def _stream_decode_layout(
+        self, stream_id: int
+    ) -> tuple[int, int, int, int, nn.Sequential]:
+        n_c = self.cfg.n_core_tokens
+        if stream_id == 2:  # noqa: PLR2004 Stream 2 is wide.
+            head = (
+                self.band_head if self.band_head_wide is None else self.band_head_wide
+            )
+            return (
+                2 * n_c,
+                self.cfg.n_wide_tokens,
+                self.cfg.wide_grid_side,
+                self.cfg.patch_size_wide,
+                head,
+            )
+        return (
+            stream_id * n_c,
+            n_c,
+            self.cfg.core_grid_side,
+            self.patch_size,
+            self.band_head,
+        )
+
     def decode_band(
         self,
         decoded_tokens: torch.Tensor,
@@ -474,21 +900,25 @@ class PixelReconstructionDecoder(nn.Module):
         target_batch_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project decoded stream tokens for one or more target bands (N, 64, 64)."""
-        start = stream_id * NUM_SPATIAL_STREAM
-        stream_toks = decoded_tokens[:, start : start + NUM_SPATIAL_STREAM]
+        start, n_tok, side, p, head = self._stream_decode_layout(stream_id)
+        stream_toks = decoded_tokens[:, start : start + n_tok]
         if target_batch_idx is not None:
             stream_toks = stream_toks[target_batch_idx]
-        meta = m_opt_band[:, None, :].expand(-1, NUM_SPATIAL_STREAM, -1)
-        x = torch.cat([stream_toks, meta], dim=-1)
-        lin0 = cast("nn.Linear", self.band_head[0])
-        act = self.band_head[1]
-        lin1 = cast("nn.Linear", self.band_head[2])
+        x = torch.cat([stream_toks, m_opt_band[:, None, :].expand(-1, n_tok, -1)], -1)
+        lin0, act, lin1 = (
+            cast("nn.Linear", head[0]),
+            head[1],
+            cast("nn.Linear", head[2]),
+        )
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             h = act(F.linear(x.float(), lin0.weight.float(), lin0.bias.float()))
             patches = F.linear(h, lin1.weight.float(), lin1.bias.float())
-        p = self.patch_size
-        grid = patches.view(-1, 8, 8, p, p).permute(0, 1, 3, 2, 4)
-        return grid.reshape(-1, 8 * p, 8 * p)
+        return (
+            patches
+            .view(-1, side, side, p, p)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(-1, side * p, side * p)
+        )
 
     @override
     def forward(
@@ -519,6 +949,10 @@ class JWSTFoundationBackbone(nn.Module):
         self.stem = PackedFilmDofaStem(
             self.cfg.embed_dim,
             num_band_tokens=self.cfg.num_band_tokens,
+            patch_size_core=self.cfg.patch_size_core,
+            patch_size_wide=self.cfg.patch_size_wide,
+            num_control_tokens=self.cfg.num_control_tokens,
+            stem_version=self.cfg.stem_version,
         )
         self.blocks = nn.ModuleList([
             SwiGLUBlock(self.cfg) for _ in range(self.cfg.depth)
@@ -530,20 +964,33 @@ class JWSTFoundationBackbone(nn.Module):
         # parameter because the EMA copies no buffers.
         self.flux_unit_njy = nn.Parameter(torch.ones(()), requires_grad=False)
 
-    def compile_blocks(self) -> None:
+    def compile_blocks(self, *, include_heads: bool | None = None) -> None:
         """Compile fixed-shape Transformer blocks in place and preserve state_dict."""
         for blk in self.blocks:
             blk.compile(mode="default")
+        compile_heads = (
+            self.cfg.stem_version == "v7" if include_heads is None else include_heads
+        )
+        if compile_heads:
+            for blk in self.jepa_predictor.blocks:
+                blk.compile(mode="default")
+            for blk in self.decoder.blocks:
+                blk.compile(mode="default")
 
     def predict_jepa(
         self,
         tokens: torch.Tensor,
         spatial_mask: torch.Tensor,
         pad_valid: torch.Tensor | None = None,
+        *,
+        band_query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the lightweight JEPA predictor over encoded tokens."""
         return cast(
-            "torch.Tensor", self.jepa_predictor(tokens, spatial_mask, pad_valid)
+            "torch.Tensor",
+            self.jepa_predictor(
+                tokens, spatial_mask, pad_valid, band_query_mask=band_query_mask
+            ),
         )
 
     def forward_tokens(
@@ -559,11 +1006,14 @@ class JWSTFoundationBackbone(nn.Module):
             tokens.device,
             torch.float32,
             num_band_tokens=self.cfg.num_band_tokens,
+            patch_size_core=self.cfg.patch_size_core,
+            patch_size_wide=self.cfg.patch_size_wide,
+            num_control_tokens=self.cfg.num_control_tokens,
         )
         rope = _precompute_axial_rope(coords, self.head_dim)
         key_valid = pad_valid.clone()
         if spatial_mask is not None:
-            key_valid[:, : 3 * NUM_SPATIAL_STREAM] &= ~spatial_mask
+            key_valid[:, : self.cfg.n_spatial_tokens] &= ~spatial_mask
         attn_mask = key_valid[:, None, None, :]
         readouts: dict[int, torch.Tensor] = {}
         wanted = set(self.cfg.readout_layers) if return_readouts else set()
@@ -592,8 +1042,7 @@ class JWSTFoundationBackbone(nn.Module):
         tokens, _, _ = self.forward_tokens(
             packed, spatial_mask=spatial_mask, return_readouts=False
         )
-        cls_idx = 3 * NUM_SPATIAL_STREAM + self.cfg.num_band_tokens
-        return tokens[:, cls_idx], tokens
+        return tokens[:, self.cfg.cls_idx], tokens
 
 
 # Shared hint when a legacy MJy/sr checkpoint fails the flux_unit_njy check.
@@ -883,4 +1332,147 @@ def engine1_total_loss(  # noqa: PLR0913 Loss API requires these parameters.
         "jepa": jepa.detach(),
         "sigreg": sigreg.detach(),
         "wht_ph": wht_ph.detach(),
+    }
+
+
+def _stream_dense_weights(stream_mask: torch.Tensor, side: int) -> torch.Tensor:
+    """Return distance-decayed weights to nearest masked patch, 0 if unmasked."""
+    bsz, n_tok = stream_mask.shape
+    dev = stream_mask.device
+    has_mask = stream_mask.any(dim=1)
+    if not bool(has_mask.any()):
+        return torch.zeros((bsz, n_tok), device=dev, dtype=torch.float32)
+    coords = torch.arange(side, device=dev, dtype=torch.float32)
+    gy, gx = torch.meshgrid(coords, coords, indexing="ij")
+    xy = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)
+    dist = torch.cdist(xy, xy)[None, :, :]
+    d_min = (
+        torch
+        .where(
+            stream_mask[:, None, :],
+            dist,
+            torch.full_like(dist, 1e6).expand(bsz, -1, -1),
+        )
+        .min(dim=-1)
+        .values
+    )
+    w = torch.exp(-d_min / 2.0) * (~stream_mask).float()
+    return torch.where(has_mask[:, None], w, torch.zeros_like(w))
+
+
+def _vjepa_dense_visible_loss(
+    s_pred: torch.Tensor,
+    t_tok: torch.Tensor,
+    *,
+    cfg: BackboneConfig,
+    spatial_mask: torch.Tensor,
+    active_vis: torch.Tensor,
+) -> torch.Tensor:
+    """Supervise active visible patches on zero-band-drop samples (V-JEPA 2.1 arm)."""
+    n_c = cfg.n_core_tokens
+    w_all = torch.cat(
+        [
+            _stream_dense_weights(spatial_mask[:, :n_c], cfg.core_grid_side),
+            _stream_dense_weights(spatial_mask[:, n_c : 2 * n_c], cfg.core_grid_side),
+            _stream_dense_weights(spatial_mask[:, 2 * n_c :], cfg.wide_grid_side),
+        ],
+        dim=1,
+    )
+    w = w_all * active_vis.float()
+    if float(w.sum().item()) <= 0.0:
+        return torch.zeros((), device=s_pred.device, dtype=torch.float32)
+    diff = F.normalize(s_pred[:, : cfg.n_spatial_tokens].float(), dim=-1) - F.normalize(
+        t_tok[:, : cfg.n_spatial_tokens].detach().float(), dim=-1
+    )
+    return (diff.pow(2).sum(dim=-1) * w).sum() / w.sum().clamp(min=1.0)
+
+
+def _pooled_sigreg_and_varfloor(
+    student_spatial: torch.Tensor, vis_mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    vis_toks, vis_valid = _sample_visible_spatial_tokens(
+        student_spatial, vis_mask, max_per_obj=16
+    )
+    n_vis = vis_valid.float().sum().clamp(min=1.0)
+    sigreg = sigreg_loss(vis_toks, valid_mask=vis_valid) * (SIGREG_V7_N_REF / n_vis)
+    v_sel = vis_toks[vis_valid].float()
+    var_floor = (
+        F.relu(1.0 - v_sel.std(dim=0, unbiased=False)).mean()
+        if v_sel.shape[0] >= MIN_SIGREG_BATCH
+        else torch.zeros((), device=student_spatial.device, dtype=torch.float32)
+    )
+    return sigreg, var_floor
+
+
+def _unit_masked_l2(
+    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    m_f = mask.float()
+    if float(m_f.sum().item()) <= 0.0:
+        return torch.zeros((), device=pred.device, dtype=torch.float32)
+    diff = F.normalize(pred.float(), dim=-1) - F.normalize(
+        target.detach().float(), dim=-1
+    )
+    return (diff.pow(2).sum(dim=-1) * m_f).sum() / m_f.sum().clamp(min=1.0)
+
+
+def engine1_total_loss_v7(  # noqa: PLR0913 Loss API requires explicit v7 terms.
+    student_tokens: torch.Tensor,
+    teacher_tokens: torch.Tensor,
+    *,
+    cfg: BackboneConfig,
+    spatial_mask: torch.Tensor,
+    band_query_mask: torch.Tensor,
+    u_phys_pred: torch.Tensor,
+    target_flux_wht: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    pad_valid: torch.Tensor,
+    s_pred: torch.Tensor,
+    wht_ph_weight: float = 0.10,
+    vjepa_dense_weight: float = 0.0,
+    dense_active_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute the v7 Engine 1 loss with pooled SIGReg, band JEPA, and dense arm."""
+    n_sp, n_b = cfg.n_spatial_tokens, cfg.num_band_tokens
+    jepa_sp = _unit_masked_l2(
+        s_pred[:, :n_sp], teacher_tokens[:, :n_sp], spatial_mask & pad_valid[:, :n_sp]
+    )
+    jepa_band = _unit_masked_l2(
+        s_pred[:, n_sp : n_sp + n_b],
+        teacher_tokens[:, n_sp : n_sp + n_b],
+        band_query_mask,
+    )
+    sigreg, var_floor = _pooled_sigreg_and_varfloor(
+        student_tokens[:, :n_sp], pad_valid[:, :n_sp] & (~spatial_mask)
+    )
+    wht_ph = pseudo_huber_wht_loss(
+        u_phys_pred,
+        target_flux_wht[0],
+        target_flux_wht[1],
+        pix_mask=target_flux_wht[2],
+    )
+    dense = (
+        _vjepa_dense_visible_loss(
+            s_pred,
+            teacher_tokens,
+            cfg=cfg,
+            spatial_mask=spatial_mask,
+            active_vis=dense_active_mask,
+        )
+        if vjepa_dense_weight > 0.0 and dense_active_mask is not None
+        else torch.zeros((), device=jepa_sp.device, dtype=torch.float32)
+    )
+    total = (
+        jepa_sp
+        + 0.50 * jepa_band
+        + wht_ph_weight * wht_ph
+        + 0.05 * (sigreg + var_floor)
+        + vjepa_dense_weight * dense
+    )
+    return total, {
+        "jepa": jepa_sp.detach(),
+        "jepa_band": jepa_band.detach(),
+        "sigreg": sigreg.detach(),
+        "var_floor": var_floor.detach(),
+        "wht_ph": wht_ph.detach(),
+        "vjepa_dense": dense.detach(),
     }

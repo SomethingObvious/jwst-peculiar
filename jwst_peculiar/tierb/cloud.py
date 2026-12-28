@@ -44,11 +44,15 @@ from jwst_peculiar.tierb.backbone import (
     EMA_DEFAULT_DECAY,
     NUM_BAND_TOKENS,
     NUM_SPATIAL_STREAM,
+    UNUSED_BACKBONE_PREFIXES,
+    V7_PATCH_ACTIVE_SNR,
+    BackboneConfig,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
     apply_d4_transform,
     engine1_total_loss,
+    engine1_total_loss_v7,
     migrate_backbone_band_slots,
     unified_physical_rope_coords,
 )
@@ -121,6 +125,9 @@ class TrainOptions:
     seed: int | None = None
     manifest_sha256: str = ""
     optim: str = "adamw"
+    wht_ph_weight: float = 0.10
+    vjepa_dense_weight: float = 0.0
+    num_workers: int = 0
 
 
 def resume_seed(seed: int, step: int) -> int:
@@ -734,21 +741,29 @@ def safe_colab_unassign() -> None:
         pass
 
 
-def export_inference_safetensors(
+def export_inference_safetensors(  # noqa: PLR0913 Export metadata options are keyword-only.
     model: JWSTFoundationBackbone,
     dst: Path,
     *,
     preset: str,
     seed: int | None = None,
     manifest_sha256: str = "",
+    strip_heads: bool | None = None,
 ) -> Path:
     """Export a BF16 inference-only safetensors milestone for HF PRO and laptop sync."""
     dst.parent.mkdir(parents=True, exist_ok=True)
+    drop_heads = model.cfg.stem_version == "v7" if strip_heads is None else strip_heads
     tensors = {
         k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         for k, v in model.state_dict().items()
+        if not (drop_heads and k.startswith(UNUSED_BACKBONE_PREFIXES))
     }
-    meta = {"flux_unit": "nJy", "preset": preset}
+    meta = {
+        "flux_unit": "nJy",
+        "preset": preset,
+        "stem_version": model.cfg.stem_version,
+        "patch_size_core": str(model.cfg.patch_size_core),
+    }
     if seed is not None:
         meta["seed"] = str(seed)
     if manifest_sha256:
@@ -853,11 +868,23 @@ def _make_dummy_packed(
     return PackedBandInputs(flux, wht, meta, b_idx, s_id, slot, batch_size)
 
 
-def _expand_stream_pix_mask(sp_mask: torch.Tensor, stream_id: int) -> torch.Tensor:
-    start = stream_id * SW_NUM_TOKENS
-    patch = sp_mask[:, start : start + SW_NUM_TOKENS].view(-1, PATCH_SIDE, PATCH_SIDE)
-    expanded = patch.repeat_interleave(PATCH_SIDE, dim=1).repeat_interleave(
-        PATCH_SIDE, dim=2
+def _expand_stream_pix_mask(
+    sp_mask: torch.Tensor, stream_id: int, *, cfg: BackboneConfig | None = None
+) -> torch.Tensor:
+    n_c = SW_NUM_TOKENS if cfg is None else cfg.n_core_tokens
+    if stream_id == 2:  # noqa: PLR2004 Stream 2 is wide.
+        start = 2 * n_c
+        n_tok = SW_NUM_TOKENS if cfg is None else cfg.n_wide_tokens
+        side = PATCH_SIDE if cfg is None else cfg.wide_grid_side
+        patch_px = PATCH_SIDE if cfg is None else cfg.patch_size_wide
+    else:
+        start = stream_id * n_c
+        n_tok = n_c
+        side = PATCH_SIDE if cfg is None else cfg.core_grid_side
+        patch_px = PATCH_SIDE if cfg is None else cfg.patch_size_core
+    patch = sp_mask[:, start : start + n_tok].view(-1, side, side)
+    expanded = patch.repeat_interleave(patch_px, dim=1).repeat_interleave(
+        patch_px, dim=2
     )
     return expanded.to(dtype=torch.float32)
 
@@ -875,16 +902,18 @@ def _select_recon_stream(
 
 
 def _sample_block_grid(
-    bsz: int, device: torch.device, *, n_blocks: int = 3
+    bsz: int, device: torch.device, *, n_blocks: int = 3, side: int = PATCH_SIDE
 ) -> torch.Tensor:
-    grid = torch.zeros((bsz, PATCH_SIDE, PATCH_SIDE), device=device, dtype=torch.bool)
+    grid = torch.zeros((bsz, side, side), device=device, dtype=torch.bool)
+    lo = max(2, side * 3 // 8)
+    hi = max(lo + 1, side * 6 // 8)
     for _ in range(n_blocks):
-        h = int(torch.randint(3, 6, ()).item())
-        w = int(torch.randint(3, 6, ()).item())
-        y0 = torch.randint(0, PATCH_SIDE - h + 1, (bsz,), device=device)
-        x0 = torch.randint(0, PATCH_SIDE - w + 1, (bsz,), device=device)
-        ys = torch.arange(PATCH_SIDE, device=device)[None, :, None]
-        xs = torch.arange(PATCH_SIDE, device=device)[None, None, :]
+        h = int(torch.randint(lo, hi, ()).item())
+        w = int(torch.randint(lo, hi, ()).item())
+        y0 = torch.randint(0, side - h + 1, (bsz,), device=device)
+        x0 = torch.randint(0, side - w + 1, (bsz,), device=device)
+        ys = torch.arange(side, device=device)[None, :, None]
+        xs = torch.arange(side, device=device)[None, None, :]
         blk = (
             (ys >= y0[:, None, None])
             & (ys < (y0 + h)[:, None, None])
@@ -892,28 +921,37 @@ def _sample_block_grid(
             & (xs < (x0 + w)[:, None, None])
         )
         grid |= blk
-    return grid.view(bsz, SW_NUM_TOKENS)
+    return grid.view(bsz, side * side)
 
 
 def _sample_jepa_spatial_mask(
-    packed: PackedBandInputs, device: torch.device
+    packed: PackedBandInputs,
+    device: torch.device,
+    *,
+    cfg: BackboneConfig | None = None,
 ) -> torch.Tensor:
     bsz = packed.batch_size
-    core = _sample_block_grid(bsz, device, n_blocks=2)
-    wide = _sample_block_grid(bsz, device, n_blocks=2)
-    mask = torch.cat([core, core.clone(), wide], dim=1)
+    c_side = PATCH_SIDE if cfg is None else cfg.core_grid_side
+    w_side = PATCH_SIDE if cfg is None else cfg.wide_grid_side
+    n_c = c_side * c_side
+    core = _sample_block_grid(bsz, device, n_blocks=2, side=c_side)
+    mask = torch.cat(
+        [core, core.clone(), _sample_block_grid(bsz, device, n_blocks=2, side=w_side)],
+        dim=1,
+    )
     has_sw = torch.zeros(bsz, device=device, dtype=torch.bool)
     has_lw = torch.zeros(bsz, device=device, dtype=torch.bool)
     has_sw.index_fill_(0, packed.batch_idx[packed.stream_id == 0], value=True)
     has_lw.index_fill_(0, packed.batch_idx[packed.stream_id == 1], value=True)
-    both = has_sw & has_lw
     coin = torch.rand(bsz, device=device)
-    mask_sw_arm = both & (coin < CROSS_ARM_SW_PROB)
-    mask_lw_arm = both & (coin >= CROSS_ARM_SW_PROB) & (coin < CROSS_ARM_TOTAL_PROB)
-    mask[mask_sw_arm, :SW_NUM_TOKENS] = True
-    mask[mask_sw_arm, SW_NUM_TOKENS : 2 * SW_NUM_TOKENS] = False
-    mask[mask_lw_arm, :SW_NUM_TOKENS] = False
-    mask[mask_lw_arm, SW_NUM_TOKENS : 2 * SW_NUM_TOKENS] = True
+    mask_sw_arm = has_sw & has_lw & (coin < CROSS_ARM_SW_PROB)
+    mask_lw_arm = (
+        has_sw & has_lw & (coin >= CROSS_ARM_SW_PROB) & (coin < CROSS_ARM_TOTAL_PROB)
+    )
+    mask[mask_sw_arm, :n_c] = True
+    mask[mask_sw_arm, n_c : 2 * n_c] = False
+    mask[mask_lw_arm, :n_c] = False
+    mask[mask_lw_arm, n_c : 2 * n_c] = True
     return mask
 
 
@@ -953,11 +991,14 @@ def _apply_band_dropout(
 
 
 def _drop_leaking_twins(
-    packed: PackedBandInputs, sp_mask: torch.Tensor
+    packed: PackedBandInputs,
+    sp_mask: torch.Tensor,
+    *,
+    cfg: BackboneConfig | None = None,
 ) -> PackedBandInputs:
     """Hide the wide twins of NIRCam LW filters for objects whose LW arm is masked."""
-    # The wide stamp covers the same source, so it would reveal the masked target.
-    lw_hidden = sp_mask[:, SW_NUM_TOKENS : 2 * SW_NUM_TOKENS].all(dim=1)
+    n_c = SW_NUM_TOKENS if cfg is None else cfg.n_core_tokens
+    lw_hidden = sp_mask[:, n_c : 2 * n_c].all(dim=1)
     is_twin = (packed.stream_id == 2) & (packed.m_opt[:, 0] < LOG_NIRCAM_MAX)  # noqa: PLR2004 Stream 2 is wide.
     return _slice_packed(packed, ~(lw_hidden[packed.batch_idx] & is_twin))
 
@@ -967,28 +1008,142 @@ def _dense_patch_health(
     pad_valid: torch.Tensor,
     *,
     num_band_tokens: int = NUM_BAND_TOKENS,
+    cfg: BackboneConfig | None = None,
 ) -> dict[str, float]:
     """Compute Gate G5 effective rank (r_eff) and patch-to-CLS cosine (p2c)."""
-    n_spatial = 3 * NUM_SPATIAL_STREAM
+    n_spatial = 3 * NUM_SPATIAL_STREAM if cfg is None else cfg.n_spatial_tokens
+    cls_idx = n_spatial + num_band_tokens if cfg is None else cfg.cls_idx
     with torch.no_grad():
         tok = t_tok.detach().float()
-        patches = tok[:, :n_spatial]
-        mask = pad_valid[:, :n_spatial]
+        patches, mask = tok[:, :n_spatial], pad_valid[:, :n_spatial]
         flat = patches[mask]
         if flat.shape[0] < 4:  # noqa: PLR2004 SVD rank requires at least 4 patches.
             return {"r_eff": 0.0, "p2c": 0.0}
-        sv = torch.linalg.svdvals(flat - flat.mean(dim=0, keepdim=True))
-        p = sv.square()
+        p = torch.linalg.svdvals(flat - flat.mean(dim=0, keepdim=True)).square()
         p = p / p.sum().clamp_min(1e-12)
         r_eff = float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
-        cls_t = tok[:, n_spatial + num_band_tokens].unsqueeze(1)
-        cls_n = torch.nn.functional.normalize(cls_t, dim=-1)
-        pat_n = torch.nn.functional.normalize(patches, dim=-1)
-        cos = (pat_n * cls_n).sum(dim=-1)[mask]
+        cls_n = torch.nn.functional.normalize(tok[:, cls_idx].unsqueeze(1), dim=-1)
+        cos = (torch.nn.functional.normalize(patches, dim=-1) * cls_n).sum(dim=-1)[mask]
         return {"r_eff": r_eff, "p2c": float(cos.mean())}
 
 
-def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs and consistency locals.
+def _stream_patch_snr_active(
+    sig: torch.Tensor,
+    wht: torch.Tensor,
+    slot: torch.Tensor,
+    *,
+    shape_spec: tuple[int, int, int, int],
+) -> torch.Tensor:
+    bsz, n_grp, side, p_px = shape_spec
+    best = torch.zeros((n_grp, side * side), device=sig.device)
+    if sig.shape[0] > 0:
+        num = sig.reshape(-1, side, p_px, side, p_px).sum(dim=(2, 4)).flatten(1)
+        den = wht.reshape(-1, side, p_px, side, p_px).sum(dim=(2, 4)).flatten(1)
+        snr = num / den.clamp(min=1e-12).sqrt()
+        best = best.scatter_reduce(
+            0, slot[:, None].expand_as(snr), snr, "amax", include_self=True
+        )
+    return (best > V7_PATCH_ACTIVE_SNR).reshape(bsz, -1)
+
+
+def _active_dense_vis_mask(
+    packed: PackedBandInputs,
+    keep_rec: torch.Tensor,
+    *,
+    cfg: BackboneConfig,
+    sp_mask: torch.Tensor,
+    pad_valid: torch.Tensor,
+) -> torch.Tensor:
+    """Return active non-blank visible patches on zero-band-drop samples only."""
+    bsz, dev = packed.batch_size, packed.flux_ref.device
+    has_drop = torch.zeros(bsz, device=dev, dtype=torch.bool)
+    if bool((~keep_rec).any()):
+        has_drop.index_fill_(0, packed.batch_idx[~keep_rec], value=True)
+    valid = (packed.wht_cal > 0.0) & torch.isfinite(packed.flux_ref)
+    wht = torch.where(valid, packed.wht_cal, 0.0).float()
+    sig = torch.where(valid, packed.flux_ref, 0.0).float() * wht
+    core_i = torch.nonzero(packed.stream_id < 2, as_tuple=False).flatten()  # noqa: PLR2004 Stream 2 is wide.
+    wide_i = torch.nonzero(packed.stream_id == 2, as_tuple=False).flatten()  # noqa: PLR2004 Stream 2 is wide.
+    active = torch.cat(
+        [
+            _stream_patch_snr_active(
+                sig[core_i],
+                wht[core_i],
+                packed.batch_idx[core_i] * 2 + packed.stream_id[core_i],
+                shape_spec=(bsz, bsz * 2, cfg.core_grid_side, cfg.patch_size_core),
+            ),
+            _stream_patch_snr_active(
+                sig[wide_i],
+                wht[wide_i],
+                packed.batch_idx[wide_i],
+                shape_spec=(bsz, bsz, cfg.wide_grid_side, cfg.patch_size_wide),
+            ),
+        ],
+        dim=1,
+    )
+    return (
+        active
+        & pad_valid[:, : cfg.n_spatial_tokens]
+        & (~sp_mask)
+        & (~has_drop)[:, None]
+    )
+
+
+def _compute_engine1_objective(  # noqa: PLR0913 Objective dispatch collects tensors explicitly.
+    student: JWSTFoundationBackbone,
+    s_tok: torch.Tensor,
+    t_tok: torch.Tensor,
+    *,
+    pad_valid: torch.Tensor,
+    t_pad_valid: torch.Tensor,
+    sp_mask: torch.Tensor,
+    u_pred: torch.Tensor,
+    target_flux_wht: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    packed: PackedBandInputs,
+    keep_rec: torch.Tensor,
+    wht_ph_weight: float,
+    vjepa_dense_weight: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    cfg = student.cfg
+    nbt = cfg.num_band_tokens
+    if cfg.stem_version != "v7":
+        return engine1_total_loss(
+            s_tok,
+            t_tok,
+            spatial_mask=sp_mask,
+            u_phys_pred=u_pred,
+            target_flux_wht=target_flux_wht,
+            pad_valid=pad_valid,
+            s_pred=student.predict_jepa(s_tok, sp_mask, pad_valid),
+            num_band_tokens=nbt,
+        )
+    n_sp = cfg.n_spatial_tokens
+    band_q = t_pad_valid[:, n_sp : n_sp + nbt] & (~pad_valid[:, n_sp : n_sp + nbt])
+    s_pred = student.predict_jepa(s_tok, sp_mask, pad_valid, band_query_mask=band_q)
+    dense_mask = (
+        _active_dense_vis_mask(
+            packed, keep_rec, cfg=cfg, sp_mask=sp_mask, pad_valid=pad_valid
+        )
+        if vjepa_dense_weight > 0.0 and student.training
+        else None
+    )
+    return engine1_total_loss_v7(
+        s_tok,
+        t_tok,
+        cfg=cfg,
+        spatial_mask=sp_mask,
+        band_query_mask=band_q,
+        u_phys_pred=u_pred,
+        target_flux_wht=target_flux_wht,
+        pad_valid=pad_valid,
+        s_pred=s_pred,
+        wht_ph_weight=wht_ph_weight,
+        vjepa_dense_weight=vjepa_dense_weight,
+        dense_active_mask=dense_mask,
+    )
+
+
+def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Engine 1 forward collects explicit v6/v7 options.
     student: JWSTFoundationBackbone,
     teacher: JWSTFoundationBackbone,
     packed: PackedBandInputs,
@@ -997,79 +1152,76 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Band-drop adds two kwargs a
     record_health: bool = False,
     band_drop_prob: float = 0.0,
     band_drop_weight: float = 0.25,
+    wht_ph_weight: float = 0.10,
+    vjepa_dense_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    nbt = student.cfg.num_band_tokens
+    cfg = student.cfg
+    nbt = cfg.num_band_tokens
     if student.training:
         s_packed, keep_rec = _apply_band_dropout(packed)
     else:
         s_packed = packed
         keep_rec = torch.ones(packed.flux_ref.shape[0], device=device, dtype=torch.bool)
-    # Masking the only arm that survived dropout would leave the student no pixels.
-    sp_mask = _sample_jepa_spatial_mask(s_packed, device)
-    s_packed = _drop_leaking_twins(s_packed, sp_mask)
+    sp_mask = _sample_jepa_spatial_mask(s_packed, device, cfg=cfg)
+    s_packed = _drop_leaking_twins(s_packed, sp_mask, cfg=cfg)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
+    coords = unified_physical_rope_coords(
+        device,
+        torch.float32,
+        num_band_tokens=nbt,
+        patch_size_core=cfg.patch_size_core,
+        patch_size_wide=cfg.patch_size_wide,
+        num_control_tokens=cfg.num_control_tokens,
+    )
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
             s_packed, spatial_mask=sp_mask, return_readouts=False
         )
         with torch.no_grad():
-            t_tok, _, _ = teacher.forward_tokens(
+            t_tok, _, t_pad_valid = teacher.forward_tokens(
                 packed, spatial_mask=None, return_readouts=False
             )
         u_pred = student.decoder.decode_band(
-            student.decoder.encode_tokens(
-                s_tok,
-                unified_physical_rope_coords(
-                    device,
-                    torch.float32,
-                    num_band_tokens=nbt,
-                ),
-                pad_valid=pad_valid,
-            ),
+            student.decoder.encode_tokens(s_tok, coords, pad_valid=pad_valid),
             packed.m_opt[tgt_idx],
             stream_id=tgt_stream,
             target_batch_idx=packed.batch_idx[tgt_idx],
         )
-        loss, raw_stats = engine1_total_loss(
+        pix_mask = torch.where(
+            (~keep_rec[tgt_idx])[:, None, None],
+            1.0,
+            _expand_stream_pix_mask(sp_mask, tgt_stream, cfg=cfg)[
+                packed.batch_idx[tgt_idx]
+            ].float(),
+        )
+        loss, raw_stats = _compute_engine1_objective(
+            student,
             s_tok,
             t_tok,
-            spatial_mask=sp_mask,
-            u_phys_pred=u_pred,
+            pad_valid=pad_valid,
+            t_pad_valid=t_pad_valid,
+            sp_mask=sp_mask,
+            u_pred=u_pred,
             target_flux_wht=(
                 packed.flux_ref[tgt_idx],
                 packed.wht_cal[tgt_idx],
-                torch.where(
-                    (~keep_rec[tgt_idx])[:, None, None],
-                    1.0,
-                    _expand_stream_pix_mask(sp_mask, tgt_stream)[
-                        packed.batch_idx[tgt_idx]
-                    ].float(),
-                ),
+                pix_mask,
             ),
-            pad_valid=pad_valid,
-            s_pred=student.predict_jepa(s_tok, sp_mask, pad_valid),
-            num_band_tokens=nbt,
+            packed=packed,
+            keep_rec=keep_rec,
+            wht_ph_weight=wht_ph_weight,
+            vjepa_dense_weight=vjepa_dense_weight,
         )
     out_stats: dict[str, Any] = dict(raw_stats)
-    if band_drop_prob > 0.0 and student.training:
-        cls_idx = 3 * NUM_SPATIAL_STREAM + nbt
-        z_s = s_tok[:, cls_idx].float()
-        z_t = t_tok[:, cls_idx].detach().float()
-        cos = torch.nn.functional.cosine_similarity(
-            z_s,
-            z_t,
-            dim=-1,
-        )
-        cons = (1.0 - cos).mean()
+    if band_drop_prob > 0.0 and student.training and cfg.stem_version != "v7":
+        z_s = s_tok[:, cfg.cls_idx].float()
+        z_t = t_tok[:, cfg.cls_idx].detach().float()
+        cons = (1.0 - torch.nn.functional.cosine_similarity(z_s, z_t, dim=-1)).mean()
         loss = loss + band_drop_weight * cons
         out_stats["band_cons"] = cons.detach()
     if record_health:
         out_stats.update(
-            _dense_patch_health(
-                t_tok,
-                pad_valid,
-                num_band_tokens=nbt,
-            )
+            _dense_patch_health(t_tok, pad_valid, num_band_tokens=nbt, cfg=cfg)
         )
     return loss, out_stats
 
@@ -1114,6 +1266,8 @@ def _train_one_step(
             record_health=(micro == accum - 1 and (step == 0 or (step + 1) % 500 == 0)),
             band_drop_prob=opts.band_drop_prob,
             band_drop_weight=opts.band_drop_weight,
+            wht_ph_weight=opts.wht_ph_weight,
+            vjepa_dense_weight=opts.vjepa_dense_weight,
         )
         (loss / float(accum)).backward()  # type: ignore[no-untyped-call]
         loss_acc = loss_acc + loss.detach().float() / float(accum)
@@ -1159,7 +1313,9 @@ def _make_state_writer(
         payload: dict[str, Any] = {
             "step": step,
             "preset": state.preset,
+            "stem_version": state.student.cfg.stem_version,
             "optim": type(state.opt).__name__.lower(),
+            "betas": list(state.opt.param_groups[0].get("betas", (0.9, 0.95))),
             "student": student_sd,
             "opt": opt_sd,
             "ema_shadow": state.ema.state_dict(),
@@ -1249,7 +1405,12 @@ def _load_init_weights(path: Path) -> dict[str, torch.Tensor]:
 
 
 def _validate_ckpt_identity(
-    st: dict[str, Any], *, preset: str, seed: int | None, optim: str | None = None
+    st: dict[str, Any],
+    *,
+    preset: str,
+    seed: int | None,
+    optim: str | None = None,
+    stem_version: str | None = None,
 ) -> None:
     if "flux_unit_njy" not in st.get("student", {}):
         msg = (
@@ -1261,6 +1422,14 @@ def _validate_ckpt_identity(
     saved_preset = st.get("preset")
     if saved_preset is not None and str(saved_preset) != preset:
         msg = f"Checkpoint preset {saved_preset!r} does not match {preset!r}."
+        raise ValueError(msg)
+    saved_stem = st.get("stem_version")
+    if (
+        stem_version is not None
+        and saved_stem is not None
+        and str(saved_stem) != stem_version
+    ):
+        msg = f"Checkpoint stem_version {saved_stem!r} does not match {stem_version!r}."
         raise ValueError(msg)
     saved_seed = st.get("seed")
     if seed is not None and saved_seed is not None and int(saved_seed) != seed:
@@ -1295,7 +1464,9 @@ def _build_optimizer(
         },
     ]
     if optim == "adamw":
-        return torch.optim.AdamW(groups, lr=lr, fused=(device.type == "cuda"))
+        return torch.optim.AdamW(
+            groups, lr=lr, betas=(0.9, 0.95), fused=(device.type == "cuda")
+        )
     if optim == "adamw8bit":
         try:
             bnb: Any = importlib.import_module("bitsandbytes")
@@ -1334,7 +1505,9 @@ def _init_training_state(  # noqa: PLR0913 Init-weights, seed, and optim are key
     ckpt = work_dir / "ckpts" / "ckpt_latest.pt"
     if ckpt.exists():
         st = torch.load(ckpt, map_location="cpu", weights_only=True)
-        _validate_ckpt_identity(st, preset=preset, seed=seed, optim=optim)
+        _validate_ckpt_identity(
+            st, preset=preset, seed=seed, optim=optim, stem_version=cfg.stem_version
+        )
         student.load_state_dict({
             k: v.float() if v.is_floating_point() else v
             for k, v in st["student"].items()
@@ -1773,6 +1946,7 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--hf-repo", type=str, default=None)
     parser.add_argument("--shard-manifest", type=Path, default=None)
     parser.add_argument("--hf-shard-repo", type=str, default=None)
+    parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--grad-checkpointing", action="store_true")
@@ -1789,6 +1963,9 @@ def _parse_cloud_args(argv: list[str] | None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--band-drop-weight", type=float, default=0.25)
+    parser.add_argument("--wht-ph-weight", type=float, default=0.10)
+    parser.add_argument("--vjepa-dense-weight", type=float, default=0.0)
+    parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--optim", choices=OPTIMIZER_CHOICES, default="adamw")
@@ -1826,8 +2003,11 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             fifo_dir=args.work_dir / "fifo",
             batch_size=args.batch_size,
             seed=run_seed,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
         )
         opts = TrainOptions(
+            lr=args.lr,
             batch_size=args.batch_size,
             grad_accum_steps=args.grad_accum_steps,
             sync_dir=args.sync_dir,
@@ -1843,6 +2023,9 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             seed=args.seed,
             manifest_sha256=file_sha256(manifest_p),
             optim=args.optim,
+            wht_ph_weight=args.wht_ph_weight,
+            vjepa_dense_weight=args.vjepa_dense_weight,
+            num_workers=args.num_workers,
         )
         out = train_steps(
             preset=args.preset,

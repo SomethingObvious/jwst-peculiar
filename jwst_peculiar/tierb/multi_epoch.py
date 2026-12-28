@@ -69,6 +69,7 @@ class MotionResult:
     lopo_min_snr: float
     chi2: float
     dof: int
+    lopo_status: str = "tested"
 
 
 @dataclass(frozen=True)
@@ -195,12 +196,17 @@ def _pair_snr(series: MotionSeries, sig: Floats) -> float:
     return math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9))
 
 
-def _lopo_snr(series: MotionSeries, sig_fl: Floats, snr_floor: float) -> float:
+def _lopo_snr(
+    series: MotionSeries, sig_fl: Floats, snr_floor: float
+) -> tuple[float, str]:
     """Compute minimum floored proper-motion SNR when dropping each programme."""
-    if series.programs is None or len(set(series.programs)) < MIN_EPOCHS:
-        return snr_floor
+    if series.programs is None:
+        return snr_floor, "untestable"
+    if len(set(series.programs)) < MIN_EPOCHS:
+        return math.nan, "untestable"
     prog_arr = np.asarray(series.programs)
     lopo = snr_floor
+    tested = False
     for prog in sorted(set(series.programs)):
         keep = prog_arr != prog
         if (
@@ -214,7 +220,10 @@ def _lopo_snr(series: MotionSeries, sig_fl: Floats, snr_floor: float) -> float:
                 sig_fl[keep],
             )
             lopo = min(lopo, _pair_snr(sub, sub.sig_mas))
-    return lopo
+            tested = True
+    if not tested:
+        return math.nan, "untestable"
+    return lopo, "tested"
 
 
 def _validate_series(series: MotionSeries) -> MotionSeries:
@@ -256,6 +265,7 @@ def fit_proper_motion(
     snr_raw = math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9))
     sig_fl = np.hypot(clean.sig_mas, max(0.0, float(floor_mas)))
     snr_floor = _pair_snr(clean, sig_fl)
+    lopo_snr, lopo_status = _lopo_snr(clean, sig_fl, snr_floor)
     return MotionResult(
         mu_e_mas_yr=me,
         mu_n_mas_yr=mn,
@@ -264,9 +274,10 @@ def fit_proper_motion(
         mu_tot_mas_yr=math.hypot(me, mn),
         snr_raw=snr_raw,
         snr_floor=snr_floor,
-        lopo_min_snr=_lopo_snr(clean, sig_fl, snr_floor),
+        lopo_min_snr=lopo_snr,
         chi2=ce + cn,
         dof=max(0, PAIR_DIM * int(clean.epochs_yr.size) - 4),
+        lopo_status=lopo_status,
     )
 
 

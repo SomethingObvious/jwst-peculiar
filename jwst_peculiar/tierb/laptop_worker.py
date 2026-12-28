@@ -44,7 +44,11 @@ from jwst_peculiar.tierb.deploy_laptop import (
     configure_wddm_runtime,
 )
 from jwst_peculiar.tierb.harmonize import CANONICAL_F0
-from jwst_peculiar.tierb.manifold import artifact_gated_disagreement
+from jwst_peculiar.tierb.manifold import (
+    PhysicalArtifactVeto,
+    artifact_gated_disagreement,
+)
+from jwst_peculiar.tierb.paired_head import load_paired_head
 from jwst_peculiar.tierb.residuals import (
     E3C_COLS,
     E3C_MAX_BANDS_V7,
@@ -55,7 +59,12 @@ from jwst_peculiar.tierb.residuals import (
     build_cross_arm_context,
     make_guarded_checkerboard_masks,
 )
-from jwst_peculiar.triage import split_budget_queue
+from jwst_peculiar.tierb.spectral import SED_CLASS_KEYS
+from jwst_peculiar.triage import (
+    build_phenomenon_subqueues,
+    evt_surprise,
+    split_budget_queue,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -74,7 +83,23 @@ MIN_BACKBONES = 1
 MAX_INFER_BANDS = 96  # Caps 18-band MINERVA U-Net pass <= 3.2 GiB VRAM on laptop.
 DEFAULT_E3C_WORKERS = 4
 MU_CLAMP = 25.0
+V7_QUEUE_TOTAL = 300
+V7_VETO_OOD_CAP = 0.50
 STEP_BACKBONE, STEP_RESIDUALS, STEP_TRIAGE = PASS_NAMES
+_SEED_SCORE_KEYS = (
+    "components",
+    "rho_art",
+    "quarantine",
+    "veto_proba",
+    "has_hst",
+    "sed_lnb",
+    "miri_tension",
+    "lobo_ood",
+    "opt_tension",
+    "phot_ood",
+    "u_cohort_dist",
+    "compact_ratio",
+)
 
 
 @dataclass(frozen=True)
@@ -101,46 +126,59 @@ def _is_v7_spec(spec: dict[str, Any]) -> bool:
     return unet_p in RESIDUAL_PRESETS and RESIDUAL_PRESETS[unet_p].in_ch >= 5  # noqa: PLR2004 v7 U-Net.
 
 
+def _load_matching_paired_heads(
+    spec: dict[str, Any], *, bb_sha: str, dev: torch.device
+) -> tuple[tuple[Any, ...], str]:
+    raw = list(spec.get("paired_heads", []))
+    if spec.get("paired_head") and spec["paired_head"] not in raw:
+        raw.append(spec["paired_head"])
+    heads: list[Any] = []
+    shas: list[str] = []
+    for p_str in raw:
+        p = Path(p_str)
+        meta_sha = str(read_safetensors_metadata(p).get("backbone_sha256", ""))
+        if meta_sha and meta_sha != bb_sha:
+            continue
+        heads.append(load_paired_head(p, expected_backbone_sha256=bb_sha).to(dev))
+        shas.append(file_sha256(p))
+    if not heads:
+        return (), ""
+    digest = hashlib.sha256("|".join(shas).encode()).hexdigest()[:16]
+    return tuple(heads), digest
+
+
 def _archives(
     ctx: _RunCtx, seed: int
 ) -> tuple[e34.ExtractedArchive, e34.ExtractedArchive]:
-    preset = _spec_presets(ctx.spec)[seed]
-    tta_views = int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS))
     bb_path = Path(ctx.spec["backbones"][seed])
     bb_sha = file_sha256(bb_path)
-    phys_dir = (
-        Path(ctx.spec["phys_cache_dir"]) if ctx.spec.get("phys_cache_dir") else None
-    )
-    e3c_v7 = _is_v7_spec(ctx.spec)
     model, _ = e34._load_backbone_and_readout(
-        preset, bb_path, e2_ckpt=None, dev=ctx.dev
+        _spec_presets(ctx.spec)[seed], bb_path, e2_ckpt=None, dev=ctx.dev
     )
+    p_heads, ph_sha = _load_matching_paired_heads(ctx.spec, bb_sha=bb_sha, dev=ctx.dev)
+    common: dict[str, Any] = {
+        "work_dir": ctx.work,
+        "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
+        "e3c_v7": _is_v7_spec(ctx.spec),
+        "phys_cache_dir": (
+            Path(ctx.spec["phys_cache_dir"]) if ctx.spec.get("phys_cache_dir") else None
+        ),
+        "backbone_sha256": bb_sha,
+        "paired_heads": p_heads,
+        "paired_head_sha256": ph_sha,
+    }
     ref_manifest = Path(ctx.spec.get("holdout_null_ref") or ctx.spec["ref"])
     ref = e34.extract_archive_features(
         ref_manifest,
         model,
         None,
-        opts=e34.ExtractOptions(
-            work_dir=ctx.work,
-            max_objects=int(ctx.spec.get("max_ref", 0)),
-            tta_views=tta_views,
-            e3c_v7=e3c_v7,
-            phys_cache_dir=phys_dir,
-            backbone_sha256=bb_sha,
-        ),
+        opts=e34.ExtractOptions(max_objects=int(ctx.spec.get("max_ref", 0)), **common),
     )
     blind = e34.extract_archive_features(
         Path(ctx.spec["blind"]),
         model,
         None,
-        opts=e34.ExtractOptions(
-            work_dir=ctx.work,
-            max_objects=0,
-            tta_views=tta_views,
-            e3c_v7=e3c_v7,
-            phys_cache_dir=phys_dir,
-            backbone_sha256=bb_sha,
-        ),
+        opts=e34.ExtractOptions(max_objects=0, **common),
     )
     return ref, blind
 
@@ -495,13 +533,25 @@ def _unet_pass(ctx: _RunCtx) -> None:
             )
 
 
-def ensemble(
+def _seed_disagreement(z: Floats) -> Floats:
+    if z.shape[0] <= 1:
+        return np.zeros(z.shape[2], dtype=np.float64)
+    d2 = z[:, SEED_AXES].var(axis=0)
+    return np.asarray(
+        (d2 / np.maximum(d2.mean(axis=1, keepdims=True), 1e-12)).mean(axis=0),
+        dtype=np.float64,
+    )
+
+
+def ensemble(  # noqa: PLR0913 Explicit ensemble arrays and v7 gating flags.
     comps: AnyFloats,
     rho: AnyFloats,
     u_unet: AnyFloats,
     *,
     fids: Ints,
     strata: Ints,
+    v7: bool = False,
+    veto_proba: AnyFloats | None = None,
 ) -> tuple[Floats, Floats, Floats]:
     """Fuse (M, K, N) components into the consensus score, seed OOD, and z."""
     c_arr = np.asarray(comps, dtype=np.float64)
@@ -510,28 +560,31 @@ def ensemble(
     groups = e34._stratified_groups(fids, strata)
     for grp in np.unique(groups):
         rows = np.flatnonzero(groups == grp)
-        p = rankdata(-c_arr[..., rows], axis=-1) / (len(rows) + 1.0)
-        z[..., rows] = -ndtri(p)
-    combined = e34._fuse_components_by_field(
-        z.mean(axis=0)[list(e34.FUSED_COMPONENTS)],
+        z[..., rows] = -ndtri(rankdata(-c_arr[..., rows], axis=-1) / (len(rows) + 1.0))
+    fused = e34._fuse_components_by_field(
+        z.mean(axis=0)[list(e34.FUSED_COMPONENTS_V7 if v7 else e34.FUSED_COMPONENTS)],
         fids,
-        weights=e34.FAMILY_WEIGHTS,
+        weights=e34.FAMILY_WEIGHTS_V7 if v7 else e34.FAMILY_WEIGHTS,
         strata=strata,
-    ) * (1.0 - e34.ART_RHO_PENALTY * rho_raw.mean(axis=0))
-    if c_arr.shape[0] > 1:
-        d2 = z[:, SEED_AXES].var(axis=0)
-        d2_mean = (d2 / np.maximum(d2.mean(axis=1, keepdims=True), 1e-12)).mean(axis=0)
-    else:
-        d2_mean = np.zeros(c_arr.shape[2], dtype=np.float64)
+    )
+    combined = (
+        fused if v7 else fused * (1.0 - e34.ART_RHO_PENALTY * rho_raw.mean(axis=0))
+    )
     ood = e34._fuse_components_by_field(
-        np.stack([d2_mean, np.asarray(u_unet, dtype=np.float64)]),
+        np.stack([_seed_disagreement(z), np.asarray(u_unet, dtype=np.float64)]),
         fids,
         strata=strata,
+    )
+    use_veto = v7 and veto_proba is not None
+    gate_arr = (
+        np.asarray(veto_proba, dtype=np.float64).max(axis=0)
+        if use_veto
+        else rho_raw.max(axis=0)
     )
     return (
         combined,
         artifact_gated_disagreement(
-            ood, rho_raw.max(axis=0), rho_cap=e34.SPIKE_FLAG_MIN
+            ood, gate_arr, rho_cap=V7_VETO_OOD_CAP if use_veto else e34.SPIKE_FLAG_MIN
         ),
         z,
     )
@@ -570,6 +623,11 @@ def _load_unet_shards(  # pyright: ignore[reportUnusedFunction]
     return ids, np.column_stack([e3c_arr, mi_arr]).astype(np.float32)
 
 
+def _load_seed_score_dict(npz_path: Path) -> dict[str, np.ndarray[Any, Any]]:
+    with np.load(npz_path, allow_pickle=False) as z:
+        return {k: np.array(z[k]) for k in _SEED_SCORE_KEYS if k in z.files}
+
+
 def _try_resume_seed_scores(
     dst: Path, *, want_prov: dict[str, Any], ids: list[str]
 ) -> dict[str, np.ndarray[Any, Any]] | None:
@@ -588,12 +646,64 @@ def _try_resume_seed_scores(
                 and [str(v) for v in z["sample_id"].tolist()] == ids
             )
             return (
-                {k: np.array(z[k]) for k in ("components", "rho_art", "quarantine")}
+                {k: np.array(z[k]) for k in _SEED_SCORE_KEYS if k in z.files}
                 if ok
                 else None
             )
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile, zlib.error):
         return None
+
+
+def _opt_file_sha(spec: dict[str, Any], key: str) -> str:
+    raw = spec.get(key)
+    return file_sha256(Path(raw)) if raw else ""
+
+
+def _build_seed_prov(
+    spec: dict[str, Any], seed: int, *, dropped: int
+) -> dict[str, Any]:
+    hst_b = spec.get("hst_sidecar_blind") or spec.get("hst_sidecar")
+    hst_r = spec.get("hst_sidecar_ref")
+    veto_p = spec.get("veto_model")
+    return {
+        "git_sha": git_sha(),
+        "tta_views": int(spec.get("tta_views", e34.NUM_D4_VIEWS)),
+        "backbone_sha256": file_sha256(Path(spec["backbones"][seed])),
+        "unet_sha256s": [file_sha256(Path(p)) for p in spec["unets"]],
+        "ref_manifest_sha256": file_sha256(Path(spec["ref"])),
+        "blind_manifest_sha256": file_sha256(Path(spec["blind"])),
+        "holdout_null_ref_sha256": _opt_file_sha(spec, "holdout_null_ref"),
+        "hst_sidecar_ref_sha256": file_sha256(Path(hst_r)) if hst_r else "",
+        "hst_sidecar_blind_sha256": file_sha256(Path(hst_b)) if hst_b else "",
+        "veto_model_sha256": file_sha256(Path(veto_p)) if veto_p else "",
+        "band_match_ref": bool(spec.get("band_match_ref", False)),
+        "mahal_unit_norm": bool(spec.get("mahal_unit_norm", False)),
+        "veto_pi_tail": spec.get("veto_pi_tail"),
+        "strict_blind": bool(spec.get("strict_blind", False)),
+        "max_ref": int(spec.get("max_ref", 0)),
+        "ref_overlap_dropped": dropped,
+    }
+
+
+def _standardize_paired_logit(
+    ref: e34.ExtractedArchive, blind: e34.ExtractedArchive
+) -> Float32s | None:
+    if blind.paired_logit is None or ref.paired_logit is None:
+        return None
+    ref_ph = np.asarray(ref.paired_logit, dtype=np.float64)
+    ref_fin = ref_ph[np.isfinite(ref_ph)]
+    if len(ref_fin) < 8:  # noqa: PLR2004 Need >= 8 val rows for standardisation.
+        return None
+    med = float(np.median(ref_fin))
+    mad = 1.4826 * float(np.median(np.abs(ref_fin - med)))
+    scale = (
+        mad
+        if mad > e34.MIN_UNIT_NORM
+        else max(float(np.std(ref_fin)), e34.MIN_UNIT_NORM)
+    )
+    return ((np.asarray(blind.paired_logit, dtype=np.float64) - med) / scale).astype(
+        np.float32
+    )
 
 
 def _score_one_seed(
@@ -607,26 +717,18 @@ def _score_one_seed(
     if blind.sample_ids != ids:
         msg = "U-Net and backbone rows differ."
         raise ValueError(msg)
-    strict_blind = bool(ctx.spec.get("strict_blind", False))
-    ref, dropped = e34._filter_ref_overlap(ref, blind, strict_blind=strict_blind)
+    ref, dropped = e34._filter_ref_overlap(
+        ref, blind, strict_blind=bool(ctx.spec.get("strict_blind", False))
+    )
     dst = ctx.work / f"score_s{seed}"
-    seed_prov: dict[str, Any] = {
-        "git_sha": git_sha(),
-        "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
-        "backbone_sha256": file_sha256(Path(ctx.spec["backbones"][seed])),
-        "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
-        "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
-        "blind_manifest_sha256": file_sha256(Path(ctx.spec["blind"])),
-        "strict_blind": strict_blind,
-        "max_ref": int(ctx.spec.get("max_ref", 0)),
-        "ref_overlap_dropped": dropped,
-    }
+    seed_prov = _build_seed_prov(ctx.spec, seed, dropped=dropped)
     saved = _try_resume_seed_scores(dst, want_prov=seed_prov, ids=ids)
     if saved is None:
         blind = replace(blind, e3c_scores=unet_e3c)
         if _is_v7_spec(ctx.spec):
             hst_b = ctx.spec.get("hst_sidecar_blind") or ctx.spec.get("hst_sidecar")
             hst_r = ctx.spec.get("hst_sidecar_ref")
+            veto_p = ctx.spec.get("veto_model")
             e34.run_engine4_v7(
                 ref,
                 blind,
@@ -636,6 +738,9 @@ def _score_one_seed(
                     mahal_unit_norm=bool(ctx.spec.get("mahal_unit_norm", False)),
                     hst_sidecar_ref=Path(hst_r) if hst_r else None,
                     hst_sidecar_blind=Path(hst_b) if hst_b else None,
+                    veto_model=PhysicalArtifactVeto.load(Path(veto_p))
+                    if veto_p
+                    else None,
                     band_match_ref=bool(ctx.spec.get("band_match_ref", False)),
                     provenance=seed_prov,
                 ),
@@ -649,8 +754,10 @@ def _score_one_seed(
                 seed=42 + seed,
                 provenance=seed_prov,
             )
-        with np.load(dst / "blind_scores.npz", allow_pickle=False) as z:
-            saved = {k: np.array(z[k]) for k in ("components", "rho_art", "quarantine")}
+        saved = _load_seed_score_dict(dst / "blind_scores.npz")
+    ph_z = _standardize_paired_logit(ref, blind)
+    if ph_z is not None:
+        saved["paired_z"] = ph_z
     # Drop multi-GB per-seed intermediate arrays before the second seed loads.
     slim_blind = replace(
         blind,
@@ -670,36 +777,148 @@ def _unit_rows_f32(x: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return np.asarray(x / np.maximum(norm, 1e-12), dtype=np.float32)
 
 
-def _write_ensemble_outputs(
+def _nanmax_cols(arr: Floats, cols: tuple[int, ...]) -> Floats:
+    sub = arr[:, list(cols)]
+    out = np.full(len(arr), -np.inf, dtype=np.float64)
+    has = np.any(np.isfinite(sub), axis=1)
+    if np.any(has):
+        out[has] = np.nanmax(sub[has], axis=1)
+    return out
+
+
+def _build_q6_score(
+    payload: dict[str, Any],
+    *,
+    fids: Ints,
+    strata: Ints,
+    clean: npt.NDArray[np.bool_],
+) -> Floats:
+    n = len(payload["sample_id"])
+    z_arr = np.asarray(payload["z"], dtype=np.float64)
+    z_mean = z_arr.mean(axis=0)
+    veto_seeds = payload.get("veto_proba_seeds")
+    veto_max = (
+        np.asarray(veto_seeds, dtype=np.float64).max(axis=0)
+        if veto_seeds is not None
+        else np.asarray(payload["rho_art"], dtype=np.float64)
+    )
+    # Q6 weights physics channels at 1.0 and Engine 1 channels at 1/12.
+    phys_keys = ("u_unet", "lobo_ood", "opt_tension", "phot_ood")
+    q6_axes = [
+        *(
+            evt_surprise(np.asarray(payload.get(k, np.zeros(n)), dtype=np.float64))
+            for k in phys_keys
+        ),
+        z_mean[0],
+        z_mean[1],
+        _seed_disagreement(z_arr),
+    ]
+    q6_w = np.array([1.0, 1.0, 1.0, 1.0, 1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0])
+    raw = e34._fuse_components_by_field(
+        np.stack([np.nan_to_num(a, nan=-np.inf) for a in q6_axes], axis=0),
+        fids,
+        weights=q6_w,
+        strata=strata,
+    )
+    return np.asarray(
+        np.where(clean & (veto_max < V7_VETO_OOD_CAP), raw, -np.inf), dtype=np.float64
+    )
+
+
+def _build_sed_q_scores(payload: dict[str, Any], n: int) -> tuple[Floats, Floats]:
+    sed_lnb = payload.get("sed_lnb")
+    if sed_lnb is None:
+        empty = np.full(n, -np.inf, dtype=np.float64)
+        return empty, empty.copy()
+    sed_arr = np.asarray(sed_lnb, dtype=np.float64)
+    idx_map = {k: i for i, k in enumerate(SED_CLASS_KEYS)}
+    q3_cols = tuple(
+        idx_map[k] for k in ("lrd", "dropout_z10", "pop3_heii") if k in idx_map
+    )
+    q5_cols = tuple(idx_map[k] for k in ("brown_dwarf", "white_dwarf") if k in idx_map)
+    return _nanmax_cols(sed_arr, q3_cols), _nanmax_cols(sed_arr, q5_cols)
+
+
+def _build_v7_channel_scores(
+    payload: dict[str, Any],
+    *,
+    fids: Ints,
+    strata: Ints,
+    quar: npt.NDArray[np.bool_],
+) -> dict[str, Floats]:
+    n = len(payload["sample_id"])
+    clean = ~quar
+    z_mean = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)
+    e3c = np.asarray(payload["e3c_scores"], dtype=np.float64)
+    if e3c.shape[1] >= E3C_NUM_COLS:
+        q1_raw = np.maximum(evt_surprise(e3c[:, 2]), evt_surprise(e3c[:, 3]))
+        q2_raw = np.max(
+            [evt_surprise(e3c[:, 0]), evt_surprise(e3c[:, 1]), evt_surprise(e3c[:, 4])],
+            axis=0,
+        )
+    else:
+        q1_raw, q2_raw = z_mean[3], z_mean[3]
+    # PairedInjectionHead enters strictly the <=15% Q1_lens_arc lane, never Q6.
+    if "paired_z" in payload:
+        q1_raw = np.maximum(
+            q1_raw, evt_surprise(np.asarray(payload["paired_z"], dtype=np.float64))
+        )
+    q3_raw, q5_raw = _build_sed_q_scores(payload, n)
+    miri_raw = np.asarray(
+        payload.get("miri_tension", np.full(n, np.nan)), dtype=np.float64
+    )
+    return {
+        "Q6_unimagined_ood": _build_q6_score(
+            payload, fids=fids, strata=strata, clean=clean
+        ),
+        "Q1_lens_arc": np.where(clean, q1_raw, -np.inf),
+        "Q2_transient_point": np.where(clean, q2_raw, -np.inf),
+        "Q3_lrd_highz": np.where(clean & np.isfinite(q3_raw), q3_raw, -np.inf),
+        "Q4_miri_obscured": np.where(clean & np.isfinite(miri_raw), miri_raw, -np.inf),
+        "Q5_compact_wdbd": np.where(clean & np.isfinite(q5_raw), q5_raw, -np.inf),
+    }
+
+
+def _write_ensemble_outputs(  # noqa: PLR0913 Explicit output path, payload, and queue mode.
     work: Path,
     blinds: list[e34.ExtractedArchive],
     *,
     payload: dict[str, Any],
     fids: Ints,
+    strata: Ints | None = None,
+    v7: bool = False,
 ) -> None:
     with written(work / "ensemble_scores.npz") as tmp, tmp.open("wb") as fh:
         np.savez_compressed(fh, **payload)
     flags = payload["quarantine_seeds"]
     quar_all = flags.sum(axis=0) * 2 > len(flags)
-    score = np.where(quar_all, -np.inf, payload["combined"])
-    z_lead = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[LEAD_AXES]
-    penalty = 1.0 - e34.ART_RHO_PENALTY * np.asarray(
-        payload["rho_art"], dtype=np.float64
-    )
-    exploit = np.where(quar_all, -np.inf, np.max(z_lead, axis=0) * penalty)
-    # Exclude single-seed artefacts from the disagreement lane so steering
-    # asymmetry between seeds cannot fill the queue.
-    split = np.where(flags.any(axis=0), -np.inf, payload["ood"])
     emb = np.concatenate([_unit_rows_f32(b.z_cls) for b in blinds], axis=1)
     ids = payload["sample_id"]
-    q = split_budget_queue(
-        score,
-        exploit,
-        split,
-        emb,
-        total=min(e34.TOP_SHORTLIST, len(ids)),
-        group_ids=fids,
-    )
+    if v7:
+        st_arr = np.zeros(len(ids), dtype=np.intp) if strata is None else strata
+        q = build_phenomenon_subqueues(
+            _build_v7_channel_scores(payload, fids=fids, strata=st_arr, quar=quar_all),
+            emb,
+            total=min(V7_QUEUE_TOTAL, len(ids)),
+            audit_scores=np.asarray(payload["combined"], dtype=np.float64),
+            quarantine=quar_all,
+            audit_frac=e34.AUDIT_LANE_FRAC,
+            group_ids=fids,
+        )
+    else:
+        z_lead = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)[LEAD_AXES]
+        pen = 1.0 - e34.ART_RHO_PENALTY * np.asarray(
+            payload["rho_art"], dtype=np.float64
+        )
+        # Exclude single-seed artefacts from disagreement to block steering drift.
+        q = split_budget_queue(
+            np.where(quar_all, -np.inf, payload["combined"]),
+            np.where(quar_all, -np.inf, np.max(z_lead, axis=0) * pen),
+            np.where(flags.any(axis=0), -np.inf, payload["ood"]),
+            emb,
+            total=min(e34.TOP_SHORTLIST, len(ids)),
+            group_ids=fids,
+        )
     i = q["index"].to_numpy()
     with written(work / "ensemble_queue.csv") as q_tmp:
         q.assign(
@@ -723,15 +942,20 @@ def _backbone_train_manifest_sha256(path: Path) -> str:
 
 
 def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
+    hst_b = ctx.spec.get("hst_sidecar_blind") or ctx.spec.get("hst_sidecar")
     return json.dumps(
         {
             "git_sha": git_sha(),
             "cache_version": e34.CACHE_VERSION,
+            "engine4_v7": _is_v7_spec(ctx.spec),
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
             "unet_preset": str(ctx.spec.get("unet_preset", "het_35m")),
             "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
             "max_ref": int(ctx.spec.get("max_ref") or 0),
             "strict_blind": bool(ctx.spec.get("strict_blind", False)),
+            "band_match_ref": bool(ctx.spec.get("band_match_ref", False)),
+            "mahal_unit_norm": bool(ctx.spec.get("mahal_unit_norm", False)),
+            "veto_pi_tail": ctx.spec.get("veto_pi_tail"),
             "ref_disjoint_status": (
                 "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
             ),
@@ -740,11 +964,109 @@ def _ensemble_provenance(ctx: _RunCtx, total_dropped: int) -> str:
                 _backbone_train_manifest_sha256(Path(p)) for p in ctx.spec["backbones"]
             ],
             "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
+            "paired_head_sha256s": [
+                file_sha256(Path(p)) for p in ctx.spec.get("paired_heads", [])
+            ],
             "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
             "blind_manifest_sha256": file_sha256(Path(ctx.spec["blind"])),
+            "holdout_null_ref_sha256": _opt_file_sha(ctx.spec, "holdout_null_ref"),
+            "hst_sidecar_ref_sha256": _opt_file_sha(ctx.spec, "hst_sidecar_ref"),
+            "hst_sidecar_blind_sha256": file_sha256(Path(hst_b)) if hst_b else "",
+            "veto_model_sha256": _opt_file_sha(ctx.spec, "veto_model"),
         },
         sort_keys=True,
     )
+
+
+def _attach_v7_ensemble_fields(
+    payload: dict[str, Any],
+    scored: list[tuple[e34.ExtractedArchive, dict[str, np.ndarray[Any, Any]], int]],
+    *,
+    veto_seeds: npt.NDArray[Any] | None,
+    has_hst: npt.NDArray[np.bool_] | None,
+) -> None:
+    if veto_seeds is not None:
+        payload["veto_proba"] = veto_seeds.mean(axis=0).astype(np.float32)
+        payload["veto_proba_seeds"] = veto_seeds.astype(np.float32)
+    if has_hst is not None:
+        payload["has_hst"] = has_hst
+    for opt_k in (
+        "sed_lnb",
+        "miri_tension",
+        "lobo_ood",
+        "opt_tension",
+        "phot_ood",
+        "u_cohort_dist",
+        "compact_ratio",
+    ):
+        if opt_k in scored[0][1]:
+            payload[opt_k] = np.asarray(scored[0][1][opt_k], dtype=np.float32)
+    ph_parts = [
+        np.asarray(s[1]["paired_z"], dtype=np.float64)
+        for s in scored
+        if "paired_z" in s[1]
+    ]
+    if ph_parts:
+        payload["paired_z"] = np.mean(np.stack(ph_parts, axis=0), axis=0).astype(
+            np.float32
+        )
+
+
+def _assemble_ensemble_payload(
+    ctx: _RunCtx,
+    scored: list[tuple[e34.ExtractedArchive, dict[str, np.ndarray[Any, Any]], int]],
+    *,
+    ids: list[str],
+    unet_e3c: Float32s,
+    u_unet_mi: Float32s,
+) -> tuple[dict[str, Any], Ints, Ints]:
+    bl0 = scored[0][0]
+    rho_seeds = np.stack([s[1]["rho_art"] for s in scored], axis=0)
+    flags = np.array([s[1]["quarantine"] for s in scored], dtype=np.bool_)
+    veto_seeds = (
+        np.stack([s[1]["veto_proba"] for s in scored], axis=0)
+        if all("veto_proba" in s[1] for s in scored)
+        else None
+    )
+    has_hst = (
+        np.asarray(scored[0][1]["has_hst"], dtype=np.bool_)
+        if "has_hst" in scored[0][1]
+        else None
+    )
+    fids = e34._field_ids(bl0.field_names, offset=e34.BLIND_FIELD_OFFSET)
+    strata = e34._coverage_strata(bl0, has_hst=has_hst)
+    combined, ood, z = ensemble(
+        np.stack([s[1]["components"].T for s in scored]),
+        rho_seeds,
+        u_unet_mi.astype(np.float64),
+        fids=fids,
+        strata=strata,
+        v7=_is_v7_spec(ctx.spec),
+        veto_proba=veto_seeds,
+    )
+    quar = flags.sum(axis=0) * 2 > len(flags)
+    payload: dict[str, Any] = {
+        "sample_id": np.array(ids, dtype=np.str_),
+        "field": np.array(bl0.field_names, dtype=np.str_),
+        "ra_deg": bl0.ra_deg,
+        "dec_deg": bl0.dec_deg,
+        "combined": combined,
+        "rank": e34._rank_descending(combined, quarantine=quar),
+        "ood": ood,
+        "rho_art": rho_seeds.mean(axis=0),
+        "rho_art_seeds": rho_seeds,
+        "u_unet": u_unet_mi,
+        "e3c_scores": unet_e3c,
+        "z": z.astype(np.float32),
+        "quarantine": quar,
+        "quarantine_seeds": flags,
+        "ref_overlap_dropped": np.array([s[2] for s in scored], dtype=np.int64),
+        "provenance_json": np.array(
+            _ensemble_provenance(ctx, sum(s[2] for s in scored)), dtype=np.str_
+        ),
+    }
+    _attach_v7_ensemble_fields(payload, scored, veto_seeds=veto_seeds, has_hst=has_hst)
+    return payload, fids, strata
 
 
 def _score_pass(ctx: _RunCtx, n: int) -> None:
@@ -753,41 +1075,16 @@ def _score_pass(ctx: _RunCtx, n: int) -> None:
         _score_one_seed(ctx, seed, unet_e3c=unet_e3c, ids=ids)
         for seed in range(len(ctx.spec["backbones"]))
     ]
-    blinds = [s[0] for s in scored]
-    rho_seeds = np.stack([s[1]["rho_art"] for s in scored], axis=0)
-    flags = np.array([s[1]["quarantine"] for s in scored], dtype=np.bool_)
-    fids = e34._field_ids(blinds[0].field_names, offset=e34.BLIND_FIELD_OFFSET)
-    combined, ood, z = ensemble(
-        np.stack([s[1]["components"].T for s in scored]),
-        rho_seeds,
-        u_unet_mi.astype(np.float64),
-        fids=fids,
-        strata=e34._coverage_strata(blinds[0]),
+    payload, fids, strata = _assemble_ensemble_payload(
+        ctx, scored, ids=ids, unet_e3c=unet_e3c, u_unet_mi=u_unet_mi
     )
-    quar = flags.sum(axis=0) * 2 > len(flags)
     _write_ensemble_outputs(
         ctx.work,
-        blinds,
-        payload={
-            "sample_id": np.array(ids, dtype=np.str_),
-            "field": np.array(blinds[0].field_names, dtype=np.str_),
-            "ra_deg": blinds[0].ra_deg,
-            "dec_deg": blinds[0].dec_deg,
-            "combined": combined,
-            "rank": e34._rank_descending(combined, quarantine=quar),
-            "ood": ood,
-            "rho_art": rho_seeds.mean(axis=0),
-            "rho_art_seeds": rho_seeds,
-            "u_unet": u_unet_mi,
-            "z": z.astype(np.float32),
-            "quarantine": quar,
-            "quarantine_seeds": flags,
-            "ref_overlap_dropped": np.array([s[2] for s in scored], dtype=np.int64),
-            "provenance_json": np.array(
-                _ensemble_provenance(ctx, sum(s[2] for s in scored)), dtype=np.str_
-            ),
-        },
+        [s[0] for s in scored],
+        payload=payload,
         fids=fids,
+        strata=strata,
+        v7=_is_v7_spec(ctx.spec),
     )
 
 

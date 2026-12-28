@@ -57,7 +57,10 @@ class PairedInjectionHead(nn.Module):
     ) -> torch.Tensor:
         """Return scalar anomaly logit `(B,)` from frozen Engine 1 tokens."""
         bsz, seq, _ = tokens.shape
-        h = self.drop(F.gelu(self.in_proj(self.norm(tokens.float()))))
+        x = self.norm(tokens.float())
+        if pad_valid is not None:
+            x = x * pad_valid.unsqueeze(-1).to(dtype=x.dtype)
+        h = self.drop(F.gelu(self.in_proj(x)))
         k, v = self.kv(h).view(bsz, seq, 2, self.num_heads, self.head_dim).unbind(dim=2)
         q = self.query.expand(bsz, -1, -1, -1)
         attn_mask = None

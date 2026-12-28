@@ -560,3 +560,122 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
         ),
     ])
     return queue_frame(merged)
+
+
+PHENOMENON_QUEUE_SHARES: tuple[tuple[str, float], ...] = (
+    ("Q6_unimagined_ood", 0.20),
+    ("Q1_lens_arc", 0.15),
+    ("Q2_transient_point", 0.15),
+    ("Q3_lrd_highz", 0.18),
+    ("Q4_miri_obscured", 0.14),
+    ("Q5_compact_wdbd", 0.18),
+)
+
+
+def _allocate_subqueue_quotas(
+    channel_scores: Mapping[str, Floats],
+    total: int,
+    shares: tuple[tuple[str, float], ...],
+) -> list[tuple[str, int]]:
+    active = [
+        (name, w)
+        for name, w in shares
+        if name in channel_scores and bool(np.any(np.isfinite(channel_scores[name])))
+    ]
+    if total <= 0 or not active:
+        return []
+    # Lock Q6_unimagined_ood to at least its base share (20%) when active.
+    raw_sum = sum(w for _, w in active)
+    quotas: dict[str, int] = {}
+    used = 0
+    for name, w in active:
+        q_n = max(1, round(total * (w / raw_sum)))
+        quotas[name] = q_n
+        used += q_n
+    diff = total - used
+    if diff != 0:
+        order = [name for name, _ in active]
+        idx = 0
+        while diff != 0:
+            target = order[idx % len(order)]
+            if diff > 0:
+                quotas[target] += 1
+                diff -= 1
+            elif quotas[target] > (
+                1 if target != "Q6_unimagined_ood" else max(1, round(total * 0.20))
+            ):
+                quotas[target] -= 1
+                diff += 1
+            else:
+                # Fallback if every queue sits at its minimum.
+                quotas[order[-1]] = max(0, quotas[order[-1]] - 1)
+                diff += 1
+            idx += 1
+    return [(name, quotas[name]) for name, _ in active if quotas[name] > 0]
+
+
+def _append_q0_audit(
+    merged: list[tuple[int, str, float]],
+    *,
+    taken: set[int],
+    audit_scores: npt.NDArray[np.floating[Any]],
+    quarantine: npt.NDArray[np.bool_],
+    n_target: int,
+) -> None:
+    a_sc = np.asarray(audit_scores, dtype=np.float64)
+    flagged = np.flatnonzero(np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc))
+    n_audit = min(len(flagged), n_target)
+    if n_audit <= 0:
+        return
+    order = flagged[np.argsort(-a_sc[flagged], kind="stable")]
+    picks = [int(i) for i in order.tolist() if int(i) not in taken][:n_audit]
+    merged.extend((idx, "Q0_quarantined_audit", float(a_sc[idx])) for idx in picks)
+
+
+def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embeddings, and audit inputs.
+    channel_scores: Mapping[str, npt.NDArray[np.floating[Any]]],
+    emb: npt.NDArray[np.floating[Any]],
+    *,
+    total: int = 300,
+    audit_scores: npt.NDArray[np.floating[Any]] | None = None,
+    quarantine: npt.NDArray[np.bool_] | None = None,
+    audit_frac: float = 0.05,
+    quality_weight: float = DPP_QUALITY,
+    group_ids: npt.NDArray[np.integer[Any]] | None = None,
+) -> pd.DataFrame:
+    """Build Q6-first deduplicated physics phenomenon sub-queues plus Q0 audit.
+
+    `Q6_unimagined_ood` is selected first so known-class sub-queues (`Q1`-`Q5`)
+    cannot displace unimagined anomalies. Inactive channels (such as `Q4` on
+    zero-MIRI surveys) automatically redistribute their quota across live queues.
+
+    Returns:
+        DataFrame with columns `index`, `lane`, `score`, and `rank`.
+    """
+    clean_map = {
+        name: np.asarray(vals, dtype=np.float64)
+        for name, vals in channel_scores.items()
+    }
+    taken: set[int] = set()
+    lanes: list[tuple[str, list[int], Floats]] = []
+    for name, quota in _allocate_subqueue_quotas(
+        clean_map, total, PHENOMENON_QUEUE_SHARES
+    ):
+        sc = clean_map[name].copy()
+        if taken:
+            sc[list(taken)] = -np.inf
+        picks = greedy_dpp(
+            sc, emb, k=quota, quality_weight=quality_weight, group_ids=group_ids
+        )
+        taken.update(picks)
+        lanes.append((name, picks, clean_map[name]))
+    merged = _interleave_lanes(lanes)
+    if quarantine is not None and audit_scores is not None:
+        _append_q0_audit(
+            merged,
+            taken=taken,
+            audit_scores=audit_scores,
+            quarantine=quarantine,
+            n_target=max(1, round(total * audit_frac)),
+        )
+    return queue_frame(merged)

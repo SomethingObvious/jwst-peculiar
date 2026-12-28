@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import functools
+import json
 import math
 import operator
 from typing import TYPE_CHECKING, Any, cast
@@ -24,9 +25,12 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 from typing_extensions import override
 
+from jwst_peculiar.config import written
 from jwst_peculiar.tierb.harmonize import chord_from_arcsec, sky_xyz
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import numpy.typing as npt
 
     Floats = npt.NDArray[np.float64]
@@ -1331,12 +1335,10 @@ class PhysicalArtifactVeto:
         ).fit(xs, y)
         self.coef = np.asarray(clf.coef_[0], dtype=np.float64)
         self.intercept = float(clf.intercept_[0])
-        pi_lbl = float(np.clip(np.mean(y), 1e-4, 1.0 - 1e-4))
+        # class_weight="balanced" already centres the base rate at 0.5 (logit 0).
         if pi_tail is not None:
             pt = float(np.clip(pi_tail, 1e-4, 1.0 - 1e-4))
-            self.prior_shift = math.log(pt / (1.0 - pt)) - math.log(
-                pi_lbl / (1.0 - pi_lbl)
-            )
+            self.prior_shift = math.log(pt / (1.0 - pt))
         else:
             self.prior_shift = 0.0
         return self
@@ -1374,6 +1376,42 @@ class PhysicalArtifactVeto:
     def quarantine_mask(self, x_phys: npt.NDArray[np.floating[Any]]) -> Bools:
         """Return quarantine-only boolean mask (never multiplies anomaly score)."""
         return np.asarray(self.predict_proba(x_phys) >= self.tau_quar, dtype=np.bool_)
+
+    def save(self, path: Path) -> Path:
+        """Save fitted veto parameters atomically as deterministic JSON."""
+        if self.x_med is None or self.x_scale is None or self.coef is None:
+            msg = "PhysicalArtifactVeto must be fitted before save()."
+            raise RuntimeError(msg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "c_reg": float(self.c_reg),
+            "tau_quar": float(self.tau_quar),
+            "x_med": self.x_med.tolist(),
+            "x_scale": self.x_scale.tolist(),
+            "coef": self.coef.tolist(),
+            "intercept": float(self.intercept),
+            "prior_shift": float(self.prior_shift),
+        }
+        with written(path) as tmp:
+            tmp.write_text(
+                json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        return path
+
+    @classmethod
+    def load(cls, path: Path) -> PhysicalArtifactVeto:
+        """Load a fitted veto model from deterministic JSON."""
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        model = cls(
+            c_reg=float(raw["c_reg"]),
+            tau_quar=float(raw["tau_quar"]),
+        )
+        model.x_med = np.asarray(raw["x_med"], dtype=np.float64)
+        model.x_scale = np.asarray(raw["x_scale"], dtype=np.float64)
+        model.coef = np.asarray(raw["coef"], dtype=np.float64)
+        model.intercept = float(raw["intercept"])
+        model.prior_shift = float(raw["prior_shift"])
+        return model
 
 
 class PhotometricLOBOModel:

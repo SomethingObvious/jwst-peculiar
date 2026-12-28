@@ -360,6 +360,7 @@ class ExtractedArchive:
     spike: AnyFloats | None = None
     band_phot: AnyFloats | None = None
     compact_ratio: AnyFloats | None = None
+    paired_logit: AnyFloats | None = None
     readout_sha256: str = ""
 
 
@@ -379,6 +380,7 @@ ARCHIVE_ARRAYS = (
     "spike",
     "band_phot",
     "compact_ratio",
+    "paired_logit",
 )
 
 
@@ -394,6 +396,8 @@ class ExtractOptions:
     e3c_v7: bool = False
     phys_cache_dir: Path | None = None
     backbone_sha256: str = ""
+    paired_heads: tuple[Any, ...] = ()
+    paired_head_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -651,6 +655,14 @@ def _save_e3_ckpt(  # noqa: PLR0913 Checkpoint state components are explicit.
     if ckpt.hf_repo:
         try:
             upload_hf_files(ckpt.hf_repo, [ckpt.path])
+            with contextlib.suppress(Exception):
+                huggingface_hub.HfApi(
+                    token=hf_token_for_repo(ckpt.hf_repo)
+                ).super_squash_history(
+                    repo_id=ckpt.hf_repo,
+                    repo_type="model",
+                    commit_message="Squash E3 staging checkpoint",
+                )
         except Exception as exc:  # noqa: BLE001 Periodic remote sync is best-effort.
             sys.stderr.write(f"[e3] checkpoint upload failed: {exc!r}\n")
             sys.stderr.flush()
@@ -1659,7 +1671,12 @@ def _main_and_layer_readouts(
     return z_main, torch.stack(unit_layers).mean(dim=0)
 
 
-def _embed_view(models: Models, packed: PackedBandInputs) -> dict[str, torch.Tensor]:
+def _embed_view(
+    models: Models,
+    packed: PackedBandInputs,
+    *,
+    paired_heads: tuple[Any, ...] = (),
+) -> dict[str, torch.Tensor]:
     """Embed one orientation, with keys that match `ExtractedArchive` fields."""
     toks, layers, pad_valid, z_spec = _run_backbone(models, packed)
     cfg = models[0].cfg
@@ -1683,6 +1700,19 @@ def _embed_view(models: Models, packed: PackedBandInputs) -> dict[str, torch.Ten
         / band_ok.sum(dim=1).clamp(min=1.0),
         "z_patch": z_patch,
         "patch_peak": peak,
+        **(
+            {
+                "paired_logit": torch.stack(
+                    [
+                        h(toks[:, : cfg.cls_idx], pad_valid[:, : cfg.cls_idx]).float()
+                        for h in paired_heads
+                    ],
+                    dim=0,
+                ).mean(dim=0)
+            }
+            if paired_heads
+            else {}
+        ),
     }
 
 
@@ -1693,6 +1723,7 @@ def _embed_batch_c4(
     dev: torch.device,
     *,
     tta_views: int = NUM_C4_VIEWS,
+    paired_heads: tuple[Any, ...] = (),
 ) -> dict[str, Float32s]:
     """Average every embedding over C4 (4) or full dihedral D4 (8) symmetries."""
     if tta_views not in ALLOWED_TTA_VIEWS:
@@ -1708,7 +1739,9 @@ def _embed_batch_c4(
             }
             for s in samples
         ])
-        views.append(_embed_view(models, move_packed(rotated, dev)))
+        views.append(
+            _embed_view(models, move_packed(rotated, dev), paired_heads=paired_heads)
+        )
     return {
         key: np.asarray(
             torch
@@ -1842,6 +1875,7 @@ def _extract_shard(  # noqa: PLR0913 Explicit extraction options.
     tta_views: int = NUM_C4_VIEWS,
     e3c_v7: bool = False,
     phys_part: ExtractedArchive | None = None,
+    paired_heads: tuple[Any, ...] = (),
 ) -> ExtractedArchive:
     rows = _read_tar_records(tar_path)
     if not rows:
@@ -1867,7 +1901,11 @@ def _extract_shard(  # noqa: PLR0913 Explicit extraction options.
     )
     chunks = [
         _embed_batch_c4(
-            models, samples[st : st + INFER_BATCH_SIZE], dev, tta_views=tta_views
+            models,
+            samples[st : st + INFER_BATCH_SIZE],
+            dev,
+            tta_views=tta_views,
+            paired_heads=paired_heads,
         )
         for st in range(0, len(samples), INFER_BATCH_SIZE)
     ]
@@ -1880,6 +1918,7 @@ def _extract_shard(  # noqa: PLR0913 Explicit extraction options.
         z_band=emb["z_band"].astype(np.float16),
         z_patch=emb["z_patch"].astype(np.float16),
         patch_peak=emb["patch_peak"],
+        paired_logit=emb.get("paired_logit"),
         **phys,
     )
 
@@ -2272,6 +2311,8 @@ def _shard_cache_paths(
     )
     if opts.tta_views != NUM_C4_VIEWS:
         tag = f"{tag}|tta={opts.tta_views}"
+    if opts.paired_head_sha256:
+        tag = f"{tag}|ph={opts.paired_head_sha256}"
     return [
         cache_dir
         / (
@@ -2381,6 +2422,7 @@ def extract_archive_features(
                     tta_views=opts.tta_views,
                     e3c_v7=opts.e3c_v7,
                     phys_part=phys_part,
+                    paired_heads=opts.paired_heads,
                 )
                 _save_archive(part, dst)
             parts.append(part)
@@ -3356,6 +3398,9 @@ class _BlindScores:
     veto_proba: Floats | None = None
     has_hst: Bools | None = None
     e3c_cols: tuple[str, ...] = ()
+    miri_tension: Floats | None = None
+    lobo_ood: Floats | None = None
+    opt_tension: Floats | None = None
 
 
 def _rank_descending(scores: Floats, *, quarantine: Bools | None = None) -> Ints:
@@ -3513,17 +3558,18 @@ def _recovery_without_templates(
     )
 
 
-def _learned_tension_bundle(
+def _learned_tension_parts(
     ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
-) -> tuple[Floats, Floats, float]:
+) -> tuple[Floats, Floats, Floats, Floats, float]:
     n = len(blind_arch.sample_ids)
     opt_t, tension_r2 = _tension_scores(ref_arch, blind_arch)
+    miri_t = _miri_tension(ref_arch, blind_arch)
     phot_ood = _phot_chi2_knn_ood(ref_arch, blind_arch)
     learned = np.asarray(
         np.max(
             [
                 evt_surprise(opt_t),
-                evt_surprise(_miri_tension(ref_arch, blind_arch)),
+                evt_surprise(miri_t),
                 evt_surprise(phot_ood),
                 np.zeros(n, dtype=np.float64),
             ],
@@ -3531,6 +3577,13 @@ def _learned_tension_bundle(
         ),
         dtype=np.float64,
     )
+    return learned, phot_ood, opt_t, miri_t, tension_r2
+
+
+def _learned_tension_bundle(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
+) -> tuple[Floats, Floats, float]:
+    learned, phot_ood, _, _, tension_r2 = _learned_tension_parts(ref_arch, blind_arch)
     return learned, phot_ood, tension_r2
 
 
@@ -3620,7 +3673,16 @@ def _attach_optional_score_fields(
         payload["e3c_cols"] = np.array(scores.e3c_cols, dtype=np.str_)
     if scores.has_hst is not None:
         payload["has_hst"] = scores.has_hst.astype(np.bool_)
-    for key in ("sae_rho", "spike", "phot_ood", "u_cohort_dist", "veto_proba"):
+    for key in (
+        "sae_rho",
+        "spike",
+        "phot_ood",
+        "u_cohort_dist",
+        "veto_proba",
+        "miri_tension",
+        "lobo_ood",
+        "opt_tension",
+    ):
         val = getattr(scores, key)
         if val is not None:
             payload[key] = np.asarray(val, dtype=np.float32)
@@ -3996,6 +4058,54 @@ def _append_audit_lane(
     return kept
 
 
+def _v7_e1_axes(
+    ref_use: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    unit_norm: bool,
+) -> tuple[Floats, Floats, Floats, Floats, int]:
+    cohort, u_dist, cohort_nan = _cohort_ood_v7(ref_use, blind_arch)
+    mahal = np.asarray(
+        np.max(
+            [
+                _oas_surprise(
+                    ref_use.z_cls,
+                    blind_arch.z_cls,
+                    u_ref=ref_use.u_obs,
+                    u_query=blind_arch.u_obs,
+                    unit_norm=unit_norm,
+                ),
+                _oas_surprise(
+                    ref_use.z_layers,
+                    blind_arch.z_layers,
+                    u_ref=ref_use.u_obs,
+                    u_query=blind_arch.u_obs,
+                    unit_norm=unit_norm,
+                ),
+                _oas_surprise(
+                    ref_use.z_band,
+                    blind_arch.z_band,
+                    u_ref=ref_use.u_obs,
+                    u_query=blind_arch.u_obs,
+                    unit_norm=unit_norm,
+                ),
+            ],
+            axis=0,
+        ),
+        dtype=np.float64,
+    )
+    patch = _oas_surprise(
+        ref_use.z_patch,
+        blind_arch.z_patch,
+        u_ref=ref_use.u_obs,
+        u_query=blind_arch.u_obs,
+        unit_norm=unit_norm,
+    )
+    if blind_arch.patch_peak is not None:
+        patch = np.maximum(patch, evt_surprise(blind_arch.patch_peak))
+    return cohort, mahal, patch, u_dist, cohort_nan
+
+
 def _score_v7_components(
     ref_use: ExtractedArchive,
     blind_arch: ExtractedArchive,
@@ -4004,84 +4114,53 @@ def _score_v7_components(
     hst_r: tuple[Float32s, Float32s] | None,
     hst_b: tuple[Float32s, Float32s] | None,
 ) -> tuple[Floats, dict[str, Any]]:
-    n = len(blind_arch.sample_ids)
-    cohort, u_dist, cohort_nan = _cohort_ood_v7(ref_use, blind_arch)
-    mahal = np.max(
-        [
-            _oas_surprise(
-                ref_use.z_cls,
-                blind_arch.z_cls,
-                u_ref=ref_use.u_obs,
-                u_query=blind_arch.u_obs,
-                unit_norm=opts.mahal_unit_norm,
-            ),
-            _oas_surprise(
-                ref_use.z_layers,
-                blind_arch.z_layers,
-                u_ref=ref_use.u_obs,
-                u_query=blind_arch.u_obs,
-                unit_norm=opts.mahal_unit_norm,
-            ),
-            _oas_surprise(
-                ref_use.z_band,
-                blind_arch.z_band,
-                u_ref=ref_use.u_obs,
-                u_query=blind_arch.u_obs,
-                unit_norm=opts.mahal_unit_norm,
-            ),
-        ],
-        axis=0,
+    e1 = _v7_e1_axes(ref_use, blind_arch, unit_norm=opts.mahal_unit_norm)
+    t_parts = _learned_tension_parts(ref_use, blind_arch)
+    lobo_ood = _lobo_ood_v7(
+        ref_use, blind_arch, hst_ref=hst_r, hst_blind=hst_b, seed=opts.seed
     )
-    patch = _oas_surprise(
-        ref_use.z_patch,
-        blind_arch.z_patch,
-        u_ref=ref_use.u_obs,
-        u_query=blind_arch.u_obs,
-        unit_norm=opts.mahal_unit_norm,
-    )
-    if blind_arch.patch_peak is not None:
-        patch = np.maximum(patch, evt_surprise(blind_arch.patch_peak))
-    learned, phot_ood, tension_r2 = _learned_tension_bundle(ref_use, blind_arch)
     sed_surp, sed_lnb = _sed_bayes_table(
         blind_arch.band_phot,
-        n,
+        len(blind_arch.sample_ids),
         achrom_morph=blind_arch.achrom_morph,
         compact_ratio=blind_arch.compact_ratio,
         hst_flux=None if hst_b is None else hst_b[0],
         hst_err=None if hst_b is None else hst_b[1],
         field_names=blind_arch.field_names,
     )
+    zeros = np.zeros(len(blind_arch.sample_ids), dtype=np.float64)
     components = np.stack([
-        cohort,
-        mahal,
-        patch,
+        e1[0],
+        e1[1],
+        e1[2],
         np.max([evt_surprise(c) for c in blind_arch.e3c_scores.T], axis=0),
-        np.zeros(n, dtype=np.float64),
-        np.max(
-            [
-                learned,
-                evt_surprise(
-                    _lobo_ood_v7(
-                        ref_use,
-                        blind_arch,
-                        hst_ref=hst_r,
-                        hst_blind=hst_b,
-                        seed=opts.seed,
-                    )
-                ),
-                sed_surp,
-            ],
-            axis=0,
-        ),
-        np.zeros(n, dtype=np.float64),
+        zeros,
+        np.max([t_parts[0], evt_surprise(lobo_ood), sed_surp], axis=0),
+        zeros,
     ])
     return components, {
-        "u_dist": u_dist,
-        "cohort_nan": cohort_nan,
-        "tension_r2": tension_r2,
+        "u_dist": e1[3],
+        "cohort_nan": e1[4],
+        "tension_r2": t_parts[4],
         "sed_lnb": sed_lnb,
-        "phot_ood": phot_ood,
+        "phot_ood": t_parts[1],
+        "miri_tension": t_parts[3],
+        "lobo_ood": lobo_ood,
+        "opt_tension": t_parts[2],
     }
+
+
+def _miri_detected_clean_mask(blind_arch: ExtractedArchive, spike: Floats) -> Bools:
+    """Exempt MIRI-detected (F770W >= 5 sigma) clean sources from quarantine."""
+    n = len(blind_arch.sample_ids)
+    if blind_arch.band_phot is None or blind_arch.band_phot.shape[1] < 2:  # noqa: PLR2004 Needs F770W column.
+        return np.zeros(n, dtype=np.bool_)
+    f770 = blind_arch.band_phot[:, -1, 0].astype(np.float64)
+    e770 = blind_arch.band_phot[:, -1, 1].astype(np.float64)
+    has_f770 = (
+        np.isfinite(f770) & np.isfinite(e770) & (e770 > 0.0) & (f770 >= 5.0 * e770)
+    )
+    return np.asarray(has_f770 & (spike < SPIKE_FLAG_MIN), dtype=np.bool_)
 
 
 def _assemble_v7_scores(
@@ -4115,6 +4194,7 @@ def _assemble_v7_scores(
     quar = _spatial_burst_quarantine(
         blind_arch, fids=fids, combined=combined, rho_art=veto_p, quarantine=quar
     )
+    quar = quar & ~_miri_detected_clean_mask(blind_arch, spike)
     return _BlindScores(
         ax1=np.maximum(evt_surprise(components[0]), components[1]),
         ax2=components[3],
@@ -4134,6 +4214,9 @@ def _assemble_v7_scores(
         veto_proba=veto_p,
         has_hst=has_hst,
         e3c_cols=E3C_COLS if blind_arch.e3c_scores.shape[1] == E3C_NUM_COLS else (),
+        miri_tension=diag["miri_tension"],
+        lobo_ood=diag["lobo_ood"],
+        opt_tension=diag["opt_tension"],
     )
 
 
@@ -4243,6 +4326,12 @@ def _add_e34_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="drop reference rows within 60 arcsec of blind sky before scoring",
     )
+    p.add_argument("--v7", action="store_true")
+    p.add_argument("--mahal-unit-norm", action="store_true")
+    p.add_argument("--band-match-ref", action="store_true")
+    p.add_argument("--hst-sidecar-ref", type=Path, default=None)
+    p.add_argument("--hst-sidecar-blind", type=Path, default=None)
+    p.add_argument("--veto-model", type=Path, default=None)
     p.add_argument("--hf-repo", type=str, default=None)
 
 
@@ -4439,24 +4528,49 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
     dropped = 0
     if args.drop_ref_overlap:
         ref_arch, dropped = _filter_ref_overlap(ref_arch, blind_arch)
-    report = run_engine4_and_blind(
-        ref_arch,
-        blind_arch,
-        nirspec_gallery_path=args.nirspec_gallery,
-        work_dir=args.work_dir,
-        sae_steps=args.steps,
-        gold_catalog_path=args.gold_catalog,
-        allow_overlap=False,
-        seed=args.seed,
-        provenance={
-            "git_sha": git_sha(),
-            "backbone_sha256": backbone_sha,
-            "ref_overlap_dropped": dropped,
-            "ref_manifest_sha256": file_sha256(args.img_manifest),
-            "blind_manifest_sha256": file_sha256(args.blind_manifest),
-        },
-    )
-    names = ("sae_16k.pt", "blind_scores.npz", "blind_discovery_report.json")
+    prov = {
+        "git_sha": git_sha(),
+        "backbone_sha256": backbone_sha,
+        "ref_overlap_dropped": dropped,
+        "ref_manifest_sha256": file_sha256(args.img_manifest),
+        "blind_manifest_sha256": file_sha256(args.blind_manifest),
+    }
+    if args.v7:
+        veto = (
+            PhysicalArtifactVeto.load(args.veto_model)
+            if args.veto_model is not None
+            else None
+        )
+        report = run_engine4_v7(
+            ref_arch,
+            blind_arch,
+            opts=Engine4V7Options(
+                work_dir=args.work_dir,
+                gold_catalog_path=args.gold_catalog,
+                allow_overlap=False,
+                seed=args.seed,
+                mahal_unit_norm=args.mahal_unit_norm,
+                hst_sidecar_ref=args.hst_sidecar_ref,
+                hst_sidecar_blind=args.hst_sidecar_blind,
+                veto_model=veto,
+                band_match_ref=args.band_match_ref,
+                provenance=prov,
+            ),
+        )
+        names: tuple[str, ...] = ("blind_scores.npz", "blind_discovery_report.json")
+    else:
+        report = run_engine4_and_blind(
+            ref_arch,
+            blind_arch,
+            nirspec_gallery_path=args.nirspec_gallery,
+            work_dir=args.work_dir,
+            sae_steps=args.steps,
+            gold_catalog_path=args.gold_catalog,
+            allow_overlap=False,
+            seed=args.seed,
+            provenance=prov,
+        )
+        names = ("sae_16k.pt", "blind_scores.npz", "blind_discovery_report.json")
     upload_hf_files(args.hf_repo, [args.work_dir / name for name in names])
     return report
 

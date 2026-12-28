@@ -181,6 +181,18 @@ def test_multi_epoch_rejects_nonfinite_inputs_and_floors_lopo() -> None:
     )
     res = fit_proper_motion(prog_series, floor_mas=5.0)
     assert res.lopo_min_snr <= res.snr_floor + 1e-9
+    assert res.lopo_status == "tested"
+
+    two_prog_pair = MotionSeries(
+        epochs_yr=np.array([2023.0, 2025.0]),
+        d_east_mas=np.array([0.0, 40.0]),
+        d_north_mas=np.zeros(2),
+        sig_mas=np.full(2, 1.0),
+        programs=("P1", "P2"),
+    )
+    pair_res = fit_proper_motion(two_prog_pair, floor_mas=5.0)
+    assert pair_res.lopo_status == "untestable"
+    assert not np.isfinite(pair_res.lopo_min_snr)
 
 
 def test_vram_fraction_lifts_six_gb_ceiling() -> None:

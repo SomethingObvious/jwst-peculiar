@@ -25,10 +25,20 @@ from jwst_peculiar.tierb.harvest import (
     iter_tar_npz,
     unpack_sample_dict,
 )
+from jwst_peculiar.tierb.hst_sidecar import (
+    HST_DLAM_UM,
+    HST_LAM_UM,
+    load_hst_sidecar,
+)
 from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
 from jwst_peculiar.tierb.stage_e34 import (
     FLAGGED_PREVIEW,
     NUM_CORE_STREAMS,
+    PHOT_BANDS,
+    PHOT_F560W_COL,
+    PHOT_LAM_UM,
+    PHOT_TIER2_MIRI_COLS,
+    PHOT_TIER2_REF_COL,
     SED_BANDS,
     SED_DLAM_UM,
     SED_LAM_UM,
@@ -53,18 +63,30 @@ MIN_PEAK_SNR = 10.0
 SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
 LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
 SPEC_SLOT_BY_POS = np.array([BAND_SLOT_MAP[s.name] for s in SPECS], dtype=np.int64)
+SUBQUEUE_LANES = {
+    "Q0_quarantined_audit": "a high-scoring quarantined audit check",
+    "Q1_lens_arc": "an arc, ring, or lensed-morphology candidate",
+    "Q2_transient_point": "a point-source residual or transient candidate",
+    "Q3_lrd_highz": "a little red dot, high-redshift dropout, or He II candidate",
+    "Q4_miri_obscured": "a MIRI-bright optically faint candidate",
+    "Q5_compact_wdbd": "a compact cool white dwarf or ultracool brown dwarf candidate",
+    "Q6_unimagined_ood": "a physics-first unimagined out-of-distribution anomaly",
+}
 LANES = {
     "explore": "a diverse pick on the combined score",
     "exploit": "the next highest embedding score",
     "disagree": "the next highest tension score",
     "quarantined_audit": "a high-scoring quarantined audit check",
+    **SUBQUEUE_LANES,
 }
 ENSEMBLE_LANES = {
     "explore": "a diverse pick on the ensemble combined score",
     "exploit": "the sharpest single fused axis across the ensemble",
     "disagree": "the next highest cross-seed and U-Net disagreement",
     "quarantined_audit": "a high-scoring quarantined audit check",
+    **SUBQUEUE_LANES,
 }
+_F444W_SED_COL = next(i for i, spec in enumerate(SED_BANDS) if spec.name == "f444w")
 SED_NAMES = {
     "lrd": "a little red dot",
     "brown_dwarf": "a brown dwarf",
@@ -142,22 +164,57 @@ def _sheet(sample: Sample, side: int) -> U8s:
     return np.asarray(sheet, dtype=np.uint8)[::-1]
 
 
-def _sed(phot: Floats | None) -> tuple[list[list[float]], str]:
+def _harmonised_miri_points(phot: Floats) -> list[list[float]]:
+    """Anchor wider-beam MIRI photometry onto the 0.18-arcsec F444W flux scale."""
+    if phot.shape[0] < len(SED_BANDS) + 2:
+        return []
+    f444_core = float(phot[_F444W_SED_COL, 0])
+    if not (math.isfinite(f444_core) and f444_core > 0.0):
+        return []
+    pairs: list[tuple[int, int]] = [(-2, -1)]
+    if phot.shape[0] >= len(PHOT_BANDS):
+        pairs.append((-2, PHOT_F560W_COL))
+        pairs.extend((PHOT_TIER2_REF_COL, col) for col in PHOT_TIER2_MIRI_COLS)
+    pts: list[list[float]] = []
+    for ref_col, miri_col in pairs:
+        f_ref = float(phot[ref_col, 0])
+        f_m, e_m = float(phot[miri_col, 0]), float(phot[miri_col, 1])
+        finite_ok = math.isfinite(f_ref) and math.isfinite(f_m) and math.isfinite(e_m)
+        if finite_ok and f_ref > 0.0 and e_m > 0.0:
+            ratio = f444_core / f_ref
+            lam = float(PHOT_LAM_UM[miri_col] if miri_col >= 0 else PHOT_LAM_UM[-1])
+            pts.append([round(lam, 5), round(f_m * ratio, 5), round(e_m * ratio, 5)])
+    pts.sort(key=lambda row: row[0])
+    return pts
+
+
+def _sed(
+    phot: Floats | None, *, hst_row: tuple[Floats, Floats] | None = None
+) -> tuple[list[list[float]], str]:
     """Return (wavelength, flux, error) points and a sentence on the best class."""
     if phot is None:
         return [], "No matched-beam photometry was saved for this object."
     sed = phot[: len(SED_BANDS)].astype(np.float64)
+    lam_all = SED_LAM_UM
+    dlam_all = SED_DLAM_UM
+    if hst_row is not None:
+        h_f = np.asarray(hst_row[0], dtype=np.float64)
+        h_e = np.asarray(hst_row[1], dtype=np.float64)
+        sed = np.vstack([np.column_stack([h_f, h_e]), sed])
+        lam_all = np.concatenate([HST_LAM_UM, SED_LAM_UM])
+        dlam_all = np.concatenate([HST_DLAM_UM, SED_DLAM_UM])
     ok = np.isfinite(sed).all(axis=1) & (sed[:, 1] > 0.0)
     points: list[list[float]] = (
-        np.column_stack([SED_LAM_UM[ok], sed[ok]]).round(5).tolist()
+        np.column_stack([lam_all[ok], sed[ok]]).round(5).tolist()
     )
+    points.extend(_harmonised_miri_points(phot.astype(np.float64)))
     if int(ok.sum()) < MIN_SED_BANDS:
         return points, "Too few bands were measured to test its SED."
     bf = analytical_sed_bayes_factors(
         sed[ok][None, :, 0],
         sed[ok][None, :, 1],
-        lam_um=SED_LAM_UM[ok],
-        dlam_um=SED_DLAM_UM[ok],
+        lam_um=lam_all[ok],
+        dlam_um=dlam_all[ok],
     )
     balm_pos = max(float(np.nan_to_num(bf["balmer_break"][0], nan=0.0)), 0.0)
     ln_b = {
@@ -177,28 +234,35 @@ def _sed(phot: Floats | None) -> tuple[list[list[float]], str]:
     )
 
 
-def _row_entry(
+def _row_entry(  # noqa: PLR0913 Explicit report, photometry, and optional HST sidecar.
     n: int,
     r: dict[str, Any],
     *,
     report: dict[str, Any],
     phot: dict[str, Floats],
+    hst_map: dict[str, tuple[Floats, Floats]] | None = None,
     lanes: dict[str, str] = LANES,
 ) -> dict[str, Any]:
     ax1, ax2, ax3, ax4 = (float(v) for v in r["axes"])
-    points, text = _sed(phot.get(str(r["sample_id"])))
+    sid = str(r["sample_id"])
+    points, text = _sed(
+        phot.get(sid), hst_row=None if hst_map is None else hst_map.get(sid)
+    )
     why = "The artefact gate took this object out of the ranking."
+    lane_str = str(r.get("lane", ""))
     if "lane" in r:
         n_clean = max(int(report["n_blind"]) - int(report.get("quarantined", 0)), 1)
+        lane_desc = lanes.get(lane_str, f"a pick from {lane_str}")
         why = (
-            f"This is {lanes[str(r['lane'])]}, and number {int(r['combined_rank']):,} "
+            f"This is {lane_desc}, and number {int(r['combined_rank']):,} "
             f"of {n_clean:,} by combined score."
         )
     if report.get("ax3_gallery", "none") != "none":
         text += f" Its NIRSpec surprise is {ax3:.1f}, which the score leaves out."
     return {
-        "id": str(r["sample_id"]),
+        "id": sid,
         "field": str(r["field"]),
+        "lane": lane_str,
         "ra": float(r["ra_deg"]),
         "dec": float(r["dec_deg"]),
         "half": HALF,
@@ -231,13 +295,23 @@ def _load_band_phot_map(npz_path: Path) -> dict[str, Floats]:
         )
 
 
-def _ensemble_row(
+def _load_hst_map(
+    hst_path: Path | None, sample_ids: list[str]
+) -> dict[str, tuple[Floats, Floats]]:
+    if hst_path is None or not hst_path.is_file() or not sample_ids:
+        return {}
+    flx, err, has = load_hst_sidecar(hst_path, sample_ids)
+    return {sid: (flx[i], err[i]) for i, sid in enumerate(sample_ids) if bool(has[i])}
+
+
+def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
     n: int,
     i: int,
     lane: str | None,
     *,
     ens: dict[str, Any],
     phot: dict[str, Floats],
+    hst_map: dict[str, tuple[Floats, Floats]] | None = None,
 ) -> dict[str, Any]:
     z_m = ens["z_mean"]
     axes = [
@@ -260,22 +334,58 @@ def _ensemble_row(
     }
     if lane is not None:
         rec["lane"] = lane
-    entry = _row_entry(n, rec, report=ens["report"], phot=phot, lanes=ENSEMBLE_LANES)
+    entry = _row_entry(
+        n, rec, report=ens["report"], phot=phot, hst_map=hst_map, lanes=ENSEMBLE_LANES
+    )
     q_seeds = ens.get("quar_seeds")
     if q_seeds is not None and bool(q_seeds[:, i].any()) and not bool(ens["quar"][i]):
         entry["description"] += " One backbone seed flagged this object as an artefact."
     return entry
 
 
-def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
+def _ensemble_items(
+    q: pd.DataFrame,
+    ens: dict[str, Any],
+    *,
+    subqueues: set[str] | None,
+) -> list[tuple[int, str | None]]:
+    ids = ens["ids"]
+    idxs = [int(v) for v in q["index"].tolist()]
+    if "sample_id" in q.columns:
+        for idx, qid in zip(
+            idxs, [str(v) for v in q["sample_id"].tolist()], strict=True
+        ):
+            if idx < 0 or idx >= len(ids) or ids[idx] != qid:
+                msg = (
+                    f"ensemble_queue.csv row index {idx} ({qid}) does not match "
+                    "ensemble_scores.npz. Rerun the ensemble before viewing."
+                )
+                raise SystemExit(msg)
+    items: list[tuple[int, str | None]] = [
+        (idx, str(lane)) for idx, lane in zip(idxs, q["lane"].tolist(), strict=True)
+    ]
+    if subqueues is not None:
+        return [(idx, lane) for idx, lane in items if lane in subqueues]
+    seen = set(idxs)
+    flagged = np.flatnonzero(ens["quar"])
+    flagged = flagged[np.argsort(ens["ranks"][flagged], kind="stable")]
+    items.extend(
+        [(int(i), None) for i in flagged.tolist() if int(i) not in seen][
+            :FLAGGED_PREVIEW
+        ]
+    )
+    return items
+
+
+def _ensemble_listing(
+    work_dir: Path,
+    *,
+    subqueues: set[str] | None = None,
+    hst_sidecar: Path | None = None,
+) -> pd.DataFrame:
     q = pd.read_csv(work_dir / "ensemble_queue.csv")
     with np.load(work_dir / "ensemble_scores.npz", allow_pickle=False) as z:
         quar = z["quarantine"].astype(np.bool_)
-        q_seeds = (
-            z["quarantine_seeds"].astype(np.bool_)
-            if "quarantine_seeds" in z.files
-            else None
-        )
         ids = [str(v) for v in z["sample_id"].tolist()]
         ens: dict[str, Any] = {
             "ids": ids,
@@ -286,7 +396,11 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
             "ranks": z["rank"].astype(np.int64),
             "rho": z["rho_art"].astype(np.float64),
             "quar": quar,
-            "quar_seeds": q_seeds,
+            "quar_seeds": (
+                z["quarantine_seeds"].astype(np.bool_)
+                if "quarantine_seeds" in z.files
+                else None
+            ),
             "z_mean": z["z"].mean(axis=0).astype(np.float64),
             "report": {
                 "n_blind": len(ids),
@@ -295,45 +409,35 @@ def _ensemble_listing(work_dir: Path) -> pd.DataFrame:
             },
         }
     phot = _load_band_phot_map(work_dir / "score_s0" / "blind_scores.npz")
-    idxs = [int(v) for v in q["index"].tolist()]
-    if "sample_id" in q.columns:
-        q_ids = [str(v) for v in q["sample_id"].tolist()]
-        for idx, qid in zip(idxs, q_ids, strict=True):
-            if idx < 0 or idx >= len(ids) or ids[idx] != qid:
-                msg = (
-                    f"ensemble_queue.csv row index {idx} ({qid}) does not match "
-                    "ensemble_scores.npz. Rerun the ensemble before viewing."
-                )
-                raise SystemExit(msg)
-    seen = set(idxs)
-    flagged = np.flatnonzero(quar)
-    flagged = flagged[np.argsort(ens["ranks"][flagged], kind="stable")]
-    items: list[tuple[int, str | None]] = [
-        (idx, str(lane)) for idx, lane in zip(idxs, q["lane"].tolist(), strict=True)
-    ]
-    items.extend(
-        [(int(i), None) for i in flagged.tolist() if int(i) not in seen][
-            :FLAGGED_PREVIEW
-        ]
-    )
+    items = _ensemble_items(q, ens, subqueues=subqueues)
+    hst_map = _load_hst_map(hst_sidecar, [ids[idx] for idx, _ in items])
     return pd.DataFrame([
-        _ensemble_row(n, idx, lane, ens=ens, phot=phot)
+        _ensemble_row(n, idx, lane, ens=ens, phot=phot, hst_map=hst_map)
         for n, (idx, lane) in enumerate(items)
     ])
 
 
-def _listing(work_dir: Path) -> pd.DataFrame:
+def _listing(
+    work_dir: Path,
+    *,
+    subqueues: set[str] | None = None,
+    hst_sidecar: Path | None = None,
+) -> pd.DataFrame:
     if (work_dir / "ensemble_scores.npz").is_file() and (
         work_dir / "ensemble_queue.csv"
     ).is_file():
-        return _ensemble_listing(work_dir)
+        return _ensemble_listing(work_dir, subqueues=subqueues, hst_sidecar=hst_sidecar)
     report = json.loads(
         (work_dir / "blind_discovery_report.json").read_text(encoding="utf-8")
     )
     phot = _load_band_phot_map(work_dir / "blind_scores.npz")
     listed = [*report.get("top200_shortlist", []), *report.get("flagged_objects", [])]
+    if subqueues is not None:
+        listed = [r for r in listed if str(r.get("lane", "")) in subqueues]
+    hst_map = _load_hst_map(hst_sidecar, [str(r["sample_id"]) for r in listed])
     return pd.DataFrame([
-        _row_entry(n, r, report=report, phot=phot) for n, r in enumerate(listed)
+        _row_entry(n, r, report=report, phot=phot, hst_map=hst_map)
+        for n, r in enumerate(listed)
     ])
 
 
@@ -539,6 +643,18 @@ def _parse_view_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--redshifts", type=Path, help="CSV with ra, dec, and z_phot")
     p.add_argument("--triage", type=Path, help="CSV or JSON from discovery_triage.py")
+    p.add_argument(
+        "--subqueue",
+        type=str,
+        default=None,
+        help="Comma-separated sub-queue lane(s) to render (e.g. Q6_unimagined_ood)",
+    )
+    p.add_argument(
+        "--hst-sidecar",
+        type=Path,
+        default=None,
+        help="Optional HST sidecar .npz to include scaled optical points on SED plots",
+    )
     return p.parse_args(argv)
 
 
@@ -548,7 +664,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.out.exists() and any(a.out.iterdir()) and not (a.out / "view.yaml").exists():
         msg = f"{a.out} is non-empty and is not an existing Tier B view folder."
         raise SystemExit(msg)
-    t = _listing(a.work_dir)
+    subqueues = (
+        {s.strip() for s in a.subqueue.split(",") if s.strip()} if a.subqueue else None
+    )
+    t = _listing(a.work_dir, subqueues=subqueues, hst_sidecar=a.hst_sidecar)
     if t.empty:
         msg = f"No shortlist or flagged objects found in {a.work_dir}."
         raise SystemExit(msg)

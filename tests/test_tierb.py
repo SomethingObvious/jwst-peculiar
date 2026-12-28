@@ -5269,6 +5269,7 @@ def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
         hst_flux=wd_sed[:3][None, :].astype(np.float32),
         hst_err=np.full((1, 3), 0.25, dtype=np.float32),
         has_hst=np.array([True]),
+        unit_pix_arcsec=np.float32(hst_mod.JWST_REF_PIX_ARCSEC),
     )
     loaded = hst_mod.load_hst_sidecar(side_p, ["s0", "s1"])
     assert loaded[2].tolist() == [True, False]
@@ -5560,6 +5561,20 @@ def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
         assert np.all(np.isfinite(inj_f))
         assert np.all(inj_w >= 0.0)
 
+    assert len(vg_mod.V7_EXTENDED_ASTRO_CLASSES) == 13
+    for cls in ("quad_lens", "curved_giant_arc", "dual_offset_agn"):
+        inj_f, _ = vg_mod.inject_v7_object(
+            base_f,
+            base_w,
+            lam_um=lam,
+            pix_arcsec=pix,
+            cls_name=cls,
+            target_snr=20.0,
+            rng=rng,
+            add_shot_noise=True,
+        )
+        assert np.all(np.isfinite(inj_f))
+
     dev_i, fin_i = vg_mod.split_dev_final_hosts([f"f0_{i}" for i in range(40)])
     assert set(dev_i).isdisjoint(fin_i)
     assert len(dev_i) + len(fin_i) == 40
@@ -5573,3 +5588,173 @@ def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
     )
     assert m.recall_1pct == pytest.approx(0.5, abs=0.05)
     assert m.ci_lo <= m.recall_1pct <= m.ci_hi
+
+
+def _write_synthetic_hst_pair(
+    tmp_path: Path, *, ra0: float, dec0: float, total_flux_njy: float
+) -> tuple[Path, Path]:
+    from astropy.io import fits
+
+    n_pix, pix_as = 96, 0.04
+    pix_deg = pix_as / 3600.0
+    hdr = fits.Header({
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": n_pix / 2.0 + 0.5,
+        "CRPIX2": n_pix / 2.0 + 0.5,
+        "CRVAL1": ra0,
+        "CRVAL2": dec0,
+        "CD1_1": -pix_deg,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": pix_deg,
+        "BUNIT": "MJy/sr",
+    })
+    gy, gx = np.mgrid[:n_pix, :n_pix] - (n_pix - 1) / 2.0
+    sig_px = (0.105 / 2.354820045) / pix_as
+    psf = np.exp(-0.5 * (gx**2 + gy**2) / (sig_px**2))
+    psf /= float(np.sum(psf))
+    # Convert total point-source flux (nJy) to MJy/sr on 0.04"/px grid.
+    njy_per_mjy_sr = harmonize_mod.MJY_SR_TO_NJY_ARCSEC2 * (pix_as**2)
+    sci = (
+        (total_flux_njy / njy_per_mjy_sr) * psf
+        + np.random.default_rng(123).normal(0.0, 1e-4, psf.shape)
+    ).astype(np.float32)
+    sci_p, wht_p = tmp_path / "hst_f814w_sci.fits", tmp_path / "hst_f814w_wht.fits"
+    fits.PrimaryHDU(sci, header=hdr).writeto(sci_p)
+    fits.PrimaryHDU(np.full_like(sci, 1e8), header=hdr).writeto(wht_p)
+    return sci_p, wht_p
+
+
+def _jwst_f090w_point_flux(total_flux_njy: float) -> float:
+    jw_g = np.mgrid[:64, :64] - 31.5
+    fwhm = harmonize_mod.effective_mosaic_fwhm_arcsec(
+        harmonize_mod.BAND_REGISTRY["f090w"], 0.03
+    )
+    sig = (fwhm / 2.354820045) / 0.03
+    psf = np.exp(-0.5 * (jw_g[0] ** 2 + jw_g[1] ** 2) / (sig**2))
+    jw_njy = (total_flux_njy * (psf / float(np.sum(psf)))).astype(np.float32)
+    f090_idx = next(i for i, b in enumerate(stage_e34.SED_BANDS) if b.name == "f090w")
+    samp = {
+        "flux": torch.from_numpy(jw_njy[None, :, :]),
+        "wht": torch.full((1, 64, 64), 1e4, dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "band_slot": torch.tensor(
+            [harvest_mod.BAND_SLOT_MAP["f090w"]], dtype=torch.long
+        ),
+        "m_opt": torch.from_numpy(
+            harmonize_mod.band_optical_meta(
+                "f090w", pix_arcsec=0.03, sigma_med=0.01, is_wide=False
+            )[None, :]
+        ),
+        "src_pix_arcsec": torch.tensor([0.03], dtype=torch.float32),
+    }
+    return float(vars(stage_e34)["_band_photometry"](samp)[f090_idx, 0])
+
+
+def test_v7_hst_sidecar_unit_parity_end_to_end(tmp_path: Path) -> None:
+    """Verify HST sidecar extract/load matches JWST band_phot within [0.95, 1.05]."""
+    from jwst_peculiar.tierb import hst_sidecar as hst_mod
+
+    ra0, dec0, total_flux_njy = 150.0, 2.0, 5000.0
+    side_p = hst_mod.extract_hst_sidecar(
+        ["obj_0"],
+        np.array([ra0], dtype=np.float64),
+        np.array([dec0], dtype=np.float64),
+        band_files={
+            "f814w": _write_synthetic_hst_pair(
+                tmp_path, ra0=ra0, dec0=dec0, total_flux_njy=total_flux_njy
+            )
+        },
+        out_path=tmp_path / "hst_parity.npz",
+    )
+    h_flx, _, h_ok = hst_mod.load_hst_sidecar(side_p, ["obj_0"])
+    assert bool(h_ok[0]) is True
+    ratio = float(h_flx[0, 2]) / _jwst_f090w_point_flux(total_flux_njy)
+    assert 0.95 <= ratio <= 1.05
+
+
+def test_v7_veto_prior_shift_json_and_miri_bypass(tmp_path: Path) -> None:
+    """Verify single prior-shift calibration, JSON veto round-trip, and MIRI bypass."""
+    rng = np.random.default_rng(77)
+    x = rng.normal(size=(400, 4))
+    veto = manifold_mod.PhysicalArtifactVeto(c_reg=1.0).fit(
+        x, rng.random(400) < 0.15, pi_tail=0.10
+    )
+    assert 0.06 <= float(np.mean(veto.predict_proba(x))) <= 0.15
+    reloaded = manifold_mod.PhysicalArtifactVeto.load(veto.save(tmp_path / "veto.json"))
+    assert np.allclose(veto.predict_proba(x), reloaded.predict_proba(x), atol=1e-12)
+
+    ref_a = _blind_archive(48, seed=21)
+    bl_a = _blind_archive(24, seed=22)
+    bp = np.full((24, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp[0, -1, :] = [50.0, 5.0]
+    bl_a = replace(
+        bl_a, ra_deg=bl_a.ra_deg + 40.0, band_phot=bp, spike=np.zeros(24, np.float32)
+    )
+    always = manifold_mod.PhysicalArtifactVeto(tau_quar=0.01)
+    always.x_med, always.x_scale = np.zeros(14), np.ones(14)
+    always.coef, always.intercept, always.prior_shift = np.zeros(14), 2.0, 0.0
+    stage_e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=stage_e34.Engine4V7Options(work_dir=tmp_path / "mb", veto_model=always),
+    )
+    with np.load(tmp_path / "mb" / "blind_scores.npz", allow_pickle=False) as z:
+        assert bool(z["quarantine"][0]) is False
+        assert bool(z["quarantine"][1]) is True
+        assert {"miri_tension", "lobo_ood", "opt_tension"} <= set(z.files)
+
+
+def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
+    """Verify Q6-first sub-queues, Q4 redistribution, and spec-over-phot triage."""
+    from jwst_peculiar.tierb import discovery_triage as tri_mod
+    from jwst_peculiar.tierb import view_run as vr_mod
+    from jwst_peculiar.triage import build_phenomenon_subqueues
+
+    rng = np.random.default_rng(79)
+    n_q = 60
+    q_df = build_phenomenon_subqueues(
+        {
+            "Q6_unimagined_ood": np.linspace(1.0, 10.0, n_q),
+            "Q1_lens_arc": np.linspace(10.0, 1.0, n_q),
+            "Q2_transient_point": rng.uniform(0.0, 5.0, n_q),
+            "Q3_lrd_highz": rng.uniform(0.0, 5.0, n_q),
+            "Q4_miri_obscured": np.full(n_q, -np.inf),
+            "Q5_compact_wdbd": rng.uniform(0.0, 5.0, n_q),
+        },
+        rng.normal(size=(n_q, 8)),
+        total=20,
+        audit_scores=np.linspace(0.0, 10.0, n_q),
+        quarantine=np.arange(n_q) < 4,
+    )
+    lanes = set(q_df["lane"].tolist())
+    assert {"Q6_unimagined_ood", "Q0_quarantined_audit"} <= lanes
+    assert "Q4_miri_obscured" not in lanes
+    assert lanes <= set(vr_mod.ENSEMBLE_LANES)
+
+    t_rows = tri_mod.triage_candidates(
+        ["src0"],
+        np.array([150.0]),
+        np.array([2.0]),
+        catalogs=[
+            tri_mod.CatalogSpec(
+                "phot_cat",
+                np.array([150.0 + 0.04 / 3600.0]),
+                np.array([2.0]),
+                ["PHOT1"],
+                radius_arcsec=0.35,
+                is_spectroscopic=False,
+            ),
+            tri_mod.CatalogSpec(
+                "dja_v46_spec",
+                np.array([150.0 + 0.25 / 3600.0]),
+                np.array([2.0]),
+                ["SPEC1"],
+                radius_arcsec=0.35,
+                is_spectroscopic=True,
+            ),
+        ],
+    )
+    assert t_rows[0]["triage_catalog"] == "dja_v46_spec"
+    assert t_rows[0]["triage_is_spec"] is True

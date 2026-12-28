@@ -148,7 +148,11 @@ def _run_key_payload(cfg: LaptopDeployConfig) -> str:
         raw = ens.read_bytes()
         spec = json.loads(raw)
         digest = hashlib.sha256(raw + str(CACHE_VERSION).encode())
-        paths = [*spec.get("backbones", []), *spec.get("unets", [])]
+        paths = [
+            *spec.get("backbones", []),
+            *spec.get("unets", []),
+            *spec.get("paired_heads", []),
+        ]
         paths += [spec[k] for k in _V2_FILE_KEYS if spec.get(k)]
         for p in paths:
             with Path(p).open("rb") as fh:

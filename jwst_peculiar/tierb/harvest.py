@@ -29,6 +29,7 @@ import zlib
 
 from astropy.io import fits
 import numpy as np
+from scipy.ndimage import label as ndi_label
 from scipy.ndimage import maximum_filter
 import torch
 
@@ -906,6 +907,82 @@ def _detect_coords_from_loaded_mosaic(
     return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
 
 
+def _peak_connected_size(snr: npt.NDArray[np.float32], y: int, x: int) -> int:
+    sub = snr[max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] >= 3.0  # noqa: PLR2004 3-sigma pixel floor.
+    lbl_arr = ndi_label(sub)[0]
+    cy, cx = min(3, y), min(3, x)
+    cid = int(lbl_arr[cy, cx])
+    return int(np.sum(lbl_arr == cid)) if cid > 0 else 0
+
+
+def _snr_map(mos: LoadedMosaic) -> npt.NDArray[np.float32]:
+    return np.where(
+        np.isfinite(mos.flux) & (mos.wht > 0.0),
+        mos.flux * np.sqrt(np.maximum(mos.wht, 0.0)),
+        0.0,
+    ).astype(np.float32)
+
+
+def _mark_secondary_band_hits(
+    keep: npt.NDArray[np.bool_],
+    coords: tuple[Floats, Floats],
+    mos_o: LoadedMosaic,
+) -> None:
+    ra, dec = coords
+    snr_o = _snr_map(mos_o)
+    h_o, w_o = snr_o.shape
+    todo = np.flatnonzero(~keep)
+    xs_o, ys_o = mos_o.wcs.all_world2pix(ra[todo], dec[todo], 0)
+    for loc, cx, cy in zip(todo.tolist(), xs_o, ys_o, strict=True):
+        ix, iy = round(float(cx)), round(float(cy))
+        if (
+            1 <= ix < w_o - 1
+            and 1 <= iy < h_o - 1
+            and float(np.max(snr_o[iy - 1 : iy + 2, ix - 1 : ix + 2])) >= 3.5  # noqa: PLR2004 3.5-sigma confirm.
+        ):
+            keep[loc] = True
+
+
+def _filter_multiband_peaks(
+    ra: Floats,
+    dec: Floats,
+    *,
+    det_mos: LoadedMosaic,
+    det_band: str,
+    band_files: dict[str, tuple[Path, Path]],
+) -> tuple[Floats, Floats]:
+    """Require >=3.5-sigma confirmation in another band or >=7-sigma 4-px extent."""
+    if len(ra) == 0 or len(band_files) < 2:  # noqa: PLR2004 Need secondary band.
+        return ra, dec
+    snr_d = _snr_map(det_mos)
+    xs_d, ys_d = det_mos.wcs.all_world2pix(ra, dec, 0)
+    h_d, w_d = snr_d.shape
+    keep = np.array(
+        [
+            0 <= (ix := round(float(cx))) < w_d
+            and 0 <= (iy := round(float(cy))) < h_d
+            and snr_d[iy, ix] >= 7.0  # noqa: PLR2004 Single-band floor.
+            and _peak_connected_size(snr_d, iy, ix) >= 4  # noqa: PLR2004 4 connected pixels.
+            for cx, cy in zip(xs_d, ys_d, strict=True)
+        ],
+        dtype=np.bool_,
+    )
+    for band, (sci_p, wht_p) in sorted(band_files.items()):
+        if band != det_band and band in BAND_REGISTRY and not bool(np.all(keep)):
+            _mark_secondary_band_hits(keep, (ra, dec), load_fits_pair(sci_p, wht_p))
+    return ra[keep], dec[keep]
+
+
+def _subsample_coords(
+    ra: Floats, dec: Floats, *, max_sources: int, seed: int
+) -> tuple[Floats, Floats]:
+    if max_sources > 0 and len(ra) > max_sources:
+        rng = np.random.default_rng(seed)
+        pick = np.sort(rng.choice(len(ra), size=max_sources, replace=False))
+        return ra[pick], dec[pick]
+    return ra, dec
+
+
 def _load_local_coords(
     coords_path: Path | None,
     band_files: dict[str, tuple[Path, Path]],
@@ -928,17 +1005,33 @@ def _load_local_coords(
         ok = _apply_catalog_quality_masks(
             cols, lambda name: df[name].to_numpy(), np.isfinite(ra) & np.isfinite(dec)
         )
-        ra, dec = ra[ok], dec[ok]
-        if max_sources > 0 and len(ra) > max_sources:
-            rng = np.random.default_rng(seed)
-            pick = np.sort(rng.choice(len(ra), size=max_sources, replace=False))
-            return ra[pick], dec[pick]
-        return ra, dec
+        return _subsample_coords(ra[ok], dec[ok], max_sources=max_sources, seed=seed)
     det_band = _pick_detect_band(band_files)
-    sci_p, wht_p = band_files[det_band]
-    return _detect_coords_from_loaded_mosaic(
-        load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
+    det_mos = load_fits_pair(*band_files[det_band])
+    ra, dec = _detect_coords_from_loaded_mosaic(det_mos, max_sources=0, seed=seed)
+    ra, dec = _filter_multiband_peaks(
+        ra, dec, det_mos=det_mos, det_band=det_band, band_files=band_files
     )
+    return _subsample_coords(ra, dec, max_sources=max_sources, seed=seed)
+
+
+def _cut_checked_band(
+    field_name: str,
+    band: str,
+    pair: tuple[Path, Path],
+    *,
+    coords: tuple[Floats, Floats],
+    store: _BandSpillStore,
+) -> None:
+    mos = load_fits_pair(*pair)
+    ok_q, q_metrics = check_mosaic_band_quality(mos, coords=coords)
+    if not ok_q:
+        sys.stderr.write(
+            f"[tierb.harvest] skipping low-quality band {band} "
+            f"in {field_name}: {q_metrics}\n"
+        )
+        return
+    _cut_band_objects(band, mos, coords=coords, store=store)
 
 
 def harvest_local_mosaics_to_shards(
@@ -959,15 +1052,11 @@ def harvest_local_mosaics_to_shards(
     ) as tmp_s:
         store = _BandSpillStore(Path(tmp_s))
         try:
-            for band, (sci_p, wht_p) in sorted(band_files.items()):
-                if band not in BAND_REGISTRY:
-                    continue
-                _cut_band_objects(
-                    band,
-                    load_fits_pair(sci_p, wht_p),
-                    coords=(ra_k, dec_k),
-                    store=store,
-                )
+            for band, pair in sorted(band_files.items()):
+                if band in BAND_REGISTRY:
+                    _cut_checked_band(
+                        field_name, band, pair, coords=(ra_k, dec_k), store=store
+                    )
             return _write_spilled_shards(
                 field_name, store, coords_splits=selected, cfg=cfg
             )
@@ -1044,9 +1133,10 @@ def harvest_dja_field(
                 download_file(pair.sci_url, sci_p)
                 download_file(pair.wht_url, wht_p)
                 try:
-                    _cut_band_objects(
+                    _cut_checked_band(
+                        assets.field,
                         band,
-                        load_fits_pair(sci_p, wht_p),
+                        (sci_p, wht_p),
                         coords=(ra_k, dec_k),
                         store=store,
                     )

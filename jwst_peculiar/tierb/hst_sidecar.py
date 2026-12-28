@@ -34,6 +34,7 @@ HST_FWHM_ARCSEC = np.array([0.105, 0.105, 0.105], dtype=np.float64)
 HST_BEAM_ARCSEC = 0.18
 HST_STAMP_PX = 32
 HST_DST_PIX_ARCSEC = 0.04
+JWST_REF_PIX_ARCSEC = 0.03
 HST_MIN_BEAM_COVER = 0.90
 HST_MIN_SKY_PIX = 32
 _FWHM_TO_SIGMA = 1.0 / 2.354820045
@@ -131,6 +132,7 @@ def extract_hst_sidecar(
             hst_flux=hst_flux,
             hst_err=hst_err,
             has_hst=has_hst,
+            unit_pix_arcsec=np.float32(HST_DST_PIX_ARCSEC),
         )
     return out_path
 
@@ -138,15 +140,22 @@ def extract_hst_sidecar(
 def load_hst_sidecar(
     path: Path, sample_ids: list[str]
 ) -> tuple[Float32s, Float32s, npt.NDArray[np.bool_]]:
-    """Load an HST sidecar aligned strictly by `sample_id`."""
+    """Load an HST sidecar aligned by `sample_id` in canonical (0.03-arcsec)^2 units."""
     n = len(sample_ids)
     flx = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
     err = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
     has = np.zeros(n, dtype=np.bool_)
     with np.load(path, allow_pickle=False) as z:
         lut = {str(sid): idx for idx, sid in enumerate(z["sample_id"].tolist())}
-        src_f = np.asarray(z["hst_flux"], dtype=np.float32)
-        src_e = np.asarray(z["hst_err"], dtype=np.float32)
+        unit_pix = (
+            float(np.asarray(z["unit_pix_arcsec"]).item())
+            if "unit_pix_arcsec" in z.files
+            else HST_DST_PIX_ARCSEC
+        )
+        # Convert nJy/(unit_pix)^2 sidecar values to JWST nJy/(0.03")^2 units once.
+        scale = np.float32((JWST_REF_PIX_ARCSEC / max(unit_pix, 1e-6)) ** 2)
+        src_f = np.asarray(z["hst_flux"], dtype=np.float32) * scale
+        src_e = np.asarray(z["hst_err"], dtype=np.float32) * scale
         src_h = np.asarray(z["has_hst"], dtype=np.bool_)
     for i, sid in enumerate(sample_ids):
         j = lut.get(sid)

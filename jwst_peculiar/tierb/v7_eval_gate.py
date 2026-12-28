@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.ndimage import shift as ndi_shift
+from scipy.signal import fftconvolve
 from sklearn.metrics import roc_auc_score
 
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
@@ -64,6 +65,23 @@ V7_ASTRO_CLASSES: tuple[str, ...] = (
     "nitrogen_pop3_emitter",
     "miri_only_obscured",
 )
+V7_EXTENDED_ASTRO_CLASSES: tuple[str, ...] = (
+    *V7_ASTRO_CLASSES,
+    "quad_lens",
+    "curved_giant_arc",
+    "dual_offset_agn",
+)
+V7_LENS_FAMILY_CLASSES: tuple[str, ...] = (
+    "compact_lens_ring",
+    "quad_lens",
+    "curved_giant_arc",
+)
+V7_ISOLATED_CLASSES: frozenset[str] = frozenset({
+    "lrd_and_highz_dropout",
+    "ultracool_bd_ty",
+    "cool_white_dwarf",
+    "miri_only_obscured",
+})
 V7_CONTROL_CLASSES: tuple[str, ...] = (
     "null_ordinary",
     "artefact_cr",
@@ -220,6 +238,10 @@ _SED_BUILDERS: dict[str, Callable[[Floats, np.random.Generator], Floats]] = {
     "nuclear_sn_chromatic": lambda lam, _: np.asarray(
         (lam / 1.5) ** (-1.4), np.float64
     ),
+    "compact_lens_ring": lambda lam, _: np.asarray((lam / 1.5) ** (-1.2), np.float64),
+    "quad_lens": lambda lam, _: np.asarray((lam / 1.5) ** (-1.1), np.float64),
+    "curved_giant_arc": lambda lam, _: np.asarray((lam / 1.5) ** (-1.3), np.float64),
+    "dual_offset_agn": lambda lam, _: np.asarray((lam / 2.0) ** 0.4, np.float64),
     "lrd_and_highz_dropout": _sed_lrd,
     "ultracool_bd_ty": lambda lam, _: np.asarray(
         np.where(lam > BD_RED_UM, 2.5, 0.6)
@@ -246,6 +268,79 @@ def _class_sed_weights(
     return fn(lam_um, rng) if fn is not None else np.ones_like(lam_um, dtype=np.float64)
 
 
+def _convolve_psf(img: Floats, lam_um: float, *, pix_arcsec: float) -> Floats:
+    kern = jwst_hex_psf_kernel(lam_um, pix_arcsec=pix_arcsec)
+    conv = np.maximum(fftconvolve(img, kern, mode="same"), 0.0)
+    return np.asarray(conv / max(float(np.sum(conv)), 1e-12), dtype=np.float64)
+
+
+def _elliptical_coords(q: float, pa_rad: float) -> tuple[Floats, Floats, Floats]:
+    gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX - 1) / 2.0
+    ca, sa = math.cos(pa_rad), math.sin(pa_rad)
+    xr = gx * ca + gy * sa
+    yr = (-gx * sa + gy * ca) / max(q, 0.3)
+    return np.hypot(xr, yr), np.arctan2(yr, xr), np.hypot(gx, gy)
+
+
+def _tpl_ring(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> Floats:
+    scale = CORE_REF_PIX / max(pix_arcsec, 1e-4)
+    r_ell, _, _ = _elliptical_coords(
+        float(rng.uniform(0.65, 1.0)), float(rng.uniform(0.0, math.pi))
+    )
+    r_ring = float(rng.uniform(4.5, 11.0)) * scale
+    ring = np.exp(-0.5 * ((r_ell - r_ring) / max(0.6 * scale, 0.4)) ** 2)
+    return _convolve_psf(ring, lam_um, pix_arcsec=pix_arcsec)
+
+
+def _tpl_arc(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> Floats:
+    scale = CORE_REF_PIX / max(pix_arcsec, 1e-4)
+    r_ell, phi, _ = _elliptical_coords(
+        float(rng.uniform(0.70, 1.0)), float(rng.uniform(0.0, math.pi))
+    )
+    r_arc = float(rng.uniform(5.0, 13.0)) * scale
+    p0 = float(rng.uniform(-math.pi, math.pi))
+    dphi = np.abs(np.arctan2(np.sin(phi - p0), np.cos(phi - p0)))
+    span = float(rng.uniform(math.radians(22.5), math.radians(60.0)))
+    arc = np.exp(-0.5 * ((r_ell - r_arc) / max(0.7 * scale, 0.4)) ** 2) * np.exp(
+        -0.5 * (dphi / max(span, 0.1)) ** 4
+    )
+    return _convolve_psf(arc, lam_um, pix_arcsec=pix_arcsec)
+
+
+def _tpl_quad(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> Floats:
+    kern = jwst_hex_psf_kernel(lam_um, pix_arcsec=pix_arcsec)
+    r_e = float(rng.uniform(4.5, 10.0)) * (CORE_REF_PIX / max(pix_arcsec, 1e-4))
+    q, phi0 = float(rng.uniform(0.65, 0.95)), float(rng.uniform(0.0, 0.5 * math.pi))
+    img = np.zeros((STAMP_PX, STAMP_PX), dtype=np.float64)
+    for k in range(4):
+        ang = phi0 + k * 0.5 * math.pi + float(rng.uniform(-0.18, 0.18))
+        img += float(rng.uniform(0.5, 1.2)) * _place_kernel(
+            STAMP_PX, kern, dy=r_e * q * math.sin(ang), dx=r_e * math.cos(ang)
+        )
+    return np.asarray(img / max(float(np.sum(img)), 1e-12), dtype=np.float64)
+
+
+def _tpl_sersic_null(
+    lam_um: float, *, pix_arcsec: float, rng: np.random.Generator
+) -> Floats:
+    r_ell, _, _ = _elliptical_coords(
+        float(rng.uniform(0.50, 1.0)), float(rng.uniform(0.0, math.pi))
+    )
+    r_e = float(rng.uniform(2.5, 8.0)) * (CORE_REF_PIX / max(pix_arcsec, 1e-4))
+    n_ser = float(rng.uniform(0.8, 3.0))
+    b_n = 1.9992 * n_ser - 0.3271
+    prof = np.exp(-b_n * (np.maximum(r_ell / max(r_e, 0.5), 1e-4) ** (1.0 / n_ser)))
+    return _convolve_psf(prof, lam_um, pix_arcsec=pix_arcsec)
+
+
+_EXTENDED_BUILDERS = {
+    "compact_lens_ring": _tpl_ring,
+    "curved_giant_arc": _tpl_arc,
+    "quad_lens": _tpl_quad,
+    "null_ordinary": _tpl_sersic_null,
+}
+
+
 def _spatial_template(
     cls_name: str,
     lam_um: float,
@@ -262,11 +357,9 @@ def _spatial_template(
         img = np.zeros((STAMP_PX, STAMP_PX), dtype=np.float64)
         img[STAMP_PX // 2, :] = 1.0 / STAMP_PX
         return img
-    if cls_name == "compact_lens_ring":
-        gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX - 1) / 2.0
-        r_ring = float(rng.uniform(4.5, 11.0)) * (CORE_REF_PIX / pix_arcsec)
-        ring = np.exp(-0.5 * ((np.hypot(gx, gy) - r_ring) / 0.8) ** 2)
-        return np.asarray(ring / max(float(np.sum(ring)), 1e-12), dtype=np.float64)
+    builder = _EXTENDED_BUILDERS.get(cls_name)
+    if builder is not None:
+        return builder(lam_um, pix_arcsec=pix_arcsec, rng=rng)
     return _place_kernel(
         STAMP_PX,
         jwst_hex_psf_kernel(lam_um, pix_arcsec=pix_arcsec),
@@ -278,15 +371,16 @@ def _spatial_template(
 def _pick_injection_offset(
     cls_name: str, shift_px: float, gen: np.random.Generator
 ) -> tuple[float, float]:
-    if cls_name == "offnuclear_sn":
-        ang = float(gen.uniform(0.0, 2.0 * math.pi))
-        r_off = float(gen.uniform(4.0, 11.0))
+    if cls_name in {"offnuclear_sn", "dual_offset_agn"}:
+        lo, hi = (4.0, 11.0) if cls_name == "offnuclear_sn" else (2.5, 7.5)
+        ang, r_off = float(gen.uniform(0.0, 2.0 * math.pi)), float(gen.uniform(lo, hi))
         return r_off * math.sin(ang), r_off * math.cos(ang)
     if cls_name == "artefact_cr":
         return float(gen.integers(-6, 7)), float(gen.integers(-6, 7))
     if shift_px > 0.0:
-        return float(gen.uniform(-shift_px, shift_px)), float(
-            gen.uniform(-shift_px, shift_px)
+        return (
+            float(gen.uniform(-shift_px, shift_px)),
+            float(gen.uniform(-shift_px, shift_px)),
         )
     return 0.0, 0.0
 
@@ -302,6 +396,32 @@ def _resolve_sed(
     return _class_sed_weights(cls_name, lam_um, gen)
 
 
+def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
+    plane: Float32s,
+    ok: npt.NDArray[np.bool_],
+    wht_b: Float32s,
+    *,
+    tpl: Floats,
+    scale_snr: float,
+    use_sky: bool,
+    add_shot_noise: bool,
+    gen: np.random.Generator,
+) -> Float32s:
+    sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+    out = (
+        np.where(ok, gen.normal(0.0, sig_px, size=plane.shape), 0.0).astype(np.float32)
+        if use_sky
+        else plane
+    )
+    added = (scale_snr * sig_px / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))) * tpl
+    if add_shot_noise:
+        # Scale Poisson variance with local depth (sig_px) rather than fixed gain.
+        added = added + gen.normal(
+            0.0, np.sqrt(np.maximum(added, 0.0) * max(sig_px, 1e-4) * 0.25)
+        )
+    return (out + added.astype(np.float32)).astype(np.float32)
+
+
 def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection inputs.
     flux: Float32s,
     wht: Float32s,
@@ -312,6 +432,8 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     target_snr: float = 20.0,
     shift_px: float = 0.0,
     rng: np.random.Generator | None = None,
+    add_shot_noise: bool = False,
+    isolated_sky_host: bool = False,
 ) -> tuple[Float32s, Float32s]:
     """Inject a v7 astrophysical, null, or artefact signal into a host cutout."""
     gen = np.random.default_rng(0) if rng is None else rng
@@ -324,11 +446,10 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     dy, dx = _pick_injection_offset(cls_name, shift_px, gen)
     sed = _resolve_sed(cls_name, out_f, lam_um=lam_um, gen=gen)
     cr_band = int(gen.integers(0, len(lam_um))) if cls_name == "artefact_cr" else -1
+    use_sky = isolated_sky_host and cls_name in V7_ISOLATED_CLASSES
     for b_i in range(len(lam_um)):
-        if cr_band >= 0 and b_i != cr_band:
-            continue
         ok = out_w[b_i] > 0.0
-        if not np.any(ok):
+        if (cr_band >= 0 and b_i != cr_band) or not np.any(ok):
             continue
         pix_b = float(pix_arcsec[b_i])
         tpl = _spatial_template(
@@ -338,15 +459,16 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
             offset=(dy * CORE_REF_PIX / pix_b, dx * CORE_REF_PIX / pix_b),
             rng=gen,
         )
-        sig_px = 1.0 / math.sqrt(max(float(np.median(out_w[b_i][ok])), 1e-12))
-        amp = (
-            target_snr
-            * sig_px
-            / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))
-            * float(sed[b_i])
-            * area_scale_for_pixel(pix_b)
+        out_f[b_i] = _apply_band_injection(
+            out_f[b_i],
+            ok,
+            out_w[b_i],
+            tpl=tpl,
+            scale_snr=target_snr * float(sed[b_i]) * area_scale_for_pixel(pix_b),
+            use_sky=use_sky,
+            add_shot_noise=add_shot_noise,
+            gen=gen,
         )
-        out_f[b_i] += (amp * tpl).astype(np.float32)
     return out_f, out_w
 
 

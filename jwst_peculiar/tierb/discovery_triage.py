@@ -57,6 +57,7 @@ class CatalogSpec:
     pm_ra_mas_yr: Floats | None = None
     pm_dec_mas_yr: Floats | None = None
     ref_epoch: float = GAIA_REF_EPOCH
+    is_spectroscopic: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,13 +138,21 @@ def triage_candidates(
         len(q_tree.query_ball_point(q_xyz[i], r=iso_chord)) <= 1 for i in range(n)
     ]
     best_sep = np.full(n, np.inf, dtype=np.float64)
+    best_spec = [False] * n
     best_cat = [""] * n
     best_lbl = [""] * n
     for cat in catalogs:
         seps, idx = _match_one_catalog(q_xyz, cat, obs_epoch=obs_epoch)
         for i in range(n):
-            if seps[i] <= cat.radius_arcsec and seps[i] < best_sep[i]:
+            if seps[i] > cat.radius_arcsec:
+                continue
+            # A spectroscopic match always outranks a nearer photometric match.
+            better = (cat.is_spectroscopic and not best_spec[i]) or (
+                cat.is_spectroscopic == best_spec[i] and seps[i] < best_sep[i]
+            )
+            if better:
                 best_sep[i] = float(seps[i])
+                best_spec[i] = cat.is_spectroscopic
                 best_cat[i] = cat.name
                 best_lbl[i] = cat.labels[int(idx[i])]
     return [
@@ -159,6 +168,7 @@ def triage_candidates(
             "triage_sep_arcsec": (
                 round(float(best_sep[i]), 4) if math.isfinite(best_sep[i]) else None
             ),
+            "triage_is_spec": best_spec[i],
             "isolated_1as": isolated[i],
         }
         for i in range(n)
@@ -172,7 +182,7 @@ def write_triage_outputs(
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_p = out_dir / "triage.csv"
     json_p = out_dir / "triage.json"
-    fields: list[str] = [
+    base_fields: list[str] = [
         "sample_id",
         "ra_deg",
         "dec_deg",
@@ -180,10 +190,13 @@ def write_triage_outputs(
         "triage_catalog",
         "triage_match_id",
         "triage_sep_arcsec",
+        "triage_is_spec",
         "isolated_1as",
     ]
+    extras = [k for r in rows for k in r if k not in base_fields]
+    fields = [*base_fields, *dict.fromkeys(extras)]
     with written(csv_p) as tmp, tmp.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields)
+        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
     with written(json_p) as tmp:

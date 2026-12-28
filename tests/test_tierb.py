@@ -5517,3 +5517,54 @@ def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
     assert pm_dirty["passed"] is False
     assert "dirty_opposite_epoch_blink" in pm_dirty["reasons"]
     assert "hst_coadd_span_exceeds_3yr" in pm_dirty["reasons"]
+
+
+def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
+    """Verify 18-hex pupil FFT PSF, area scaling, dev/final split, and bootstrap CI."""
+    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
+
+    assert len(vg_mod.V7_ASTRO_CLASSES) == 10
+    assert vg_mod.area_scale_for_pixel(0.09) == pytest.approx(1.0 / 9.0, rel=1e-6)
+    fwhms = vg_mod.verify_hex_psf_fwhm_table(("f150w", "f200w", "f444w"))
+    assert fwhms["f444w"]["fwhm_got_arcsec"] > fwhms["f150w"]["fwhm_got_arcsec"]
+
+    rng = np.random.default_rng(42)
+    base_f = np.zeros((3, 64, 64), dtype=np.float32)
+    base_f[:, 30:34, 30:34] = 8.0
+    base_w = np.ones_like(base_f)
+    assert vg_mod.clean_isolated_core(
+        base_f.astype(np.float64), base_w.astype(np.float64)
+    )
+    lam = np.array([1.50, 2.77, 7.70], dtype=np.float64)
+    pix = np.array([0.03, 0.03, 0.09], dtype=np.float64)
+    for cls in (
+        "nuclear_sn_chromatic",
+        "compact_lens_ring",
+        "miri_only_obscured",
+        "null_ordinary",
+    ):
+        inj_f, inj_w = vg_mod.inject_v7_object(
+            base_f,
+            base_w,
+            lam_um=lam,
+            pix_arcsec=pix,
+            cls_name=cls,
+            target_snr=20.0,
+            rng=rng,
+        )
+        assert np.all(np.isfinite(inj_f))
+        assert np.all(inj_w >= 0.0)
+
+    dev_i, fin_i = vg_mod.split_dev_final_hosts([f"f0_{i}" for i in range(40)])
+    assert set(dev_i).isdisjoint(fin_i)
+    assert len(dev_i) + len(fin_i) == 40
+    m = vg_mod.evaluate_class_gate(
+        "compact_lens_ring",
+        np.concatenate([np.full(20, 9.0), np.full(20, 1.0)]),
+        [f"f{i % 4}" for i in range(40)],
+        pos_quarantine=np.zeros(40, dtype=np.bool_),
+        clean_bg_scores=rng.normal(0.0, 1.0, size=400),
+        n_boot=200,
+    )
+    assert m.recall_1pct == pytest.approx(0.5, abs=0.05)
+    assert m.ci_lo <= m.recall_1pct <= m.ci_hi

@@ -1,0 +1,448 @@
+"""Sibling Tier B v7 zero-leakage physical-injection and field-bootstrap eval gate.
+
+Keeps CI `eval_ceiling.py` untouched while adding 18-hex pupil FFT PSFs, WFE/drizzle
+pre-integration, 10 astro classes + null renderer controls + hard artefacts, dev/final
+host splits, clean-BG-only Recall@1%, and field-grouped bootstrap 95% CIs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
+import math
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from scipy.ndimage import gaussian_filter
+from scipy.ndimage import shift as ndi_shift
+from sklearn.metrics import roc_auc_score
+
+from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
+from jwst_peculiar.tierb.harvest import STREAM_LW_PIX, STREAM_WIDE_PIX
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    import numpy.typing as npt
+
+    Floats = npt.NDArray[np.float64]
+    Float32s = npt.NDArray[np.float32]
+
+PUPIL_N = 512
+PUPIL_U_SPAN_M = 26.0
+HEX_PITCH_M = 1.32
+HEX_FLAT_RADIUS_M = 0.655
+STRUT_HALF_WIDTH_M = 0.055
+WFE_DRIZZLE_SIGMA_ARCSEC = 0.015
+CORE_REF_PIX = STREAM_LW_PIX
+STAMP_PX = 64
+CLEAN_CORE_MIN_SNR = 5.0
+CLEAN_CORE_MASK_PX = 2.5
+CLEAN_CORE_SNR_PX = 6.0
+SHIFT_EPS_PX = 1e-6
+ARCSEC_PER_RAD = 206264.80624709636
+LYA_REST_UM = 0.1216
+BALMER_REST_UM = 0.3645
+BD_RED_UM = 3.2
+WD_OPT_UM = 0.9
+EELG_LO_UM = 2.4
+EELG_HI_UM = 4.5
+POP3_LO_UM = 1.3
+POP3_HI_UM = 2.3
+MIRI_MIN_UM = 5.0
+
+V7_ASTRO_CLASSES: tuple[str, ...] = (
+    "nuclear_sn_chromatic",
+    "nuclear_sn_host_color",
+    "offnuclear_sn",
+    "compact_lens_ring",
+    "lrd_and_highz_dropout",
+    "ultracool_bd_ty",
+    "cool_white_dwarf",
+    "extreme_eelg",
+    "nitrogen_pop3_emitter",
+    "miri_only_obscured",
+)
+V7_CONTROL_CLASSES: tuple[str, ...] = (
+    "null_ordinary",
+    "artefact_cr",
+    "artefact_spike",
+    "artefact_edge",
+)
+
+
+@dataclass(frozen=True)
+class GateMetric:
+    """Store point estimate and field-grouped 95% bootstrap CI for one class."""
+
+    class_name: str
+    n_pos: int
+    recall_1pct: float
+    ci_lo: float
+    ci_hi: float
+    auroc: float
+    quarantine_rate: float
+
+
+def _hex_centers_m() -> list[tuple[float, float]]:
+    """Return the 18 JWST primary-mirror hexagonal segment centres in metres."""
+    centers: list[tuple[float, float]] = []
+    for q in range(-2, 3):
+        for r in range(-2, 3):
+            if abs(q + r) <= 2 and not (q == 0 and r == 0):  # noqa: PLR2004 2 hex rings.
+                x = HEX_PITCH_M * (q + 0.5 * r)
+                y = HEX_PITCH_M * (math.sqrt(3.0) / 2.0 * r)
+                centers.append((x, y))
+    return centers
+
+
+@lru_cache(maxsize=1)
+def _jwst_pupil_mask() -> Floats:
+    """Build the 512x512 18-hex JWST primary pupil aperture across 26.0 metres."""
+    coords = (np.arange(PUPIL_N, dtype=np.float64) - PUPIL_N / 2.0) * (
+        PUPIL_U_SPAN_M / PUPIL_N
+    )
+    xx, yy = np.meshgrid(coords, coords)
+    pupil = np.zeros((PUPIL_N, PUPIL_N), dtype=np.bool_)
+    r_flat = HEX_FLAT_RADIUS_M
+    for cx, cy in _hex_centers_m():
+        dx = np.abs(xx - cx)
+        dy = np.abs(yy - cy)
+        pupil |= (dx <= r_flat) & (0.5 * dx + (math.sqrt(3.0) / 2.0) * dy <= r_flat)
+    # Three secondary-mirror support struts cast 6 diffraction spikes.
+    for deg in (90.0, 210.0, 330.0):
+        ang = math.radians(deg)
+        along = xx * math.cos(ang) + yy * math.sin(ang)
+        perp = np.abs(-xx * math.sin(ang) + yy * math.cos(ang))
+        pupil &= ~((along > 0.0) & (perp <= STRUT_HALF_WIDTH_M))
+    return pupil.astype(np.float64)
+
+
+@lru_cache(maxsize=64)
+def jwst_hex_psf_kernel(
+    lam_um: float, *, pix_arcsec: float = CORE_REF_PIX, size: int = 33
+) -> Floats:
+    """Compute a unit-sum 18-hex JWST FFT PSF with 0.015-arcsec WFE/drizzle blur."""
+    dtheta_as = (max(float(lam_um), 0.3) * 1e-6 / PUPIL_U_SPAN_M) * ARCSEC_PER_RAD
+    psf_nat = (
+        np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(_jwst_pupil_mask())))) ** 2
+    )
+    psf_nat /= max(float(np.sum(psf_nat)), 1e-30)
+
+    half = size // 2
+    g = np.arange(-half, half + 1, dtype=np.float64) * (pix_arcsec / dtheta_as)
+    gy, gx = np.meshgrid(g + PUPIL_N / 2.0, g + PUPIL_N / 2.0, indexing="ij")
+    kernel = psf_nat[
+        np.clip(np.rint(gy).astype(np.intp), 0, PUPIL_N - 1),
+        np.clip(np.rint(gx).astype(np.intp), 0, PUPIL_N - 1),
+    ].astype(np.float64)
+    wfe_px = WFE_DRIZZLE_SIGMA_ARCSEC / max(pix_arcsec, 1e-4)
+    if wfe_px > 0.0:
+        kernel = np.asarray(gaussian_filter(kernel, sigma=wfe_px), dtype=np.float64)
+    return np.asarray(kernel / max(float(np.sum(kernel)), 1e-30), dtype=np.float64)
+
+
+def psf_fwhm_arcsec(kernel: Floats, *, pix_arcsec: float = CORE_REF_PIX) -> float:
+    """Estimate circularised FWHM in arcseconds from a centred PSF kernel."""
+    n = kernel.shape[0]
+    gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    rad = np.hypot(gx, gy)
+    above = rad[kernel >= 0.5 * float(np.max(kernel))]
+    if above.size == 0:
+        return pix_arcsec
+    return float(2.0 * (float(np.max(above)) + 0.5) * pix_arcsec)
+
+
+def area_scale_for_pixel(pix_arcsec: float) -> float:
+    """Return surface-brightness pixel-area scaling `(0.03 / pix)^2`."""
+    return float((CORE_REF_PIX / max(float(pix_arcsec), 1e-4)) ** 2)
+
+
+def clean_isolated_core(flux: Floats, wht: Floats) -> bool:
+    """Check whether a host stamp has an unmasked, detected central core."""
+    if flux.ndim != 3 or flux.shape[0] == 0:  # noqa: PLR2004 (K, H, W) tensor.
+        return False
+    n = flux.shape[-1]
+    gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    rad = np.hypot(gx, gy)
+    valid = (wht > 0.0) & np.isfinite(flux)
+    if not bool(np.all(np.any(valid, axis=0)[rad <= CLEAN_CORE_MASK_PX])):
+        return False
+    snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), 0.0)
+    return float(np.max(snr[:, rad <= CLEAN_CORE_SNR_PX])) >= CLEAN_CORE_MIN_SNR
+
+
+def _place_kernel(size: int, kernel: Floats, *, dy: float, dx: float) -> Floats:
+    out = np.zeros((size, size), dtype=np.float64)
+    kh, kw = kernel.shape
+    cy, cx = size // 2 - kh // 2, size // 2 - kw // 2
+    out[cy : cy + kh, cx : cx + kw] = kernel
+    if abs(dy) > SHIFT_EPS_PX or abs(dx) > SHIFT_EPS_PX:
+        out = np.asarray(
+            ndi_shift(out, shift=(dy, dx), order=3, mode="constant"), dtype=np.float64
+        )
+    return np.maximum(out, 0.0)
+
+
+def _sed_lrd(lam_um: Floats, rng: np.random.Generator) -> Floats:
+    rest = lam_um / (1.0 + float(rng.uniform(5.5, 9.5)))
+    return np.asarray(
+        np.where(
+            rest < LYA_REST_UM,
+            0.01,
+            np.where(rest < BALMER_REST_UM, 0.3, (rest / BALMER_REST_UM) ** 2.2),
+        ),
+        dtype=np.float64,
+    )
+
+
+def _sed_eelg(lam_um: Floats, rng: np.random.Generator) -> Floats:
+    boost = 1.0 + float(rng.uniform(500.0, 2500.0)) / 400.0
+    return np.asarray(
+        np.where((lam_um > EELG_LO_UM) & (lam_um < EELG_HI_UM), boost, 0.5),
+        dtype=np.float64,
+    )
+
+
+def _sed_pop3(lam_um: Floats, rng: np.random.Generator) -> Floats:
+    boost = 1.0 + float(rng.uniform(20.0, 180.0)) / 80.0
+    return np.asarray(
+        np.where((lam_um > POP3_LO_UM) & (lam_um < POP3_HI_UM), boost, 0.6),
+        dtype=np.float64,
+    )
+
+
+_SED_BUILDERS: dict[str, Callable[[Floats, np.random.Generator], Floats]] = {
+    "nuclear_sn_chromatic": lambda lam, _: np.asarray(
+        (lam / 1.5) ** (-1.4), np.float64
+    ),
+    "lrd_and_highz_dropout": _sed_lrd,
+    "ultracool_bd_ty": lambda lam, _: np.asarray(
+        np.where(lam > BD_RED_UM, 2.5, 0.6)
+        * (1.0 - 0.75 * np.exp(-0.5 * ((lam - 1.65) / 0.25) ** 2)),
+        np.float64,
+    ),
+    "cool_white_dwarf": lambda lam, _: np.asarray(
+        np.where(lam < WD_OPT_UM, 2.2, 0.8)
+        * (1.0 - 0.65 * np.exp(-0.5 * ((lam - 2.6) / 0.8) ** 2)),
+        np.float64,
+    ),
+    "extreme_eelg": _sed_eelg,
+    "nitrogen_pop3_emitter": _sed_pop3,
+    "miri_only_obscured": lambda lam, _: np.asarray(
+        np.where(lam >= MIRI_MIN_UM, 4.0, 0.05), np.float64
+    ),
+}
+
+
+def _class_sed_weights(
+    cls_name: str, lam_um: Floats, rng: np.random.Generator
+) -> Floats:
+    fn = _SED_BUILDERS.get(cls_name)
+    return fn(lam_um, rng) if fn is not None else np.ones_like(lam_um, dtype=np.float64)
+
+
+def _spatial_template(
+    cls_name: str,
+    lam_um: float,
+    *,
+    pix_arcsec: float,
+    offset: tuple[float, float],
+    rng: np.random.Generator,
+) -> Floats:
+    if cls_name == "artefact_cr":
+        img = np.zeros((STAMP_PX, STAMP_PX), dtype=np.float64)
+        img[STAMP_PX // 2 + round(offset[0]), STAMP_PX // 2 + round(offset[1])] = 1.0
+        return img
+    if cls_name == "artefact_spike":
+        img = np.zeros((STAMP_PX, STAMP_PX), dtype=np.float64)
+        img[STAMP_PX // 2, :] = 1.0 / STAMP_PX
+        return img
+    if cls_name == "compact_lens_ring":
+        gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX - 1) / 2.0
+        r_ring = float(rng.uniform(4.5, 11.0)) * (CORE_REF_PIX / pix_arcsec)
+        ring = np.exp(-0.5 * ((np.hypot(gx, gy) - r_ring) / 0.8) ** 2)
+        return np.asarray(ring / max(float(np.sum(ring)), 1e-12), dtype=np.float64)
+    return _place_kernel(
+        STAMP_PX,
+        jwst_hex_psf_kernel(lam_um, pix_arcsec=pix_arcsec),
+        dy=offset[0],
+        dx=offset[1],
+    )
+
+
+def _pick_injection_offset(
+    cls_name: str, shift_px: float, gen: np.random.Generator
+) -> tuple[float, float]:
+    if cls_name == "offnuclear_sn":
+        ang = float(gen.uniform(0.0, 2.0 * math.pi))
+        r_off = float(gen.uniform(4.0, 11.0))
+        return r_off * math.sin(ang), r_off * math.cos(ang)
+    if cls_name == "artefact_cr":
+        return float(gen.integers(-6, 7)), float(gen.integers(-6, 7))
+    if shift_px > 0.0:
+        return float(gen.uniform(-shift_px, shift_px)), float(
+            gen.uniform(-shift_px, shift_px)
+        )
+    return 0.0, 0.0
+
+
+def _resolve_sed(
+    cls_name: str, out_f: Float32s, *, lam_um: Floats, gen: np.random.Generator
+) -> Floats:
+    if cls_name == "nuclear_sn_host_color":
+        core_f = np.maximum(np.sum(out_f[:, 29:35, 29:35], axis=(1, 2)), 1e-3)
+        return np.asarray(
+            core_f / max(float(np.median(core_f)), 1e-3), dtype=np.float64
+        )
+    return _class_sed_weights(cls_name, lam_um, gen)
+
+
+def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection inputs.
+    flux: Float32s,
+    wht: Float32s,
+    *,
+    lam_um: Floats,
+    pix_arcsec: Floats,
+    cls_name: str,
+    target_snr: float = 20.0,
+    shift_px: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[Float32s, Float32s]:
+    """Inject a v7 astrophysical, null, or artefact signal into a host cutout."""
+    gen = np.random.default_rng(0) if rng is None else rng
+    out_f = np.asarray(flux, dtype=np.float32).copy()
+    out_w = np.asarray(wht, dtype=np.float32).copy()
+    if cls_name == "artefact_edge":
+        out_w[:, :, :16] = 0.0
+        out_f[:, :, :16] = 0.0
+        return out_f, out_w
+    dy, dx = _pick_injection_offset(cls_name, shift_px, gen)
+    sed = _resolve_sed(cls_name, out_f, lam_um=lam_um, gen=gen)
+    cr_band = int(gen.integers(0, len(lam_um))) if cls_name == "artefact_cr" else -1
+    for b_i in range(len(lam_um)):
+        if cr_band >= 0 and b_i != cr_band:
+            continue
+        ok = out_w[b_i] > 0.0
+        if not np.any(ok):
+            continue
+        pix_b = float(pix_arcsec[b_i])
+        tpl = _spatial_template(
+            cls_name,
+            float(lam_um[b_i]),
+            pix_arcsec=pix_b,
+            offset=(dy * CORE_REF_PIX / pix_b, dx * CORE_REF_PIX / pix_b),
+            rng=gen,
+        )
+        sig_px = 1.0 / math.sqrt(max(float(np.median(out_w[b_i][ok])), 1e-12))
+        amp = (
+            target_snr
+            * sig_px
+            / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))
+            * float(sed[b_i])
+            * area_scale_for_pixel(pix_b)
+        )
+        out_f[b_i] += (amp * tpl).astype(np.float32)
+    return out_f, out_w
+
+
+def split_dev_final_hosts(sample_ids: Sequence[str]) -> tuple[list[int], list[int]]:
+    """Deterministically split host indices 50/50 into disjoint dev and final sets."""
+    dev_idx: list[int] = []
+    fin_idx: list[int] = []
+    for i, sid in enumerate(sample_ids):
+        bit = hashlib.sha256(str(sid).encode("utf-8")).digest()[0] & 1
+        (dev_idx if bit == 0 else fin_idx).append(i)
+    return dev_idx, fin_idx
+
+
+def clean_bg_recall_at_fpr(
+    pos_scores: Floats, clean_bg_scores: Floats, *, fpr: float = 0.01
+) -> float:
+    """Return recall at `fpr` calibrated strictly on clean background rows alone."""
+    bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
+    pos = pos_scores[np.isfinite(pos_scores)]
+    if len(bg) == 0 or len(pos) == 0:
+        return 0.0
+    thr = float(np.quantile(bg, 1.0 - fpr))
+    return float(np.mean(pos >= thr))
+
+
+def field_bootstrap_ci(  # noqa: PLR0913 Explicit scores, groups, and bootstrap knobs.
+    pos_scores: Floats,
+    pos_fields: Sequence[str],
+    clean_bg_scores: Floats,
+    *,
+    fpr: float = 0.01,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """Compute field-grouped cluster bootstrap (point, 2.5%, 97.5%) Recall@FPR."""
+    point = clean_bg_recall_at_fpr(pos_scores, clean_bg_scores, fpr=fpr)
+    if len(pos_scores) == 0 or len(clean_bg_scores) == 0:
+        return point, point, point
+    f_arr = np.array(pos_fields)
+    by_f = [np.flatnonzero(f_arr == u) for u in sorted(set(pos_fields))]
+    thr = float(np.quantile(clean_bg_scores[np.isfinite(clean_bg_scores)], 1.0 - fpr))
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        pick = rng.integers(0, len(by_f), size=len(by_f))
+        idx = np.concatenate([by_f[int(p)] for p in pick])
+        draws[b] = float(np.mean(pos_scores[idx] >= thr))
+    lo, hi = (float(v) for v in np.percentile(draws, [2.5, 97.5]).tolist())
+    return point, lo, hi
+
+
+def evaluate_class_gate(  # noqa: PLR0913 Explicit evaluation arrays and class metadata.
+    class_name: str,
+    pos_scores: Floats,
+    pos_fields: Sequence[str],
+    *,
+    pos_quarantine: npt.NDArray[np.bool_],
+    clean_bg_scores: Floats,
+    fpr: float = 0.01,
+    n_boot: int = 500,
+) -> GateMetric:
+    """Evaluate one v7 injection class against clean-background scores."""
+    eff_pos = np.where(pos_quarantine, -np.inf, pos_scores)
+    rec, lo, hi = field_bootstrap_ci(
+        eff_pos, pos_fields, clean_bg_scores, fpr=fpr, n_boot=n_boot
+    )
+    y_true = np.concatenate([
+        np.ones(len(eff_pos), dtype=np.int8),
+        np.zeros(len(clean_bg_scores), dtype=np.int8),
+    ])
+    y_score = np.concatenate([
+        np.nan_to_num(eff_pos, nan=-1e9, neginf=-1e9),
+        np.nan_to_num(clean_bg_scores, nan=-1e9, neginf=-1e9),
+    ])
+    auroc = float(roc_auc_score(y_true, y_score)) if len(eff_pos) > 0 else 0.5
+    return GateMetric(
+        class_name=class_name,
+        n_pos=len(eff_pos),
+        recall_1pct=rec,
+        ci_lo=lo,
+        ci_hi=hi,
+        auroc=auroc,
+        quarantine_rate=float(np.mean(pos_quarantine)) if len(pos_quarantine) else 0.0,
+    )
+
+
+def verify_hex_psf_fwhm_table(
+    bands: Sequence[str] = ("f115w", "f200w", "f444w"),
+) -> dict[str, Any]:
+    """Check 18-hex FFT PSF FWHMs against `BAND_REGISTRY` within tolerance."""
+    out: dict[str, Any] = {}
+    for b in bands:
+        spec = BAND_REGISTRY[b]
+        pix = STREAM_WIDE_PIX if spec.is_miri else CORE_REF_PIX
+        kern = jwst_hex_psf_kernel(spec.lam_um, pix_arcsec=pix)
+        got = psf_fwhm_arcsec(kern, pix_arcsec=pix)
+        out[b] = {
+            "fwhm_got_arcsec": round(got, 4),
+            "fwhm_ref_arcsec": round(spec.fwhm_nom_arcsec, 4),
+            "ratio": round(got / max(spec.fwhm_nom_arcsec, 1e-4), 3),
+        }
+    return out

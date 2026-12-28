@@ -14,7 +14,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.ndimage import shift as ndi_shift
 from sklearn.metrics import roc_auc_score
 
@@ -133,10 +133,9 @@ def jwst_hex_psf_kernel(
     half = size // 2
     g = np.arange(-half, half + 1, dtype=np.float64) * (pix_arcsec / dtheta_as)
     gy, gx = np.meshgrid(g + PUPIL_N / 2.0, g + PUPIL_N / 2.0, indexing="ij")
-    kernel = psf_nat[
-        np.clip(np.rint(gy).astype(np.intp), 0, PUPIL_N - 1),
-        np.clip(np.rint(gx).astype(np.intp), 0, PUPIL_N - 1),
-    ].astype(np.float64)
+    kernel = np.asarray(
+        map_coordinates(psf_nat, [gy, gx], order=1, mode="constant"), dtype=np.float64
+    )
     wfe_px = WFE_DRIZZLE_SIGMA_ARCSEC / max(pix_arcsec, 1e-4)
     if wfe_px > 0.0:
         kernel = np.asarray(gaussian_filter(kernel, sigma=wfe_px), dtype=np.float64)
@@ -145,13 +144,17 @@ def jwst_hex_psf_kernel(
 
 def psf_fwhm_arcsec(kernel: Floats, *, pix_arcsec: float = CORE_REF_PIX) -> float:
     """Estimate circularised FWHM in arcseconds from a centred PSF kernel."""
-    n = kernel.shape[0]
-    gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
-    rad = np.hypot(gx, gy)
-    above = rad[kernel >= 0.5 * float(np.max(kernel))]
-    if above.size == 0:
+    c = kernel.shape[0] // 2
+    prof = 0.25 * (kernel[c, c:] + kernel[c, c::-1] + kernel[c:, c] + kernel[c::-1, c])
+    half = 0.5 * float(prof[0])
+    below = np.flatnonzero(prof < half)
+    if below.size == 0:
+        return float(kernel.shape[0] * pix_arcsec)
+    i = int(below[0])
+    if i == 0:
         return pix_arcsec
-    return float(2.0 * (float(np.max(above)) + 0.5) * pix_arcsec)
+    frac = (float(prof[i - 1]) - half) / max(float(prof[i - 1] - prof[i]), 1e-12)
+    return float(2.0 * ((i - 1) + frac) * pix_arcsec)
 
 
 def area_scale_for_pixel(pix_arcsec: float) -> float:

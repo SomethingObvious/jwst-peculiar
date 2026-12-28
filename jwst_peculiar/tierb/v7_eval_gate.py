@@ -418,7 +418,8 @@ def evaluate_class_gate(  # noqa: PLR0913 Explicit evaluation arrays and class m
         np.nan_to_num(eff_pos, nan=-1e9, neginf=-1e9),
         np.nan_to_num(clean_bg_scores, nan=-1e9, neginf=-1e9),
     ])
-    auroc = float(roc_auc_score(y_true, y_score)) if len(eff_pos) > 0 else 0.5
+    raw_auc: Any = roc_auc_score(y_true, y_score) if len(eff_pos) > 0 else 0.5
+    auroc = float(raw_auc)
     return GateMetric(
         class_name=class_name,
         n_pos=len(eff_pos),

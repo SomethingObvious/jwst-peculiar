@@ -1982,7 +1982,7 @@ def test_shards_load_in_njy_and_reject_mjy_models() -> None:
 
 def test_unusable_bunit_is_stored_in_mjy_sr(tmp_path: Path) -> None:
     sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
-    load = vars(harvest_mod)["_load_fits_pair"]
+    load = harvest_mod.load_fits_pair
     fits.setval(sci, "BUNIT", value="10*nJy")
     want = load(sci, wht).flux
     # Non-empty unrecognised BUNIT fails closed instead of assuming 10 nJy/px.
@@ -1991,7 +1991,8 @@ def test_unusable_bunit_is_stored_in_mjy_sr(tmp_path: Path) -> None:
         load(sci, wht)
     # Missing BUNIT keeps the DJA 10 nJy/px fallback with a warning.
     with fits.open(sci, mode="update") as hdul:
-        hdul[0].header.pop("BUNIT", None)
+        h_any: Any = hdul
+        h_any[0].header.pop("BUNIT", None)
     with pytest.warns(UserWarning, match="unusable BUNIT"):
         assert np.allclose(load(sci, wht).flux, want, rtol=1e-4)
 
@@ -3509,7 +3510,7 @@ def test_wave_m15_minerva_local_harvest_and_bunit(tmp_path: Path) -> None:
         h_any: Any = hdul
         h_any[0].header.pop("BUNIT", None)
     with pytest.warns(UserWarning, match="unusable BUNIT"):
-        vars(harvest_mod)["_load_fits_pair"](nob_s, nob_w)
+        harvest_mod.load_fits_pair(nob_s, nob_w)
 
 
 def test_wave_m15_upfront_backbone_guard_and_fp32_head(tmp_path: Path) -> None:
@@ -5063,7 +5064,8 @@ def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
 
     sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
     with fits.open(sci, mode="update") as hdul:
-        h = hdul[0].header
+        h_any: Any = hdul
+        h = h_any[0].header
         h["BUNIT"] = "ELECTRONS/S"
         # COSMOS-Web ACS F814W photflam/photplam give 151.492 nJy per (e-/s).
         h["PHOTFLAM"] = 7.02741e-20
@@ -5079,7 +5081,7 @@ def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
     )
     assert locked.tolist() == [True, True, True, False]
 
-    mos_ok = vars(harvest_mod)["_load_fits_pair"](sci, wht)
+    mos_ok = harvest_mod.load_fits_pair(sci, wht)
     assert harvest_mod.check_mosaic_band_quality(mos_ok)[0] is True
     stripe = (np.arange(mos_ok.flux.shape[0]) % 2 * 2 - 1)[:, None].astype(np.float32)
     striped = replace(

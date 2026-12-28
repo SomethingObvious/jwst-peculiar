@@ -1848,7 +1848,7 @@ def _extract_shard(  # noqa: PLR0913 Explicit extraction options.
         return _empty_archive(models[0].cfg.embed_dim)
     dev = next(models[0].parameters()).device
     samples = [r[3] for r in rows]
-    phys = (
+    phys: dict[str, Any] = (
         {
             "sample_ids": phys_part.sample_ids,
             "field_names": phys_part.field_names,
@@ -3202,7 +3202,9 @@ def _miri_pair_colour(
     return np.where(seen, np.log(safe_num / safe_den), np.nan)
 
 
-def _miri_colour(arch: ExtractedArchive, *, allow_f444w_limit: bool = False) -> Floats:
+def _miri_colour(  # pyright: ignore[reportUnusedFunction]
+    arch: ExtractedArchive, *, allow_f444w_limit: bool = False
+) -> Floats:
     """Return ln(F770W / F444W) in a 0.36-arcsec beam."""
     return _miri_pair_colour(arch, -2, -1, allow_f444w_limit=allow_f444w_limit)
 

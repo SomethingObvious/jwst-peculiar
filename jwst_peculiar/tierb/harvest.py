@@ -156,7 +156,9 @@ class HarvestConfig:
 
 
 @dataclass(frozen=True)
-class _LoadedMosaic:
+class LoadedMosaic:
+    """Calibrated FITS mosaic flux, inverse-variance weight, WCS, and scale."""
+
     flux: npt.NDArray[np.float32]
     wht: npt.NDArray[np.float32]
     wcs: Any
@@ -405,7 +407,7 @@ def _median_bright_peak_snr(
 
 
 def check_mosaic_band_quality(
-    mos: _LoadedMosaic,
+    mos: LoadedMosaic,
     coords: tuple[Floats, Floats] | None = None,
 ) -> tuple[bool, dict[str, float]]:
     """Flag dead-flux or strongly striped mosaics before shard harvesting."""
@@ -455,7 +457,8 @@ def _resolve_bunit_scale(sci_path: Path, hdr: Any, pix_arcsec: float) -> float: 
     return scale
 
 
-def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
+def load_fits_pair(sci_path: Path, wht_path: Path) -> LoadedMosaic:
+    """Load and sky-calibrate a FITS science and weight or RMS mosaic pair."""
     if sci_path == wht_path:
         raw_f, raw_w, hdr = _read_i2d_sci_wht(sci_path)
     else:
@@ -470,12 +473,12 @@ def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
     raw_w /= np.float32(scale**2)
     w_cal, _, _ = calibrate_sky_noise(raw_f, raw_w, inplace=True)
     del raw_w
-    return _LoadedMosaic(flux=raw_f, wht=w_cal, wcs=wcs, pix_arcsec=pix_arcsec)
+    return LoadedMosaic(flux=raw_f, wht=w_cal, wcs=wcs, pix_arcsec=pix_arcsec)
 
 
 def _cut_single_stream(
     band: str,
-    mos: _LoadedMosaic,
+    mos: LoadedMosaic,
     *,
     center: tuple[float, float],
     stream_spec: tuple[int, float, bool],
@@ -507,7 +510,7 @@ def _cut_single_stream(
 
 def _cut_one_object(
     band: str,
-    mos: _LoadedMosaic,
+    mos: LoadedMosaic,
     *,
     center: tuple[float, float],
     specs: list[tuple[int, float, bool]],
@@ -593,7 +596,7 @@ class _BandSpillStore:
 
 def _cut_band_objects(
     band: str,
-    mos: _LoadedMosaic,
+    mos: LoadedMosaic,
     *,
     coords: tuple[Floats, Floats],
     store: _BandSpillStore,
@@ -885,7 +888,7 @@ def discover_local_band_pairs(
 
 
 def _detect_coords_from_loaded_mosaic(
-    mos: _LoadedMosaic, *, max_sources: int, seed: int = 42
+    mos: LoadedMosaic, *, max_sources: int, seed: int = 42
 ) -> tuple[Floats, Floats]:
     snr = np.where(
         np.isfinite(mos.flux) & (mos.wht > 0.0),
@@ -934,7 +937,7 @@ def _load_local_coords(
     det_band = _pick_detect_band(band_files)
     sci_p, wht_p = band_files[det_band]
     return _detect_coords_from_loaded_mosaic(
-        _load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
+        load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
     )
 
 
@@ -961,7 +964,7 @@ def harvest_local_mosaics_to_shards(
                     continue
                 _cut_band_objects(
                     band,
-                    _load_fits_pair(sci_p, wht_p),
+                    load_fits_pair(sci_p, wht_p),
                     coords=(ra_k, dec_k),
                     store=store,
                 )
@@ -992,7 +995,7 @@ def _detect_coords_from_mosaic(
     download_file(pair.wht_url, wht_p)
     try:
         return _detect_coords_from_loaded_mosaic(
-            _load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
+            load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
         )
     finally:
         sci_p.unlink(missing_ok=True)
@@ -1043,7 +1046,7 @@ def harvest_dja_field(
                 try:
                     _cut_band_objects(
                         band,
-                        _load_fits_pair(sci_p, wht_p),
+                        load_fits_pair(sci_p, wht_p),
                         coords=(ra_k, dec_k),
                         store=store,
                     )
@@ -1170,6 +1173,15 @@ def _iter_tar_samples(
                 )
             return
         chunk_size = 32
+
+        def _unpack(entry: tuple[str, bytes, int]) -> dict[str, torch.Tensor]:
+            return _unpack_sample_payload(
+                entry[1],
+                d4_k=entry[2],
+                check_blind=True,
+                source_label=f"{entry[0]} in {tar_path.name}",
+            )
+
         while True:
             chunk = [
                 (name, raw, int(rng.integers(0, 8)))
@@ -1177,15 +1189,7 @@ def _iter_tar_samples(
             ]
             if not chunk:
                 break
-            yield from pool.map(
-                lambda entry: _unpack_sample_payload(
-                    entry[1],
-                    d4_k=entry[2],
-                    check_blind=True,
-                    source_label=f"{entry[0]} in {tar_path.name}",
-                ),
-                chunk,
-            )
+            yield from pool.map(_unpack, chunk)
     except (
         tarfile.TarError,
         EOFError,

@@ -172,7 +172,7 @@ def write_triage_outputs(
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_p = out_dir / "triage.csv"
     json_p = out_dir / "triage.json"
-    fields = (
+    fields: list[str] = [
         "sample_id",
         "ra_deg",
         "dec_deg",
@@ -181,7 +181,7 @@ def write_triage_outputs(
         "triage_match_id",
         "triage_sep_arcsec",
         "isolated_1as",
-    )
+    ]
     with written(csv_p) as tmp, tmp.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()

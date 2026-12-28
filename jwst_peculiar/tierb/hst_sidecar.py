@@ -16,7 +16,7 @@ from jwst_peculiar.tierb.harmonize import (
     ResampleSpec,
     resample_affine_area,
 )
-from jwst_peculiar.tierb.harvest import _load_fits_pair
+from jwst_peculiar.tierb.harvest import load_fits_pair
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -73,7 +73,7 @@ def _measure_band_column(
 ) -> tuple[Float32s, Float32s]:
     flx = np.full(len(ra_deg), np.nan, dtype=np.float32)
     err = np.full(len(ra_deg), np.nan, dtype=np.float32)
-    mos = _load_fits_pair(sci_wht[0], sci_wht[1])
+    mos = load_fits_pair(sci_wht[0], sci_wht[1])
     h_img, w_img = mos.flux.shape
     xs, ys = mos.wcs.all_world2pix(ra_deg, dec_deg, 0)
     njy_scale = MJY_SR_TO_NJY_ARCSEC2 * (HST_DST_PIX_ARCSEC**2)

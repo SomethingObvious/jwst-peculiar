@@ -1324,7 +1324,10 @@ class PhysicalArtifactVeto:
         xs = self._standardize(xc)
         y = np.asarray(y_art, dtype=np.int64)
         clf = LogisticRegression(
-            C=self.c_reg, max_iter=500, class_weight="balanced", random_state=42
+            C=self.c_reg,  # pyright: ignore[reportArgumentType]
+            max_iter=500,
+            class_weight="balanced",
+            random_state=42,
         ).fit(xs, y)
         self.coef = np.asarray(clf.coef_[0], dtype=np.float64)
         self.intercept = float(clf.intercept_[0])

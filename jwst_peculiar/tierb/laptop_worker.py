@@ -294,7 +294,7 @@ def _unet_chunk_gpu(
     return [torch.split(t.cpu(), sizes) for t in (host, var, mi_band)]
 
 
-def _unet_rows(
+def _unet_rows(  # pyright: ignore[reportUnusedFunction]
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     samples: list[Sample],
@@ -563,7 +563,9 @@ def _load_unet_named_shards(out: Path, n: int) -> tuple[list[str], Float32s, Flo
     return ids, np.concatenate(e3c_parts, axis=0), np.concatenate(mi_parts, axis=0)
 
 
-def _load_unet_shards(out: Path, n: int) -> tuple[list[str], npt.NDArray[np.float32]]:
+def _load_unet_shards(  # pyright: ignore[reportUnusedFunction]
+    out: Path, n: int
+) -> tuple[list[str], npt.NDArray[np.float32]]:
     ids, e3c_arr, mi_arr = _load_unet_named_shards(out, n)
     return ids, np.column_stack([e3c_arr, mi_arr]).astype(np.float32)
 

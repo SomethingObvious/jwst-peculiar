@@ -5387,3 +5387,52 @@ def test_v7_run_engine4_v7_sae_free_and_audit_lane(tmp_path: Path) -> None:
         assert "u_cohort_dist" in z.files
         assert "veto_proba" in z.files
         assert list(z["e3c_cols"]) == list(residuals_mod.E3C_COLS)
+
+
+def test_v7_laptop_worker_named_shards_and_band_budget(tmp_path: Path) -> None:
+    """Verify v7 SEED_AXES, MIN_BACKBONES=1, named shards, and <=96 band budget."""
+    assert lw_mod.SEED_AXES == [0, 1, 2]
+    assert lw_mod.MIN_BACKBONES == 1
+    assert lw_mod.MAX_INFER_BANDS == 96
+
+    u_dir = tmp_path / "unet_v7"
+    u_dir.mkdir()
+    np.savez(
+        u_dir / "00000.npz",
+        ids=np.array(["f_0", "f_1"]),
+        e3c_scores=np.arange(10, dtype=np.float32).reshape(2, 5),
+        u_unet_mi=np.array([0.25, 0.75], dtype=np.float32),
+        e3c_cols=np.array(residuals_mod.E3C_COLS),
+    )
+    ids, e3c, mi = vars(lw_mod)["_load_unet_named_shards"](u_dir, 2)
+    assert ids == ["f_0", "f_1"]
+    assert e3c.shape == (2, 5)
+    assert mi.tolist() == pytest.approx([0.25, 0.75])
+
+    samples_18 = [{"stream_id": torch.zeros(18, dtype=torch.long)} for _ in range(12)]
+    chunks = vars(lw_mod)["_band_budget_chunks"](samples_18, e3c_v7=True)
+    assert len(chunks) == 3
+    assert all((c.stop - c.start) * 18 <= lw_mod.MAX_INFER_BANDS for c in chunks)
+
+
+def test_v7_selective_bf16_and_deploy_v2_run_key(tmp_path: Path) -> None:
+    """Verify selective BF16 keeps net.head FP32 and deploy_laptop hashes v2 files."""
+    net = residuals_mod.HeteroscedasticResidualUNet(
+        residuals_mod.RESIDUAL_PRESETS["het_35m_v7"]
+    )
+    vars(lw_mod)["_cast_selective_bf16"](net)
+    assert net.head.weight.dtype == torch.float32
+    assert net.stem.weight.dtype == torch.bfloat16
+
+    ens_d = tmp_path / "run_v2"
+    ens_d.mkdir()
+    f_ref, f_bl, f_hst = (ens_d / k for k in ("r.json", "b.json", "hst.npz"))
+    f_ref.write_text("{}", encoding="utf-8")
+    f_bl.write_text("{}", encoding="utf-8")
+    f_hst.write_bytes(b"v1")
+    spec = {"ref": str(f_ref), "blind": str(f_bl), "hst_sidecar_blind": str(f_hst)}
+    (ens_d / "ensemble.json").write_text(json.dumps(spec), encoding="utf-8")
+    cfg = deploy_mod.LaptopDeployConfig(work_dir=ens_d, n_objects=4)
+    k1 = vars(deploy_mod)["_run_key_payload"](cfg)
+    f_hst.write_bytes(b"v2-updated")
+    assert vars(deploy_mod)["_run_key_payload"](cfg) != k1

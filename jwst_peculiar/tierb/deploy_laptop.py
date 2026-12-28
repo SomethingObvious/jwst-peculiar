@@ -129,6 +129,18 @@ def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     return int(res.returncode)
 
 
+_V2_FILE_KEYS = (
+    "ref",
+    "blind",
+    "veto_model",
+    "paired_head",
+    "hst_sidecar",
+    "hst_sidecar_ref",
+    "hst_sidecar_blind",
+    "holdout_null_ref",
+)
+
+
 def _run_key_payload(cfg: LaptopDeployConfig) -> str:
     key: list[Any] = [cfg.n_objects, _effective_chunk(cfg)]
     ens = cfg.work_dir / "ensemble.json"
@@ -137,7 +149,7 @@ def _run_key_payload(cfg: LaptopDeployConfig) -> str:
         spec = json.loads(raw)
         digest = hashlib.sha256(raw + str(CACHE_VERSION).encode())
         paths = [*spec.get("backbones", []), *spec.get("unets", [])]
-        paths += [spec[k] for k in ("ref", "blind") if spec.get(k)]
+        paths += [spec[k] for k in _V2_FILE_KEYS if spec.get(k)]
         for p in paths:
             with Path(p).open("rb") as fh:
                 digest.update(hashlib.file_digest(fh, "sha256").digest())

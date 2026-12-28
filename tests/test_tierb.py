@@ -4574,7 +4574,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 19
+    assert stage_e34.CACHE_VERSION == 20
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -5234,3 +5234,156 @@ def test_v7_engine1_p8_p4_two_moment_and_vjepa_dense(tmp_path: Path) -> None:
     )
     assert read_safetensors_metadata(out_p)["stem_version"] == "v7"
     load_backbone_checkpoint(m_p8, out_p, preset="tiny_v7_p8")
+
+
+def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
+    """Verify spectral LRD z=6 grid fix, WD optical gate, and HST sidecar alignment."""
+    from jwst_peculiar.tierb import hst_sidecar as hst_mod
+
+    lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44], dtype=np.float64)
+    dlam = np.array([0.20, 0.22, 0.31, 0.45, 0.67, 0.78, 1.02], dtype=np.float64)
+    lrd = np.where(
+        lam / 7.0 < 0.3645, (lam / 7.0 / 0.3645) ** (-0.3), (lam / 7.0 / 0.3645) ** 2.2
+    )
+    bf_jw = spectral_mod.analytical_sed_bayes_factors(
+        (20.0 * lrd / float(np.max(lrd)))[None, :],
+        np.full((1, len(lam)), 0.25, dtype=np.float64),
+        lam_um=lam,
+        dlam_um=dlam,
+    )
+    assert float(bf_jw["lrd"][0]) > 25.0
+    assert np.isnan(bf_jw["white_dwarf"][0])
+
+    wd_sed = 20.0 * vars(spectral_mod)["_white_dwarf_template"](
+        np.concatenate([hst_mod.HST_LAM_UM, lam]), 4000.0
+    )
+    side_p = tmp_path / "hst.npz"
+    np.savez(
+        side_p,
+        sample_id=np.array(["s0"]),
+        hst_bands=np.array(hst_mod.HST_BANDS),
+        hst_flux=wd_sed[:3][None, :].astype(np.float32),
+        hst_err=np.full((1, 3), 0.25, dtype=np.float32),
+        has_hst=np.array([True]),
+    )
+    loaded = hst_mod.load_hst_sidecar(side_p, ["s0", "s1"])
+    assert loaded[2].tolist() == [True, False]
+    merged = hst_mod.merge_hst_with_jwst_sed(
+        wd_sed[3:][None, :],
+        np.full((1, len(lam)), 0.25, dtype=np.float64),
+        jwst_lam=lam,
+        jwst_dlam=dlam,
+        hst_flux=loaded[0][:1],
+        hst_err=loaded[1][:1],
+    )
+    assert (
+        float(
+            spectral_mod.analytical_sed_bayes_factors(
+                merged[0], merged[1], lam_um=merged[2], dlam_um=merged[3]
+            )["white_dwarf"][0]
+        )
+        > 5.0
+    )
+
+
+def test_v7_paired_injection_head_roundtrip(tmp_path: Path) -> None:
+    """Verify PairedInjectionHead forward, ranking loss, and safetensors round-trip."""
+    from jwst_peculiar.tierb import paired_head as ph_mod
+
+    head = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=32, hidden_dim=16, num_heads=2)
+    )
+    tok = torch.randn(4, 10, 32)
+    val = torch.ones(4, 10, dtype=torch.bool)
+    loss = ph_mod.paired_ranking_loss(
+        head(tok + 1.0, val), head(tok, val), head(tok - 0.5, val)
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    head.eval()
+    hp = ph_mod.save_paired_head(
+        head,
+        tmp_path / "paired.safetensors",
+        backbone_sha256="abc123",
+        preset="tiny_v7_p8",
+    )
+    reloaded = ph_mod.load_paired_head(hp, expected_backbone_sha256="abc123")
+    assert torch.allclose(reloaded(tok, val), head(tok, val), atol=1e-6)
+
+
+def test_v7_manifold_ridge_oas_and_lso_veto() -> None:
+    """Verify centred Ridge, OAS Mahalanobis, and leave-survey-out veto exclusion."""
+    rng = np.random.default_rng(7)
+    u_ref = rng.normal(size=(64, manifold_mod.NUISANCE_DIM))
+    u_bl = rng.normal(size=(20, manifold_mod.NUISANCE_DIM))
+    z_ref = rng.normal(size=(64, 12)).astype(np.float32)
+    z_bl = rng.normal(size=(20, 12)).astype(np.float32)
+    z_bl[0] += 8.0
+    ridge = manifold_mod.NuisanceRidgeResidualizer().fit(z_ref, u_ref)
+    sc = (
+        manifold_mod
+        .OASMahalanobisModel(unit_norm=True)
+        .fit(ridge.transform(z_ref, u_ref))
+        .score(ridge.transform(z_bl, u_bl))
+    )
+    assert float(sc[0]) > float(np.median(sc[1:]))
+
+    x_phys = rng.normal(size=(50, 4))
+    y_art = np.arange(50) % 2 == 0
+    x_phys[y_art, 0] += 3.0
+    veto, excl = manifold_mod.PhysicalArtifactVeto().fit_leave_survey_out(
+        x_phys,
+        y_art,
+        label_sky=(np.linspace(10.0, 15.0, 50), np.zeros(50)),
+        survey_sky=(np.array([10.0]), np.array([0.0])),
+        radius_arcsec=60.0,
+        pi_tail=0.1,
+    )
+    assert excl >= 1
+    assert veto.predict_proba(x_phys).shape == (50,)
+
+
+def test_v7_photometric_lobo_scores_band_outlier() -> None:
+    """Verify PhotometricLOBOModel masks same-wavelength bands and flags outliers."""
+    rng = np.random.default_rng(9)
+    lam = np.array([1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
+    base_f = np.exp(rng.normal(2.0, 0.3, size=(60, 1))) * np.linspace(1.0, 2.0, 6)
+    err = np.full_like(base_f, 0.2)
+    q_f = base_f[:4].copy()
+    q_f[0, 3] *= 12.0
+    l_sc = (
+        manifold_mod
+        .PhotometricLOBOModel()
+        .fit(base_f, err, lam_um=lam)
+        .score(q_f, err[:4])
+    )
+    assert float(l_sc[0]) > float(np.nanmax(l_sc[1:])) + 3.0
+
+
+def test_v7_run_engine4_v7_sae_free_and_audit_lane(tmp_path: Path) -> None:
+    """Verify SAE-free run_engine4_v7 writes v7 fields, 34 phot bands, and audit."""
+    rng = np.random.default_rng(13)
+    assert len(stage_e34.PHOT_BANDS) == 34
+    ref_a = _blind_archive(64, seed=11)
+    bl_a = _blind_archive(40, seed=12)
+    bl_a = replace(
+        bl_a,
+        ra_deg=bl_a.ra_deg + 40.0,
+        e3c_scores=rng.uniform(0.0, 2.0, size=(40, 5)).astype(np.float32),
+        spike=np.where(np.arange(40) < 3, 0.9, 0.05).astype(np.float32),
+        compact_ratio=np.full(40, 0.65, dtype=np.float32),
+    )
+    rep = stage_e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=stage_e34.Engine4V7Options(
+            work_dir=tmp_path / "e4v7", band_match_ref=True
+        ),
+    )
+    assert rep["engine4_version"] == "v7"
+    assert not (tmp_path / "e4v7" / "sae_16k.pt").exists()
+    assert any(r["lane"] == "quarantined_audit" for r in rep["top200_shortlist"])
+    with np.load(tmp_path / "e4v7" / "blind_scores.npz", allow_pickle=False) as z:
+        assert "u_cohort_dist" in z.files
+        assert "veto_proba" in z.files
+        assert list(z["e3c_cols"]) == list(residuals_mod.E3C_COLS)

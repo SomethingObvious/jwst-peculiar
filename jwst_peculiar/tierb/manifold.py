@@ -13,8 +13,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.stats import hypergeom
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.model_selection import GroupKFold, KFold
 from sklearn.neural_network import MLPRegressor
 import torch
@@ -48,6 +50,14 @@ MIN_EARLY_STOP_TRAIN = 20
 MIN_SED_COVERAGE = 0.5
 DEFAULT_DEAD_STEPS = 1000
 DEFAULT_COV_CHUNK = 4096
+OAS_MIN_ALPHA = 1e-3
+OUTLIER_CHANNEL_MULT = 3.0
+RIDGE_Z_CLIP = 10.0
+SKY_CLUSTER_DEG = 1.0
+LOBO_SAME_LAM_UM = 0.01
+LOBO_MAX_REF_ROWS = 50000
+LOBO_MIN_REF_ROWS = 40
+VETO_DEFAULT_C = 0.5
 
 
 @dataclass(frozen=True)
@@ -661,19 +671,36 @@ class DeconfoundedReferenceIndex:
             all_g[np.lexsort((all_g, np.concatenate(d_parts)))[:cohort]], dtype=np.intp
         )
 
+    def _score_one_cohort_row(
+        self, pool: Ints, z_row: Float32s, *, take: int, metric: str
+    ) -> float:
+        if metric == "euclidean":
+            dists = np.linalg.norm(
+                self.z_ref[pool].astype(np.float64) - z_row.astype(np.float64)[None, :],
+                axis=1,
+            )
+            return self._loo_cohort_score_euclid(
+                pool, float(np.mean(np.partition(dists, take - 1)[:take])), take
+            )
+        dists = 1.0 - (self.z_ref[pool] @ z_row)
+        return self._loo_cohort_score(
+            pool, float(np.mean(np.partition(dists, take - 1)[:take])), take
+        )
+
     def _score_cohort_chunk(
         self,
         zq_chunk: Float32s,
         q_meta: ReferenceMetadata,
         sl: slice,
         *,
-        params: tuple[int, int],
-    ) -> Floats:
-        cohort, k = params
+        params: tuple[int, int, str],
+    ) -> tuple[Floats, Floats]:
+        cohort, k, metric = params
         xyz_q, q_fields, q_progs, uq_std, batches = self._batch_prog_neighbors(
             q_meta, cap=max(cohort // 2, 1), sl=sl
         )
         chunk_out = np.full(len(zq_chunk), np.nan, dtype=np.float64)
+        u_dist_out = np.full(len(zq_chunk), np.nan, dtype=np.float64)
         for i in range(len(zq_chunk)):
             if not self._has_cross_program_pairs(q_progs[i]):
                 continue
@@ -685,14 +712,53 @@ class DeconfoundedReferenceIndex:
             )
             if len(pool) == 0:
                 continue
-            dists = 1.0 - (self.z_ref[pool] @ zq_chunk[i])
-            take = min(k, len(dists))
-            chunk_out[i] = self._loo_cohort_score(
-                pool, float(np.mean(np.partition(dists, take - 1)[:take])), take
+            u_dist_out[i] = float(
+                np.median(np.linalg.norm(self.u_std[pool] - uq_std[i], axis=1))
             )
-        return chunk_out
+            chunk_out[i] = self._score_one_cohort_row(
+                pool, zq_chunk[i], take=min(k, len(pool)), metric=metric
+            )
+        return chunk_out, u_dist_out
 
-    def query_cohort_ood(
+    def _loo_cohort_score_euclid(self, pool: Ints, d_query: float, take: int) -> float:
+        n_pool = len(pool)
+        if n_pool < 2:  # noqa: PLR2004 Need >= 2 baseline rows for a scale.
+            return math.nan
+        zp = self.z_ref[pool].astype(np.float64)
+        sq = np.sum(zp * zp, axis=1)
+        dmat = np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2.0 * (zp @ zp.T), 0.0))
+        dmat[
+            (self.field_ids[pool][:, None] == self.field_ids[pool][None, :])
+            | (
+                (self.program_masks[pool][:, None] & self.program_masks[pool][None, :])
+                != np.uint64(0)
+            )
+            | (
+                np.linalg.norm(
+                    self.xyz_ref[pool][:, None, :] - self.xyz_ref[pool][None, :, :],
+                    axis=2,
+                )
+                <= self.cone_chord
+            )
+        ] = np.inf
+        n_valid = np.sum(np.isfinite(dmat), axis=1)
+        valid_idx = np.flatnonzero(n_valid >= take)
+        if len(valid_idx) < min(n_pool, 20):
+            return math.nan
+        sub = np.sort(dmat[valid_idx], axis=1)
+        tk = np.maximum(1, np.rint(take * n_valid[valid_idx] / n_pool).astype(np.intp))
+        base = (
+            np.cumsum(np.where(np.isfinite(sub), sub, 0.0), axis=1)[
+                np.arange(len(valid_idx)), tk - 1
+            ]
+            / tk
+        )
+        med = float(np.median(base))
+        return (d_query - med) / max(
+            1.4826 * float(np.median(np.abs(base - med))), SCALE_ZERO_TOL
+        )
+
+    def query_cohort_ood(  # noqa: PLR0913 Query options are keyword-only.
         self,
         z_query: npt.NDArray[np.floating[Any]],
         q_meta: ReferenceMetadata,
@@ -700,26 +766,34 @@ class DeconfoundedReferenceIndex:
         cohort: int = 200,
         k: int = 15,
         chunk_size: int = DEFAULT_COV_CHUNK,
-    ) -> Floats:
+        metric: str = "cosine",
+        return_u_dist: bool = False,
+    ) -> Floats | tuple[Floats, Floats]:
         """Compute LOO-calibrated cross-program, sky-excluded cohort OOD z-scores."""
         zq = np.asarray(z_query, dtype=np.float32)
         _validate_meta_len(q_meta, len(zq))
         if len(zq) == 0:
-            return np.zeros(0, dtype=np.float64)
+            empty = np.zeros(0, dtype=np.float64)
+            return (empty, empty.copy()) if return_u_dist else empty
         if len(self.z_ref) == 0:
-            return np.full(len(zq), np.nan, dtype=np.float64)
+            nans = np.full(len(zq), np.nan, dtype=np.float64)
+            return (nans, nans.copy()) if return_u_dist else nans
         zq = np.asarray(
             zq / np.maximum(np.linalg.norm(zq, axis=1, keepdims=True), ENERGY_ZERO_TOL),
             dtype=np.float32,
         )
         out = np.full(len(zq), np.nan, dtype=np.float64)
+        u_dist = np.full(len(zq), np.nan, dtype=np.float64)
         step = max(1, chunk_size)
         for start in range(0, len(zq), step):
             stop = min(start + step, len(zq))
-            out[start:stop] = self._score_cohort_chunk(
-                zq[start:stop], q_meta, slice(start, stop), params=(cohort, k)
+            out[start:stop], u_dist[start:stop] = self._score_cohort_chunk(
+                zq[start:stop],
+                q_meta,
+                slice(start, stop),
+                params=(cohort, k, metric),
             )
-        return out
+        return (out, u_dist) if return_u_dist else out
 
 
 class MidPCResidualModel:
@@ -1063,3 +1137,325 @@ def artifact_gated_disagreement(
     sd = np.asarray(s_disagree, dtype=np.float64)
     ra = np.asarray(rho_art, dtype=np.float64)
     return np.where(ra < rho_cap, sd, 0.0)
+
+
+def sky_cluster_ids(
+    ra_deg: Floats, dec_deg: Floats, *, radius_deg: float = SKY_CLUSTER_DEG
+) -> Ints:
+    """Group sky positions into connected components within `radius_deg`."""
+    if len(ra_deg) == 0:
+        return np.zeros(0, dtype=np.intp)
+    xyz = sky_xyz(ra_deg, dec_deg)
+    chord = chord_from_arcsec(radius_deg * 3600.0)
+    adj = cKDTree(xyz).sparse_distance_matrix(cKDTree(xyz), max_distance=chord)
+    _, labels = connected_components(adj, directed=False)
+    return np.asarray(labels, dtype=np.intp)
+
+
+class NuisanceRidgeResidualizer:
+    """Mean-centred, quantile-clamped Ridge residualiser with outlier channel cap."""
+
+    def __init__(self, *, alpha: float = 10.0) -> None:
+        self.alpha = alpha
+        self.u_med: Floats | None = None
+        self.u_scale: Floats | None = None
+        self.u_lo: Floats | None = None
+        self.u_hi: Floats | None = None
+        self.u_mean: Floats | None = None
+        self.z_mean: Floats | None = None
+        self.w_ridge: Floats | None = None
+        self.ch_rescale: Floats | None = None
+
+    def _std_u(self, u_obs: npt.NDArray[np.floating[Any]]) -> Floats:
+        params = (self.u_med, self.u_scale, self.u_lo, self.u_hi, self.u_mean)
+        if any(p is None for p in params):
+            msg = "NuisanceRidgeResidualizer must be fitted before _std_u()."
+            raise RuntimeError(msg)
+        u_med = cast("Floats", self.u_med)
+        u_scale = cast("Floats", self.u_scale)
+        u_lo = cast("Floats", self.u_lo)
+        u_hi = cast("Floats", self.u_hi)
+        u_mean = cast("Floats", self.u_mean)
+        uc, _ = _sanitize_covariates(u_obs, u_med)
+        us = np.clip((uc - u_med[None, :]) / u_scale[None, :], u_lo, u_hi)
+        return np.asarray(us - u_mean[None, :], dtype=np.float64)
+
+    def fit(
+        self,
+        z_ref: npt.NDArray[np.floating[Any]],
+        u_ref: npt.NDArray[np.floating[Any]],
+    ) -> NuisanceRidgeResidualizer:
+        """Fit centred, [q01, q99]-clamped nuisance Ridge and outlier channel cap."""
+        uc, self.u_med = _sanitize_covariates(u_ref)
+        mad = 1.4826 * np.median(np.abs(uc - self.u_med[None, :]), axis=0)
+        std = np.std(uc, axis=0)
+        self.u_scale = np.where(
+            mad > SCALE_ZERO_TOL, mad, np.where(std > SCALE_ZERO_TOL, std, 1.0)
+        )
+        u_raw = (uc - self.u_med[None, :]) / self.u_scale[None, :]
+        self.u_lo = np.quantile(u_raw, 0.01, axis=0)
+        self.u_hi = np.quantile(u_raw, 0.99, axis=0)
+        u_c = np.clip(u_raw, self.u_lo, self.u_hi)
+        self.u_mean = np.mean(u_c, axis=0)
+        u_cent = u_c - self.u_mean[None, :]
+        zf = np.asarray(z_ref, dtype=np.float64)
+        self.z_mean = np.mean(zf, axis=0)
+        zc = zf - self.z_mean[None, :]
+        self.w_ridge = np.linalg.solve(
+            u_cent.T @ u_cent + self.alpha * np.eye(u_cent.shape[1]), u_cent.T @ zc
+        )
+        ch_sd = np.maximum(np.std(zc - u_cent @ self.w_ridge, axis=0), SCALE_ZERO_TOL)
+        cap = OUTLIER_CHANNEL_MULT * float(np.median(ch_sd))
+        self.ch_rescale = np.where(ch_sd > cap, cap / ch_sd, 1.0)
+        return self
+
+    def transform(
+        self,
+        z: npt.NDArray[np.floating[Any]],
+        u_obs: npt.NDArray[np.floating[Any]],
+    ) -> Float32s:
+        """Return nuisance-residualised, channel-capped embeddings."""
+        if self.w_ridge is None or self.z_mean is None or self.ch_rescale is None:
+            msg = "NuisanceRidgeResidualizer must be fitted before transform()."
+            raise RuntimeError(msg)
+        u_cent = self._std_u(u_obs)
+        res = (
+            np.asarray(z, dtype=np.float64) - self.z_mean[None, :]
+        ) - u_cent @ self.w_ridge
+        return np.clip(
+            res * self.ch_rescale[None, :], -RIDGE_Z_CLIP, RIDGE_Z_CLIP
+        ).astype(np.float32)
+
+
+class OASMahalanobisModel:
+    """Score full-spectrum OAS-shrunk Mahalanobis distance with optional unit norm."""
+
+    def __init__(
+        self, *, chunk_size: int = DEFAULT_COV_CHUNK, unit_norm: bool = False
+    ) -> None:
+        self.chunk_size = chunk_size
+        self.unit_norm = unit_norm
+        self.mu: Floats | None = None
+        self.vecs: Floats | None = None
+        self.inv_lam: Floats | None = None
+        self.alpha_oas: float = OAS_MIN_ALPHA
+
+    def _prep(self, x: npt.NDArray[np.floating[Any]]) -> Floats:
+        arr = np.asarray(x, dtype=np.float64)
+        if not self.unit_norm:
+            return arr
+        norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), ENERGY_ZERO_TOL)
+        return np.asarray(arr / norms, dtype=np.float64)
+
+    def fit(self, z_ref: npt.NDArray[np.floating[Any]]) -> OASMahalanobisModel:
+        """Estimate chunked covariance and closed-form OAS shrinkage in [1e-3, 1]."""
+        xr = self._prep(z_ref)
+        n, p = xr.shape
+        self.mu = np.mean(xr, axis=0)
+        cov = np.zeros((p, p), dtype=np.float64)
+        for st in range(0, n, self.chunk_size):
+            blk = xr[st : st + self.chunk_size] - self.mu[None, :]
+            cov += blk.T @ blk
+        cov /= max(n, 1)
+        tr_s = float(np.trace(cov))
+        tr_s2 = float(np.sum(cov * cov))
+        num = (1.0 - 2.0 / p) * tr_s2 + tr_s * tr_s
+        den = (n + 1.0 - 2.0 / p) * (tr_s2 - (tr_s * tr_s) / p)
+        self.alpha_oas = float(
+            np.clip(num / max(den, ENERGY_ZERO_TOL), OAS_MIN_ALPHA, 1.0)
+        )
+        shrunk = (1.0 - self.alpha_oas) * cov + self.alpha_oas * (tr_s / p) * np.eye(p)
+        vals, self.vecs = np.linalg.eigh(shrunk)
+        self.inv_lam = 1.0 / np.maximum(vals, ENERGY_ZERO_TOL)
+        return self
+
+    def score(self, z_query: npt.NDArray[np.floating[Any]]) -> Floats:
+        """Return sqrt Mahalanobis distance / sqrt(D) for query vectors."""
+        if self.mu is None or self.vecs is None or self.inv_lam is None:
+            msg = "OASMahalanobisModel must be fitted before score()."
+            raise RuntimeError(msg)
+        zq = self._prep(z_query)
+        out = np.empty(len(zq), dtype=np.float64)
+        dim = zq.shape[1]
+        for st in range(0, len(zq), self.chunk_size):
+            ed = min(len(zq), st + self.chunk_size)
+            proj = (zq[st:ed] - self.mu[None, :]) @ self.vecs
+            out[st:ed] = np.sqrt(
+                np.maximum(np.sum((proj * proj) * self.inv_lam[None, :], axis=1), 0.0)
+                / max(dim, 1)
+            )
+        return out
+
+
+class PhysicalArtifactVeto:
+    """Quarantine-only physical L2 Logistic veto with LSO refit and prior shift."""
+
+    def __init__(self, *, c_reg: float = VETO_DEFAULT_C, tau_quar: float = 0.5) -> None:
+        self.c_reg = c_reg
+        self.tau_quar = tau_quar
+        self.x_med: Floats | None = None
+        self.x_scale: Floats | None = None
+        self.coef: Floats | None = None
+        self.intercept: float = 0.0
+        self.prior_shift: float = 0.0
+
+    def _standardize(self, x: npt.NDArray[np.floating[Any]]) -> Floats:
+        if self.x_med is None or self.x_scale is None:
+            msg = "PhysicalArtifactVeto must be fitted before _standardize()."
+            raise RuntimeError(msg)
+        xc, _ = _sanitize_covariates(x, self.x_med)
+        return np.clip((xc - self.x_med[None, :]) / self.x_scale[None, :], -10.0, 10.0)
+
+    def fit(
+        self,
+        x_phys: npt.NDArray[np.floating[Any]],
+        y_art: npt.NDArray[np.bool_],
+        *,
+        pi_tail: float | None = None,
+    ) -> PhysicalArtifactVeto:
+        """Fit physical L2 Logistic veto and optional Bayes tail-prior recalibration."""
+        xc, x_med = _sanitize_covariates(x_phys)
+        mad = 1.4826 * np.median(np.abs(xc - x_med[None, :]), axis=0)
+        std = np.std(xc, axis=0)
+        self.x_med = x_med
+        self.x_scale = np.where(
+            mad > SCALE_ZERO_TOL, mad, np.where(std > SCALE_ZERO_TOL, std, 1.0)
+        )
+        xs = self._standardize(xc)
+        y = np.asarray(y_art, dtype=np.int64)
+        clf = LogisticRegression(
+            C=self.c_reg, max_iter=500, class_weight="balanced", random_state=42
+        ).fit(xs, y)
+        self.coef = np.asarray(clf.coef_[0], dtype=np.float64)
+        self.intercept = float(clf.intercept_[0])
+        pi_lbl = float(np.clip(np.mean(y), 1e-4, 1.0 - 1e-4))
+        if pi_tail is not None:
+            pt = float(np.clip(pi_tail, 1e-4, 1.0 - 1e-4))
+            self.prior_shift = math.log(pt / (1.0 - pt)) - math.log(
+                pi_lbl / (1.0 - pi_lbl)
+            )
+        else:
+            self.prior_shift = 0.0
+        return self
+
+    def fit_leave_survey_out(  # noqa: PLR0913 Explicit sky/exclusion kwargs.
+        self,
+        x_phys: npt.NDArray[np.floating[Any]],
+        y_art: npt.NDArray[np.bool_],
+        *,
+        label_sky: tuple[Floats, Floats],
+        survey_sky: tuple[Floats, Floats],
+        radius_arcsec: float = 60.0,
+        pi_tail: float | None = None,
+    ) -> tuple[PhysicalArtifactVeto, int]:
+        """Refit excluding every label row within `radius_arcsec` of scored survey."""
+        chord = chord_from_arcsec(radius_arcsec)
+        dists, _ = cKDTree(sky_xyz(*survey_sky)).query(sky_xyz(*label_sky), k=1)
+        keep = np.asarray(dists, dtype=np.float64) > chord
+        excluded = int(np.sum(~keep))
+        self.fit(x_phys[keep], y_art[keep], pi_tail=pi_tail)
+        return self, excluded
+
+    def predict_proba(self, x_phys: npt.NDArray[np.floating[Any]]) -> Floats:
+        """Return calibrated artefact probability in [0, 1]."""
+        if self.coef is None:
+            msg = "PhysicalArtifactVeto must be fitted before predict_proba()."
+            raise RuntimeError(msg)
+        logits = (
+            self._standardize(x_phys) @ self.coef + self.intercept + self.prior_shift
+        )
+        return np.asarray(
+            1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0))), np.float64
+        )
+
+    def quarantine_mask(self, x_phys: npt.NDArray[np.floating[Any]]) -> Bools:
+        """Return quarantine-only boolean mask (never multiplies anomaly score)."""
+        return np.asarray(self.predict_proba(x_phys) >= self.tau_quar, dtype=np.bool_)
+
+
+class PhotometricLOBOModel:
+    """Predict each band from all other wavelengths via OOF Ridge with same-lam mask."""
+
+    def __init__(self, *, alpha: float = 10.0, seed: int = 42) -> None:
+        self.alpha = alpha
+        self.seed = seed
+        self._models: dict[int, tuple[Ints, Ridge, float]] = {}
+
+    def _fit_one_band(
+        self,
+        col: int,
+        flux: Floats,
+        valid: Bools,
+        *,
+        lam_um: Floats,
+        groups: Ints | None,
+    ) -> tuple[Ints, Ridge, float] | None:
+        other = np.flatnonzero(np.abs(lam_um - lam_um[col]) >= LOBO_SAME_LAM_UM)
+        rows = np.flatnonzero(
+            valid[:, col] & (np.sum(valid[:, other], axis=1) >= 2)  # noqa: PLR2004 Need >= 2 other bands.
+        )
+        if len(rows) < LOBO_MIN_REF_ROWS or len(other) == 0:
+            return None
+        if len(rows) > LOBO_MAX_REF_ROWS:
+            rng = np.random.default_rng(self.seed + col)
+            rows = np.sort(rng.choice(rows, size=LOBO_MAX_REF_ROWS, replace=False))
+        x_raw = np.where(
+            valid[rows][:, other], np.arcsinh(flux[rows][:, other] / 10.0), 0.0
+        )
+        y = np.arcsinh(flux[rows, col] / 10.0)
+        grp = None if groups is None else groups[rows]
+        n_sp = (
+            min(3, len(np.unique(grp)))
+            if grp is not None and len(np.unique(grp)) >= 2  # noqa: PLR2004 Minimum 2 groups.
+            else 3
+        )
+        splits = _make_oof_splits(
+            x_raw, y[:, None], n_splits=n_sp, seed=self.seed, groups=grp
+        )
+        oof = np.zeros_like(y)
+        for tr, va in splits:
+            oof[va] = Ridge(alpha=self.alpha).fit(x_raw[tr], y[tr]).predict(x_raw[va])
+        sig_pred = max(1.4826 * float(np.median(np.abs(y - oof))), SCALE_ZERO_TOL)
+        full = Ridge(alpha=self.alpha).fit(x_raw, y)
+        return other.astype(np.intp), full, sig_pred
+
+    def fit(
+        self,
+        flux: Floats,
+        err: Floats,
+        *,
+        lam_um: Floats,
+        groups: Ints | None = None,
+    ) -> PhotometricLOBOModel:
+        """Fit per-band OOF predictors masking all columns within 0.01 um."""
+        valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
+        self._models = {}
+        for col in range(flux.shape[1]):
+            fitted = self._fit_one_band(col, flux, valid, lam_um=lam_um, groups=groups)
+            if fitted is not None:
+                self._models[col] = fitted
+        return self
+
+    def score(self, flux: Floats, err: Floats) -> Floats:
+        """Return max absolute symmetric-denominator LOBO z-score per object."""
+        n = len(flux)
+        out = np.full(n, np.nan, dtype=np.float64)
+        if not self._models or n == 0:
+            return out
+        valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
+        best = np.full(n, -np.inf, dtype=np.float64)
+        for col, (other, reg, sig_pred) in self._models.items():
+            ok = valid[:, col] & (
+                np.sum(valid[:, other], axis=1) >= 2  # noqa: PLR2004 Need >= 2 other bands.
+            )
+            if not np.any(ok):
+                continue
+            rows = np.flatnonzero(ok)
+            x_q = np.where(
+                valid[rows][:, other], np.arcsinh(flux[rows][:, other] / 10.0), 0.0
+            )
+            y_q = np.arcsinh(flux[rows, col] / 10.0)
+            sig_obs = err[rows, col] / np.hypot(10.0, flux[rows, col])
+            z = np.abs(y_q - reg.predict(x_q)) / np.hypot(sig_obs, sig_pred)
+            best[rows] = np.maximum(best[rows], z)
+        return np.where(np.isfinite(best) & (best > -1.0), best, np.nan)

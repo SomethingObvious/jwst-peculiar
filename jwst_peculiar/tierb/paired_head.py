@@ -1,0 +1,145 @@
+"""Attention-pooled paired-injection discriminative head on frozen Engine 1 tokens."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+from safetensors.torch import load_file, save_file
+import torch
+from torch import nn
+from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
+from typing_extensions import override
+
+from jwst_peculiar.config import written
+from jwst_peculiar.tierb.backbone import read_safetensors_metadata
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+@dataclass(frozen=True)
+class PairedHeadConfig:
+    """Configure the lightweight ~2M-param frozen-token discriminative head."""
+
+    embed_dim: int = 1024
+    hidden_dim: int = 384
+    num_heads: int = 8
+    dropout: float = 0.1
+
+
+class PairedInjectionHead(nn.Module):
+    """Score frozen Engine 1 spatial and band tokens with attention pooling."""
+
+    def __init__(self, cfg: PairedHeadConfig | None = None) -> None:
+        super().__init__()
+        self.cfg = PairedHeadConfig() if cfg is None else cfg
+        h_dim = self.cfg.hidden_dim
+        self.num_heads = self.cfg.num_heads
+        self.head_dim = h_dim // self.num_heads
+        self.norm = nn.RMSNorm(self.cfg.embed_dim, eps=1e-6)
+        self.in_proj = nn.Linear(self.cfg.embed_dim, h_dim)
+        self.query = nn.Parameter(
+            torch.randn(1, self.num_heads, 2, self.head_dim) * 0.02
+        )
+        self.kv = nn.Linear(h_dim, 2 * h_dim, bias=False)
+        self.drop = nn.Dropout(self.cfg.dropout)
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * h_dim, h_dim),
+            nn.GELU(),
+            nn.Dropout(self.cfg.dropout),
+            nn.Linear(h_dim, 1),
+        )
+
+    @override
+    def forward(
+        self, tokens: torch.Tensor, pad_valid: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return scalar anomaly logit `(B,)` from frozen Engine 1 tokens."""
+        bsz, seq, _ = tokens.shape
+        h = self.drop(F.gelu(self.in_proj(self.norm(tokens.float()))))
+        k, v = self.kv(h).view(bsz, seq, 2, self.num_heads, self.head_dim).unbind(dim=2)
+        q = self.query.expand(bsz, -1, -1, -1)
+        attn_mask = None
+        if pad_valid is not None:
+            safe = pad_valid.clone()
+            safe[:, 0] |= ~pad_valid.any(dim=1)
+            attn_mask = safe[:, None, None, :]
+        pooled = F.scaled_dot_product_attention(
+            q, k.transpose(1, 2), v.transpose(1, 2), attn_mask=attn_mask
+        )
+        flat = pooled.transpose(1, 2).reshape(bsz, 2 * self.cfg.hidden_dim)
+        return cast("torch.Tensor", self.mlp(flat).squeeze(-1))
+
+
+def paired_ranking_loss(
+    s_inj: torch.Tensor,
+    s_null: torch.Tensor,
+    s_host: torch.Tensor,
+    *,
+    s_art: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute paired margin loss cancelling host and renderer shortcuts."""
+    pair_margin = F.softplus(s_null.float() - s_inj.float()).mean()
+    bce_inj = F.binary_cross_entropy_with_logits(
+        s_inj.float(), torch.ones_like(s_inj, dtype=torch.float32)
+    )
+    bce_null = F.binary_cross_entropy_with_logits(
+        s_null.float(), torch.zeros_like(s_null, dtype=torch.float32)
+    )
+    bce_host = F.binary_cross_entropy_with_logits(
+        s_host.float(), torch.zeros_like(s_host, dtype=torch.float32)
+    )
+    loss = pair_margin + bce_inj + bce_null + bce_host
+    if s_art is not None and s_art.numel() > 0:
+        loss = loss + F.binary_cross_entropy_with_logits(
+            s_art.float(), torch.zeros_like(s_art, dtype=torch.float32)
+        )
+    return loss
+
+
+def save_paired_head(
+    head: PairedInjectionHead,
+    dst: Path,
+    *,
+    backbone_sha256: str,
+    preset: str,
+    lofo_recall_1pct: float = 0.0,
+) -> Path:
+    """Save a PairedInjectionHead with backbone provenance metadata."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "embed_dim": str(head.cfg.embed_dim),
+        "hidden_dim": str(head.cfg.hidden_dim),
+        "num_heads": str(head.cfg.num_heads),
+        "backbone_sha256": backbone_sha256,
+        "preset": preset,
+        "lofo_recall_1pct": f"{lofo_recall_1pct:.4f}",
+    }
+    tensors = {
+        k: v.detach().cpu().float().contiguous() for k, v in head.state_dict().items()
+    }
+    with written(dst) as tmp:
+        save_file(tensors, str(tmp), metadata=meta)
+    return dst
+
+
+def load_paired_head(
+    path: Path, *, expected_backbone_sha256: str = ""
+) -> PairedInjectionHead:
+    """Load a PairedInjectionHead and verify backbone SHA provenance when given."""
+    meta = read_safetensors_metadata(path)
+    got_sha = meta.get("backbone_sha256", "")
+    if expected_backbone_sha256 and got_sha and got_sha != expected_backbone_sha256:
+        msg = (
+            f"{path} was trained on backbone {got_sha}, not {expected_backbone_sha256}."
+        )
+        raise ValueError(msg)
+    cfg = PairedHeadConfig(
+        embed_dim=int(meta["embed_dim"]),
+        hidden_dim=int(meta["hidden_dim"]),
+        num_heads=int(meta["num_heads"]),
+    )
+    head = PairedInjectionHead(cfg)
+    head.load_state_dict(load_file(str(path), device="cpu"), strict=True)
+    return head.eval()

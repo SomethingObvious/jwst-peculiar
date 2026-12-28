@@ -35,7 +35,6 @@ from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional a
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
-    NUM_SPATIAL_STREAM,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
@@ -45,6 +44,8 @@ from jwst_peculiar.tierb.backbone import (
 )
 from jwst_peculiar.tierb.cloud import (
     MAX_NONFINITE_STEPS,
+    WALL_STOP_EXIT_CODE,
+    AtomicCheckpointSyncer,
     bf16_autocast,
     file_sha256,
     git_sha,
@@ -77,6 +78,11 @@ from jwst_peculiar.tierb.harvest import (
     iter_tar_npz,
     unpack_sample_dict,
 )
+from jwst_peculiar.tierb.hst_sidecar import (
+    HST_BANDS,
+    load_hst_sidecar,
+    merge_hst_with_jwst_sed,
+)
 from jwst_peculiar.tierb.manifold import (
     NUISANCE_DIM,
     BatchTopKSAE,
@@ -84,18 +90,28 @@ from jwst_peculiar.tierb.manifold import (
     DeconfoundedReferenceIndex,
     MidPCResidualModel,
     NonCircularTensionMLP,
+    NuisanceRidgeResidualizer,
+    OASMahalanobisModel,
+    PhotometricLOBOModel,
+    PhysicalArtifactVeto,
     ReferenceMetadata,
     SAESteerResult,
     complete_sed_subset,
 )
 from jwst_peculiar.tierb.residuals import (
+    E3C_COLS,
+    E3C_MAX_BANDS_V7,
+    E3C_NUM_COLS,
     RESIDUAL_PRESETS,
     HeteroscedasticResidualUNet,
     LocalizationContext,
+    asinh_aleatoric_variance,
     azimuthal_host_subtract,
+    build_cross_arm_context,
     chromatic_excess,
     direct_heteroscedastic_nll,
     make_guarded_checkerboard_masks,
+    summarize_e3c_v7,
     whitened_localization_maps,
 )
 from jwst_peculiar.tierb.spectral import (
@@ -113,6 +129,9 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterator, Mapping, Sequence
 
     import numpy.typing as npt
+
+    from jwst_peculiar.tierb.backbone import BackboneConfig
+    from jwst_peculiar.tierb.residuals import ResidualUNetConfig
 
     AnyFloats = npt.NDArray[np.floating[Any]]
     Floats = npt.NDArray[np.float64]
@@ -144,12 +163,24 @@ BLIND_MIN_SEP_ARCSEC = 60.0
 BLIND_FIELD_OFFSET = 1000
 SHARD_SHUFFLE_SEED = 42
 # Raise this whenever an extracted feature changes meaning.
-CACHE_VERSION = 19
+CACHE_VERSION = 20
 FUSED_COMPONENTS = (0, 1, 2, 3, 5, 6)
+FUSED_COMPONENTS_V7 = (0, 1, 2, 3, 5)
 # The backbone and SAE axes rank injected sources near chance when used alone.
 FAMILY_WEIGHTS = np.array([1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 1.0, 1.0, 0.0])
+FAMILY_WEIGHTS_V7 = np.array([1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 1.0, 1.0])
+AUDIT_LANE_FRAC = 0.05
 MIN_STRATUM_ROWS = 32
-STRATA_SLOTS = 16
+STRATA_SLOTS = 32
+E3_BLEND_START = 1000
+E3_BLEND_END = 2000
+E3_GRID_OFFSET_MOD = 8
+E3_SHIFT_AUG_MAX_PX = 0.5
+COMPACT_INNER_PX = 3.0
+COMPACT_OUTER_PX = 6.0
+COMPACT_RATIO_MIN = 0.35
+COMPACT_RATIO_MAX_THR = 0.55
+COMPACT_RATIO_FIELD_FRAC = 0.85
 MIN_SURVIVING_REF_ROWS = 200
 MIN_SURVIVING_REF_SURVEYS = 2
 MIN_SURVIVING_SURVEY_ROWS = 20
@@ -221,20 +252,60 @@ MAD_TO_SIGMA = 1.4826
 MIN_BEAM_COVER = 0.9
 # This beam is 0.36 arcsec, which exceeds the F770W FWHM of 0.269 arcsec.
 WIDE_BEAM_PX = 4.0
+# Tier-2 MIRI beam is 0.72 arcsec (8 px at 0.09"/px), covering F1000W..F2100W.
+WIDE_BEAM_TIER2_PX = 8.0
 MIRI_MIN_SNR = 3.0
 SED_BANDS = tuple(s for s in BAND_REGISTRY.values() if not s.is_miri)
 SED_LAM_UM = np.array([s.lam_um for s in SED_BANDS])
 SED_DLAM_UM = np.array([s.dlam_um for s in SED_BANDS])
-# The last two rows are wide-stream stamps, which give a matched MIRI colour.
-PHOT_BANDS = (*SED_BANDS, BAND_REGISTRY["f444w"], BAND_REGISTRY["f770w"])
+MIRI_TIER2_NAMES: tuple[str, ...] = (
+    "f1000w",
+    "f1130w",
+    "f1280w",
+    "f1500w",
+    "f1800w",
+    "f2100w",
+)
+# Keep (f444w_036, f770w_036) in the last two columns for 26-col legacy parity.
+PHOT_BANDS = (
+    *SED_BANDS,
+    BAND_REGISTRY["f560w"],
+    BAND_REGISTRY["f444w"],
+    *(BAND_REGISTRY[name] for name in MIRI_TIER2_NAMES),
+    BAND_REGISTRY["f444w"],
+    BAND_REGISTRY["f770w"],
+)
 PHOT_LAM_UM = np.array([s.lam_um for s in PHOT_BANDS])
 PHOT_WIDE = np.arange(len(PHOT_BANDS)) >= len(SED_BANDS)
+PHOT_F560W_COL = len(SED_BANDS)
+PHOT_TIER2_REF_COL = len(SED_BANDS) + 1
+PHOT_TIER2_MIRI_COLS = tuple(
+    range(PHOT_TIER2_REF_COL + 1, PHOT_TIER2_REF_COL + 1 + len(MIRI_TIER2_NAMES))
+)
+PHOT_BEAM_PX = np.array(
+    [
+        *(MORPH_FWHM_PX for _ in SED_BANDS),
+        WIDE_BEAM_PX,
+        WIDE_BEAM_TIER2_PX,
+        *(WIDE_BEAM_TIER2_PX for _ in MIRI_TIER2_NAMES),
+        WIDE_BEAM_PX,
+        WIDE_BEAM_PX,
+    ],
+    dtype=np.float64,
+)
 # Legacy shards omit src_pix_arcsec. Fall back to DJA's 0.02" SW / 0.04" LW scales.
 DJA_SW_PIX = 0.02
 DJA_LW_PIX = 0.04
 PHOT_MOSAIC_PIX = np.where(PHOT_LAM_UM < SW_MAX_UM, DJA_SW_PIX, DJA_LW_PIX)
 # Balmer breaks are common, so that class would bury the rare ones.
-SED_RARE_KEYS = ("lrd", "brown_dwarf", "dropout_z10", "oiii", "pop3_heii")
+SED_RARE_KEYS = (
+    "lrd",
+    "brown_dwarf",
+    "white_dwarf",
+    "dropout_z10",
+    "oiii",
+    "pop3_heii",
+)
 PHOT_KNN_K = 10
 PHOT_KNN_MAX_BANK = 2000
 PHOT_KNN_MAX_CAL = 4000
@@ -288,6 +359,7 @@ class ExtractedArchive:
     achrom_morph: AnyFloats | None = None
     spike: AnyFloats | None = None
     band_phot: AnyFloats | None = None
+    compact_ratio: AnyFloats | None = None
     readout_sha256: str = ""
 
 
@@ -306,6 +378,7 @@ ARCHIVE_ARRAYS = (
     "achrom_morph",
     "spike",
     "band_phot",
+    "compact_ratio",
 )
 
 
@@ -318,6 +391,87 @@ class ExtractOptions:
     max_objects: int = 0
     compute_e3c: bool = False
     tta_views: int = NUM_C4_VIEWS
+    e3c_v7: bool = False
+    phys_cache_dir: Path | None = None
+    backbone_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class _HetStepBatch:
+    x_in: torch.Tensor
+    meta: torch.Tensor
+    y_obs: torch.Tensor
+    flux: torch.Tensor
+    wht: torch.Tensor
+    s_mask: torch.Tensor
+    batch_idx: torch.Tensor | None = None
+    stream_id: torch.Tensor | None = None
+
+
+def _select_e3_bands(
+    packed: PackedBandInputs, *, core_only: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = (
+        torch.nonzero(packed.stream_id < NUM_CORE_STREAMS, as_tuple=False).flatten()
+        if core_only
+        else torch.arange(packed.flux_ref.shape[0], device=packed.flux_ref.device)
+    )
+    if len(idx) == 0:
+        idx = torch.arange(packed.flux_ref.shape[0], device=packed.flux_ref.device)
+    if len(idx) > MAX_BANDS_PER_STEP:
+        pick = torch.randperm(len(idx), device=idx.device)[:MAX_BANDS_PER_STEP]
+        idx = idx[pick]
+    return (
+        packed.flux_ref[idx],
+        packed.wht_cal[idx],
+        packed.m_opt[idx],
+        packed.batch_idx[idx],
+        packed.stream_id[idx],
+    )
+
+
+def _e3_step_masks(
+    masks: tuple[torch.Tensor, torch.Tensor],
+    *,
+    phase: int,
+    random_offset: bool,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not random_offset:
+        return masks[0][phase], masks[1][phase]
+    oy = int(torch.randint(0, E3_GRID_OFFSET_MOD, (1,)).item())
+    ox = int(torch.randint(0, E3_GRID_OFFSET_MOD, (1,)).item())
+    sc_np, cx_np = make_guarded_checkerboard_masks(64, 64, offset_y=oy, offset_x=ox)
+    return (
+        torch.from_numpy(sc_np[phase]).to(device),
+        torch.from_numpy(cx_np[phase]).to(device),
+    )
+
+
+def _attach_e3_v7_channels(
+    vis: torch.Tensor,
+    meta: torch.Tensor,
+    *,
+    raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    c_mask: torch.Tensor,
+    cfg: ResidualUNetConfig | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if cfg is None or cfg.in_ch < 5:  # noqa: PLR2004 Legacy 4-channel presets.
+        return vis, meta
+    flux, wht, b_idx, s_id = raw
+    valid_ch = ((wht > 0.0) & torch.isfinite(flux)).to(dtype=vis.dtype).unsqueeze(1)
+    vis = torch.cat([vis, valid_ch * (1.0 - c_mask)], dim=1)
+    if cfg.mode == "ctx_stem":
+        ctx, has_ctx = build_cross_arm_context(
+            flux, wht, b_idx, s_id, max_shift_px=E3_SHIFT_AUG_MAX_PX
+        )
+        return torch.cat([vis, ctx.to(dtype=vis.dtype)], dim=1), torch.cat(
+            [meta, has_ctx.to(dtype=meta.dtype)], dim=1
+        )
+    if cfg.mode == "xband_cbpa":
+        has_x = torch.zeros((len(flux), 2), device=meta.device, dtype=meta.dtype)
+        return vis, torch.cat([meta, has_x], dim=1)
+    return vis, meta
 
 
 def _build_het_step_inputs(
@@ -325,25 +479,35 @@ def _build_het_step_inputs(
     masks: tuple[torch.Tensor, torch.Tensor],
     *,
     phase: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    score_m, ctx_m = masks
-    n_avail = packed.flux_ref.shape[0]
-    if n_avail > MAX_BANDS_PER_STEP:
-        pick = torch.randperm(n_avail, device=packed.flux_ref.device)[
-            :MAX_BANDS_PER_STEP
-        ]
-        flux, wht, meta = (
-            packed.flux_ref[pick],
-            packed.wht_cal[pick],
-            packed.m_opt[pick],
-        )
-    else:
-        flux, wht, meta = packed.flux_ref, packed.wht_cal, packed.m_opt
+    model_cfg: ResidualUNetConfig | None = None,
+) -> _HetStepBatch:
+    mode = "single" if model_cfg is None else model_cfg.mode
+    rand_off = False if model_cfg is None else model_cfg.random_grid_offset
+    flux, wht, meta, b_idx, s_id = _select_e3_bands(
+        packed, core_only=(mode != "single")
+    )
     x4 = derive_four_channel_inputs(flux, wht)
-    var_a = 1.0 / (wht.clamp(min=1e-6) * (100.0 + flux.square()))
-    c_mask = ctx_m[phase][None, None, :, :].to(dtype=x4.dtype)
-    s_mask = score_m[phase][None, :, :].to(dtype=torch.float32) * (wht > 0.0).float()
-    return x4 * (1.0 - c_mask), meta, x4[:, 0], var_a, s_mask
+    sc_m, cx_m = _e3_step_masks(
+        masks, phase=phase, random_offset=rand_off, device=x4.device
+    )
+    c_mask = cx_m[None, None, :, :].to(dtype=x4.dtype)
+    vis, meta = _attach_e3_v7_channels(
+        x4 * (1.0 - c_mask),
+        meta,
+        raw=(flux, wht, b_idx, s_id),
+        c_mask=c_mask,
+        cfg=model_cfg,
+    )
+    return _HetStepBatch(
+        x_in=vis,
+        meta=meta,
+        y_obs=x4[:, 0],
+        flux=flux,
+        wht=wht,
+        s_mask=sc_m[None, :, :].to(dtype=torch.float32) * (wht > 0.0).float(),
+        batch_idx=b_idx if mode == "xband_cbpa" else None,
+        stream_id=s_id if mode == "xband_cbpa" else None,
+    )
 
 
 def _engine3_one_step(
@@ -355,13 +519,41 @@ def _engine3_one_step(
     step: int,
 ) -> float | None:
     dev = next(model.parameters()).device
-    x_in, meta, y_obs, var_a, mask = _build_het_step_inputs(
-        move_packed(packed, dev), masks, phase=step % 4
+    batch = _build_het_step_inputs(
+        move_packed(packed, dev), masks, phase=step % 4, model_cfg=model.cfg
+    )
+    x_in = (
+        batch.x_in.contiguous(memory_format=torch.channels_last)
+        if dev.type == "cuda" and model.cfg.in_ch >= 5  # noqa: PLR2004 v7 NHWC.
+        else batch.x_in
     )
     opt.zero_grad(set_to_none=True)
     with bf16_autocast(dev):
-        mu, log_var = model(x_in, meta)
-        loss = direct_heteroscedastic_nll(y_obs, mu, log_var, var_alea=var_a, mask=mask)
+        mu, log_var = model(
+            x_in,
+            batch.meta,
+            batch_idx=batch.batch_idx,
+            stream_id=batch.stream_id,
+        )
+        if model.cfg.in_ch >= 5:  # noqa: PLR2004 v7 uses exact asinh variance parity.
+            blend = float(
+                np.clip(
+                    (step - E3_BLEND_START) / max(E3_BLEND_END - E3_BLEND_START, 1),
+                    0.0,
+                    1.0,
+                )
+            )
+            var_a = asinh_aleatoric_variance(
+                batch.flux,
+                batch.wht,
+                mu_hat=mu.detach(),
+                blend_weight=blend,
+            )
+        else:
+            var_a = 1.0 / (batch.wht.clamp(min=1e-6) * (100.0 + batch.flux.square()))
+        loss = direct_heteroscedastic_nll(
+            batch.y_obs, mu, log_var, var_alea=var_a, mask=batch.s_mask
+        )
     return step_grad_finite(model.parameters(), opt, loss, label="e3")
 
 
@@ -459,6 +651,12 @@ def _save_e3_ckpt(  # noqa: PLR0913 Checkpoint state components are explicit.
             sys.stderr.flush()
 
 
+def _maybe_log_e3(step: int, total: int, *, loss: float, lr_val: float) -> None:
+    if step in {1, total} or step % 100 == 0:
+        sys.stdout.write(f"[e3] step={step}/{total} loss={loss:.4f} lr={lr_val:.2e}\n")
+        sys.stdout.flush()
+
+
 def _run_e3_loop(  # noqa: PLR0913 Training state and checkpoint config are keyword-only.
     model: HeteroscedasticResidualUNet,
     opt: torch.optim.Optimizer,
@@ -469,9 +667,14 @@ def _run_e3_loop(  # noqa: PLR0913 Training state and checkpoint config are keyw
     start_step: int,
     last_loss: float,
     ckpt: _E3CkptConfig,
-) -> float:
+    syncer: AtomicCheckpointSyncer | None = None,
+) -> tuple[float, int, bool]:
     bad_steps, last_ckpt, last_good = 0, start_step, start_step
+    wall_stopped = False
     for step in range(start_step, ckpt.steps):
+        if syncer is not None and syncer.wall_expired():
+            wall_stopped = True
+            break
         lr_val = scheduled_lr(step, ckpt.steps, 3e-4)
         for grp in opt.param_groups:
             grp["lr"] = lr_val
@@ -486,12 +689,7 @@ def _run_e3_loop(  # noqa: PLR0913 Training state and checkpoint config are keyw
             continue
         ema.update(model)
         last_loss, bad_steps, last_good = step_loss, 0, step + 1
-        if last_good in {1, ckpt.steps} or last_good % 100 == 0:
-            sys.stdout.write(
-                f"[e3] step={last_good}/{ckpt.steps} loss={last_loss:.4f} "
-                f"lr={lr_val:.2e}\n"
-            )
-            sys.stdout.flush()
+        _maybe_log_e3(last_good, ckpt.steps, loss=last_loss, lr_val=lr_val)
         if ckpt.every > 0 and (
             last_good == ckpt.steps or last_good - last_ckpt >= ckpt.every
         ):
@@ -501,7 +699,26 @@ def _run_e3_loop(  # noqa: PLR0913 Training state and checkpoint config are keyw
             last_ckpt = last_good
     if ckpt.every > 0 and last_good > last_ckpt:
         _save_e3_ckpt(ckpt, model, opt, ema=ema, step=last_good, last_loss=last_loss)
-    return last_loss
+    return last_loss, last_good, wall_stopped
+
+
+def _init_e3_model(
+    preset: str, dev: torch.device
+) -> tuple[HeteroscedasticResidualUNet, torch.optim.Optimizer, FP32MasterEMA]:
+    if dev.type == "cuda":
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
+    cfg = RESIDUAL_PRESETS[preset]
+    model = HeteroscedasticResidualUNet(cfg).to(dev)
+    if dev.type == "cuda" and cfg.in_ch >= 5:  # noqa: PLR2004 v7 uses NHWC layout.
+        model = model.to(memory_format=torch.channels_last)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=3e-4, weight_decay=0.02, fused=(dev.type == "cuda")
+    )
+    return model, opt, FP32MasterEMA(model, decay=0.995)
 
 
 def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
@@ -514,22 +731,13 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
     seed: int = 42,
     ckpt_every: int = DEFAULT_E3_CKPT_EVERY,
     hf_repo: str | None = None,
+    batch_size: int | None = None,
+    max_wall_s: float | None = None,
 ) -> tuple[HeteroscedasticResidualUNet, dict[str, float]]:
     """Train the Engine 3 2-px guarded checkerboard heteroscedastic U-Net."""
     torch.manual_seed(seed)
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if dev.type == "cuda":
-        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle with deploy_laptop.
-            configure_cuda_runtime,
-        )
-
-        configure_cuda_runtime()
-    model = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset]).to(dev)
-    opt = torch.optim.AdamW(
-        model.parameters(), lr=3e-4, weight_decay=0.02, fused=(dev.type == "cuda")
-    )
-    # Smooth final-step head bias noise so ultra-deep median_z stays centred.
-    ema = FP32MasterEMA(model, decay=0.995)
+    model, opt, ema = _init_e3_model(preset, dev)
     ckpt = _E3CkptConfig(
         work_dir / "ckpts" / f"ckpt_e3_{preset}_s{seed}.pt",
         ckpt_every,
@@ -547,30 +755,38 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
         sys.stdout.flush()
         ema.copy_to(model)
         return model, {"steps": float(start_step), "last_loss": last_loss}
-    # Hash (seed, start_step) on resume so adjacent seeds never replay the same stream.
     run_seed = resume_seed(seed, start_step)
     torch.manual_seed(run_seed)
     sc_np, cx_np = make_guarded_checkerboard_masks(64, 64)
-    masks = (torch.from_numpy(sc_np).to(dev), torch.from_numpy(cx_np).to(dev))
-    b_iter = iter_packed_shard_batches(
-        manifest_path,
-        fifo_dir=work_dir / "fifo_e3",
-        batch_size=2 if preset == "tiny" else 8,
-        split="train",
-        seed=run_seed,
-    )
-    last_loss = _run_e3_loop(
+    last_loss, last_good, wall_stopped = _run_e3_loop(
         model,
         opt,
         ema,
-        b_iter=b_iter,
-        masks=masks,
+        b_iter=iter_packed_shard_batches(
+            manifest_path,
+            fifo_dir=work_dir / "fifo_e3",
+            batch_size=(
+                batch_size if batch_size is not None else (2 if preset == "tiny" else 8)
+            ),
+            split="train",
+            seed=run_seed,
+        ),
+        masks=(torch.from_numpy(sc_np).to(dev), torch.from_numpy(cx_np).to(dev)),
         start_step=start_step,
         last_loss=last_loss,
         ckpt=ckpt,
+        syncer=(
+            AtomicCheckpointSyncer(work_dir / "ckpts", max_wall_s=max_wall_s)
+            if max_wall_s is not None
+            else None
+        ),
     )
     ema.copy_to(model)
-    return model, {"steps": float(steps), "last_loss": last_loss}
+    return model, {
+        "steps": float(last_good),
+        "last_loss": last_loss,
+        "wall_stopped": float(wall_stopped),
+    }
 
 
 def _compute_phot_bins(
@@ -982,6 +1198,22 @@ def _phot_noise_scale(col: int, *, wide: bool, src_pix: float) -> float:
     ) * shared_pixel_scale(dst_pix / eff_src)
 
 
+def _sample_compact_ratio(sample: Sample) -> float:
+    """Return central r<=3 / r<=6 flux ratio on the PSF-matched core stack."""
+    core = _core_bands(sample)
+    if len(core) == 0:
+        return 0.0
+    flux, wht = sample["flux"].numpy()[core], sample["wht"].numpy()[core]
+    img = _psf_matched_stack(flux, wht, _core_effective_fwhm_px(sample, core))
+    rad = _radius_grid(len(img))
+    img -= float(np.median(img[rad > SKY_RADIUS_PX]))
+    f_out = float(np.sum(np.maximum(img[rad <= COMPACT_OUTER_PX], 0.0)))
+    if f_out <= 0.0:
+        return 0.0
+    f_in = float(np.sum(np.maximum(img[rad <= COMPACT_INNER_PX], 0.0)))
+    return float(np.clip(f_in / f_out, 0.0, 2.0))
+
+
 def _effective_band_fwhm_px(
     col: int, *, stored_fwhm_px: float, wide: bool, src_pix: float
 ) -> float:
@@ -990,7 +1222,7 @@ def _effective_band_fwhm_px(
         if math.isfinite(src_pix) and src_pix > 0.0
         else float(PHOT_MOSAIC_PIX[col])
     )
-    beam = WIDE_BEAM_PX if wide else MORPH_FWHM_PX
+    beam = float(PHOT_BEAM_PX[col])
     dst_pix = STREAM_WIDE_PIX if wide else STREAM_LW_PIX
     eff_px = effective_mosaic_fwhm_arcsec(PHOT_BANDS[col], eff_src) / dst_pix
     return min(max(stored_fwhm_px, eff_px), 0.95 * beam)
@@ -1005,7 +1237,6 @@ def _band_photometry(sample: Sample) -> Float32s:
     out = np.full((len(PHOT_BANDS), 2), np.nan, dtype=np.float32)
     for b_i, stream in enumerate(sample["stream_id"].tolist()):
         wide = stream >= NUM_CORE_STREAMS
-        beam = WIDE_BEAM_PX if wide else MORPH_FWHM_PX
         src_pix = (
             float(src_arr[b_i]) if src_arr is not None and b_i < len(src_arr) else 0.0
         )
@@ -1017,7 +1248,7 @@ def _band_photometry(sample: Sample) -> Float32s:
                 fwhm_px=_effective_band_fwhm_px(
                     col, stored_fwhm_px=float(meta[b_i, 2]), wide=wide, src_pix=src_pix
                 ),
-                beam_px=beam,
+                beam_px=float(PHOT_BEAM_PX[col]),
             )
             out[col] = val, err * _phot_noise_scale(col, wide=wide, src_pix=src_pix)
     return out
@@ -1078,14 +1309,14 @@ def _measure_sky_autocorr(samples: list[Sample]) -> tuple[Floats, Floats]:
     )
 
 
-def _rank_core_bands(sample: Sample) -> Ints:
-    """Return up to six core bands in descending order of central 8x8 S/N."""
+def _rank_core_bands(sample: Sample, *, max_bands: int = E3C_MAX_BANDS) -> Ints:
+    """Return up to `max_bands` core bands in descending order of central 8x8 S/N."""
     core = _core_bands(sample)
     f_c = sample["flux"].numpy()[core][:, 28:36, 28:36]
     w_c = np.maximum(sample["wht"].numpy()[core][:, 28:36, 28:36], 0.0)
     noise = np.sqrt(np.maximum(np.sum(w_c, axis=(1, 2)), 1e-12))
     snr = np.abs(np.sum(f_c * w_c, axis=(1, 2))) / noise
-    return np.asarray(core[np.argsort(-snr, kind="stable")[:E3C_MAX_BANDS]], np.intp)
+    return np.asarray(core[np.argsort(-snr, kind="stable")[:max_bands]], np.intp)
 
 
 def _beam_chromatic_excess(band_phot: AnyFloats) -> float:
@@ -1260,14 +1491,74 @@ def _load_backbone_and_readout(
     return model, readout.eval().requires_grad_(requires_grad=False)
 
 
-def _active_core_patches(packed: PackedBandInputs) -> torch.Tensor:
-    """Return the (B, 2, 64) core patches holding signal above 5 sigma in any band."""
+def _quick_e3c_v7_scores(
+    sample: dict[str, torch.Tensor],
+    autocorr_9x9: Floats | None = None,
+    *,
+    band_phot: AnyFloats | None = None,
+    host: tuple[AnyFloats, AnyFloats] | None = None,
+    sky_alpha: Floats | None = None,
+) -> Float32s:
+    """Return v7 5-D CR-proof E3C scores across up to 24 core bands."""
+    sel = _rank_core_bands(sample, max_bands=E3C_MAX_BANDS_V7)
+    if len(sel) == 0:
+        return np.zeros(E3C_NUM_COLS, dtype=np.float32)
+    flux, wht = sample["flux"].numpy()[sel], sample["wht"].numpy()[sel]
+    if host is not None and (
+        host[0].shape != flux.shape or host[1].shape != flux.shape
+    ):
+        msg = (
+            f"Expected host arrays of shape {flux.shape}, "
+            f"got {host[0].shape} and {host[1].shape}."
+        )
+        raise ValueError(msg)
+    streams = sample["stream_id"].numpy()[sel]
+    wht = _scale_wht_by_alpha(wht, streams, sky_alpha)
+    rk = (
+        identity_autocorr().astype(np.float64) if autocorr_9x9 is None else autocorr_9x9
+    )
+    if rk.ndim == 3:  # noqa: PLR2004 A 3D stack holds one kernel per stream.
+        rk = rk[streams]
+    fwhm = _core_effective_fwhm_px(sample, sel)
+    lam_um = 2.0 * np.exp(sample["m_opt"].numpy()[sel, 0].astype(np.float64))
+    maps = whitened_localization_maps(
+        flux,
+        azimuthal_host_subtract(flux, wht)
+        if host is None
+        else _center_het_host(flux, host[0], wht),
+        wht,
+        ctx=LocalizationContext(
+            autocorr_9x9=rk,
+            fwhm_px=np.clip(fwhm, E3C_FWHM_MIN_PX, E3C_FWHM_MAX_PX),
+            var_epi=None if host is None else host[1],
+            lam_um=lam_um,
+            curved_arcs=True,
+        ),
+    )
+    bp = _band_photometry(sample) if band_phot is None else band_phot
+    rad = _radius_grid(STAMP_PX)
+    return summarize_e3c_v7(
+        maps,
+        near_mask=rad <= E3C_TARGET_RADIUS_PX,
+        chrom_inner_mask=rad >= E3C_CHROM_INNER_PX,
+        arc_iso_ratio=ARC_ISO_RATIO,
+        arc_pt_mask_size=ARC_PT_MASK_SIZE,
+        has_core=_has_core_flux(flux, wht),
+        beam_chrom=_beam_chromatic_excess(bp),
+    )
+
+
+def _active_core_patches(
+    packed: PackedBandInputs, *, patch_size: int = 8
+) -> torch.Tensor:
+    """Return (B, 2, G*G) core patches holding signal above 5 sigma in any band."""
     n = packed.flux_ref.shape[0]
+    g = STAMP_PX // patch_size
     valid = (packed.wht_cal > 0.0) & torch.isfinite(packed.flux_ref)
     wht = torch.where(valid, packed.wht_cal, 0.0).float()
     signal = torch.where(valid, packed.flux_ref, 0.0).float() * wht
-    num = signal.reshape(n, 8, 8, 8, 8).sum(dim=(2, 4)).flatten(1)
-    den = wht.reshape(n, 8, 8, 8, 8).sum(dim=(2, 4)).flatten(1)
+    num = signal.reshape(n, g, patch_size, g, patch_size).sum(dim=(2, 4)).flatten(1)
+    den = wht.reshape(n, g, patch_size, g, patch_size).sum(dim=(2, 4)).flatten(1)
     snr = num / den.clamp(min=1e-12).sqrt()
     slot = (packed.batch_idx * 3 + packed.stream_id)[:, None].expand(-1, snr.shape[1])
     best = torch.zeros((packed.batch_size * 3, snr.shape[1]), device=snr.device)
@@ -1311,22 +1602,78 @@ def _run_backbone(
     return toks, layers, pad_valid, z_spec
 
 
+def _token_pooled_readout(
+    toks: torch.Tensor,
+    pad_valid: torch.Tensor,
+    active_core: torch.Tensor,
+    *,
+    n_core: int,
+    band_sl: slice,
+) -> torch.Tensor:
+    """Pool active core spatial tokens and valid band tokens (no CLS token)."""
+    core_end = NUM_CORE_STREAMS * n_core
+    core_ok = (active_core.flatten(1) & pad_valid[:, :core_end]).float().unsqueeze(-1)
+    core_fallback = pad_valid[:, :core_end].float().unsqueeze(-1)
+    use_core = torch.where(
+        core_ok.sum(dim=1, keepdim=True) > 0.0, core_ok, core_fallback
+    )
+    z_sp = (toks[:, :core_end].float() * use_core).sum(dim=1) / use_core.sum(
+        dim=1
+    ).clamp(min=1.0)
+    b_ok = pad_valid[:, band_sl].float().unsqueeze(-1)
+    z_bd = (toks[:, band_sl].float() * b_ok).sum(dim=1) / b_ok.sum(dim=1).clamp(min=1.0)
+    has_b = (b_ok.sum(dim=1) > 0.0).float()
+    return 0.5 * (z_sp + z_bd) * has_b + z_sp * (1.0 - has_b)
+
+
+def _main_and_layer_readouts(
+    toks: torch.Tensor,
+    layers: list[torch.Tensor],
+    *,
+    pad_valid: torch.Tensor,
+    active: torch.Tensor,
+    cfg: BackboneConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    band = slice(cfg.cls_idx - cfg.num_band_tokens, cfg.cls_idx)
+    if cfg.stem_version == "v7":
+        z_main = _token_pooled_readout(
+            toks, pad_valid, active, n_core=cfg.n_core_tokens, band_sl=band
+        )
+        unit_layers = [
+            F.normalize(
+                _token_pooled_readout(
+                    h, pad_valid, active, n_core=cfg.n_core_tokens, band_sl=band
+                ),
+                dim=-1,
+            )
+            for h in layers
+        ]
+        return z_main, torch.stack(unit_layers).mean(dim=0)
+    z_main = toks[:, cfg.cls_idx].float()
+    unit_layers = [F.normalize(h[:, cfg.cls_idx].float(), dim=-1) for h in layers]
+    return z_main, torch.stack(unit_layers).mean(dim=0)
+
+
 def _embed_view(models: Models, packed: PackedBandInputs) -> dict[str, torch.Tensor]:
     """Embed one orientation, with keys that match `ExtractedArchive` fields."""
     toks, layers, pad_valid, z_spec = _run_backbone(models, packed)
-    nbt = models[0].cfg.num_band_tokens
-    cls_idx = 3 * NUM_SPATIAL_STREAM + nbt
-    core = toks[:, : NUM_CORE_STREAMS * NUM_SPATIAL_STREAM].reshape(
-        packed.batch_size, NUM_CORE_STREAMS, NUM_SPATIAL_STREAM, -1
+    cfg = models[0].cfg
+    active = _active_core_patches(packed, patch_size=cfg.patch_size_core)
+    peak, z_patch = _patch_outliers(
+        toks[:, : NUM_CORE_STREAMS * cfg.n_core_tokens].reshape(
+            packed.batch_size, NUM_CORE_STREAMS, cfg.n_core_tokens, -1
+        ),
+        active,
     )
-    peak, z_patch = _patch_outliers(core, _active_core_patches(packed))
-    band = slice(cls_idx - nbt, cls_idx)
+    band = slice(cfg.cls_idx - cfg.num_band_tokens, cfg.cls_idx)
     band_ok = pad_valid[:, band].float().unsqueeze(-1)
-    unit_cls = [F.normalize(h[:, cls_idx].float(), dim=-1) for h in layers]
+    z_main, z_layers = _main_and_layer_readouts(
+        toks, layers, pad_valid=pad_valid, active=active, cfg=cfg
+    )
     return {
-        "z_cls": toks[:, cls_idx].float(),
+        "z_cls": z_main,
         "z_spec": z_spec,
-        "z_layers": torch.stack(unit_cls).mean(dim=0),
+        "z_layers": z_layers,
         "z_band": (toks[:, band].float() * band_ok).sum(dim=1)
         / band_ok.sum(dim=1).clamp(min=1.0),
         "z_patch": z_patch,
@@ -1359,7 +1706,12 @@ def _embed_batch_c4(
         views.append(_embed_view(models, move_packed(rotated, dev)))
     return {
         key: np.asarray(
-            torch.stack([v[key] for v in views]).mean(dim=0).cpu().numpy(),
+            torch
+            .nan_to_num(
+                torch.nanmean(torch.stack([v[key] for v in views]), dim=0), nan=0.0
+            )
+            .cpu()
+            .numpy(),
             dtype=np.float32,
         )
         for key in views[0]
@@ -1400,6 +1752,7 @@ def _field_e3c_scores(
     *,
     field_autocorr: dict[str, tuple[Floats, Floats]],
     band_phot: Float32s,
+    e3c_v7: bool = False,
 ) -> Float32s:
     """Score E3C using parent-field sky autocorrelation kernels and noise alpha."""
     for name in sorted(set(fields)):
@@ -1409,40 +1762,104 @@ def _field_e3c_scores(
                 f"for field {name!r}."
             )
             raise ValueError(msg)
+    scorer = _quick_e3c_v7_scores if e3c_v7 else _quick_e3c_max_scores
     return np.stack([
-        _quick_e3c_max_scores(
-            s, field_autocorr[f][0], band_phot=bp, sky_alpha=field_autocorr[f][1]
-        )
+        scorer(s, field_autocorr[f][0], band_phot=bp, sky_alpha=field_autocorr[f][1])
         for f, s, bp in zip(fields, samples, band_phot, strict=True)
     ])
 
 
-def _extract_shard(
-    tar_path: Path,
-    models: Models,
+def _extract_phys_records(
+    rows: list[tuple[str, float, float, Sample]],
     *,
-    field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
-    tta_views: int = NUM_C4_VIEWS,
-) -> ExtractedArchive:
-    rows = _read_tar_records(tar_path)
-    if not rows:
-        return _empty_archive(models[0].cfg.embed_dim)
-    dev = next(models[0].parameters()).device
+    field_autocorr: dict[str, tuple[Floats, Floats]] | None,
+    e3c_v7: bool,
+) -> dict[str, Any]:
     sample_ids = [r[0] for r in rows]
     samples = [r[3] for r in rows]
     # Rank gold recuts against their full parent field.
     fields = [sid.rsplit("_", 1)[0].removesuffix("_gold") for sid in sample_ids]
     band_phot = np.stack([_band_photometry(s) for s in samples])
-    # Validate and compute E3C before GPU embedding so gold-only errors fail fast.
+    e3c_dim = E3C_NUM_COLS if e3c_v7 else 4
     e3c_scores = (
         _field_e3c_scores(
-            fields, samples, field_autocorr=field_autocorr, band_phot=band_phot
+            fields,
+            samples,
+            field_autocorr=field_autocorr,
+            band_phot=band_phot,
+            e3c_v7=e3c_v7,
         )
         if field_autocorr is not None
-        else np.zeros((len(rows), 4), dtype=np.float32)
+        else np.zeros((len(rows), e3c_dim), dtype=np.float32)
     )
     cov = [_sample_u_obs_and_phot(s) for s in samples]
     structure = [_sample_structure(s) for s in samples]
+    return {
+        "sample_ids": sample_ids,
+        "field_names": fields,
+        "ra_deg": np.array([r[1] for r in rows], dtype=np.float64),
+        "dec_deg": np.array([r[2] for r in rows], dtype=np.float64),
+        "u_obs": np.stack([c[0] for c in cov]),
+        "e3c_scores": e3c_scores,
+        "phot_vec": np.stack([c[1] for c in cov]),
+        "achrom_morph": np.stack([m for m, _ in structure]),
+        "spike": np.array([v for _, v in structure], dtype=np.float32),
+        "band_phot": band_phot,
+        "compact_ratio": np.array(
+            [_sample_compact_ratio(s) for s in samples], dtype=np.float32
+        ),
+    }
+
+
+def _extract_phys_shard(
+    tar_path: Path,
+    *,
+    field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
+    e3c_v7: bool = False,
+) -> ExtractedArchive:
+    rows = _read_tar_records(tar_path)
+    if not rows:
+        return _empty_archive(0)
+    phys = _extract_phys_records(rows, field_autocorr=field_autocorr, e3c_v7=e3c_v7)
+    n = len(rows)
+    return ExtractedArchive(
+        z_cls=np.zeros((n, 0), dtype=np.float32),
+        z_spec=np.zeros((n, 0), dtype=np.float32),
+        **phys,
+    )
+
+
+def _extract_shard(  # noqa: PLR0913 Explicit extraction options.
+    tar_path: Path,
+    models: Models,
+    *,
+    field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
+    tta_views: int = NUM_C4_VIEWS,
+    e3c_v7: bool = False,
+    phys_part: ExtractedArchive | None = None,
+) -> ExtractedArchive:
+    rows = _read_tar_records(tar_path)
+    if not rows:
+        return _empty_archive(models[0].cfg.embed_dim)
+    dev = next(models[0].parameters()).device
+    samples = [r[3] for r in rows]
+    phys = (
+        {
+            "sample_ids": phys_part.sample_ids,
+            "field_names": phys_part.field_names,
+            "ra_deg": phys_part.ra_deg,
+            "dec_deg": phys_part.dec_deg,
+            "u_obs": phys_part.u_obs,
+            "e3c_scores": phys_part.e3c_scores,
+            "phot_vec": phys_part.phot_vec,
+            "achrom_morph": phys_part.achrom_morph,
+            "spike": phys_part.spike,
+            "band_phot": phys_part.band_phot,
+            "compact_ratio": phys_part.compact_ratio,
+        }
+        if phys_part is not None and phys_part.sample_ids == [r[0] for r in rows]
+        else _extract_phys_records(rows, field_autocorr=field_autocorr, e3c_v7=e3c_v7)
+    )
     chunks = [
         _embed_batch_c4(
             models, samples[st : st + INFER_BATCH_SIZE], dev, tta_views=tta_views
@@ -1451,23 +1868,14 @@ def _extract_shard(
     ]
     emb = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
     return ExtractedArchive(
-        sample_ids=sample_ids,
-        field_names=fields,
-        ra_deg=np.array([r[1] for r in rows], dtype=np.float64),
-        dec_deg=np.array([r[2] for r in rows], dtype=np.float64),
         z_cls=emb["z_cls"],
         z_spec=emb["z_spec"],
-        u_obs=np.stack([c[0] for c in cov]),
-        e3c_scores=e3c_scores,
-        phot_vec=np.stack([c[1] for c in cov]),
         # Half precision halves host RAM for large reference archives.
         z_layers=emb["z_layers"].astype(np.float16),
         z_band=emb["z_band"].astype(np.float16),
         z_patch=emb["z_patch"].astype(np.float16),
         patch_peak=emb["patch_peak"],
-        achrom_morph=np.stack([m for m, _ in structure]),
-        spike=np.array([v for _, v in structure], dtype=np.float32),
-        band_phot=band_phot,
+        **phys,
     )
 
 
@@ -1510,14 +1918,24 @@ def _concat_archives(
     kept = [p for p in parts if p.sample_ids]
     if not kept:
         return _empty_archive(embed_dim)
-    stop = limit if limit > 0 else None
-    arrays: dict[str, Any] = {
-        name: np.concatenate([getattr(p, name) for p in kept], axis=0)[:stop]
-        for name in _archive_arrays(kept[0])
-    }
+    total = sum(len(p.sample_ids) for p in kept)
+    n_out = min(total, limit) if limit > 0 else total
+    # Pre-allocate once so large reference archives avoid a 2x concatenate RAM peak.
+    arrays: dict[str, Any] = {}
+    for name, proto in _archive_arrays(kept[0]).items():
+        buf = np.empty((n_out, *proto.shape[1:]), dtype=proto.dtype)
+        pos = 0
+        for part in kept:
+            arr = getattr(part, name)
+            take = min(len(arr), n_out - pos)
+            if take <= 0:
+                break
+            buf[pos : pos + take] = arr[:take]
+            pos += take
+        arrays[name] = buf
     return ExtractedArchive(
-        sample_ids=[v for p in kept for v in p.sample_ids][:stop],
-        field_names=[v for p in kept for v in p.field_names][:stop],
+        sample_ids=[v for p in kept for v in p.sample_ids][:n_out],
+        field_names=[v for p in kept for v in p.field_names][:n_out],
         readout_sha256=readout_sha,
         **arrays,
     )
@@ -1742,6 +2160,95 @@ def _autocorr_digest(field_autocorr: dict[str, tuple[Floats, Floats]] | None) ->
     return h.hexdigest()[:16]
 
 
+def _phys_shard_cache_paths(  # noqa: PLR0913 Explicit cache key fields.
+    urls: list[str],
+    cache_dir: Path,
+    *,
+    compute_e3c: bool,
+    e3c_v7: bool,
+    ac_digest: str = "none",
+    shard_digests: dict[str, str] | None = None,
+) -> list[Path]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dig = _shard_digest_lookup(urls, shard_digests or {})
+    tag = f"phys|{CACHE_VERSION}|{compute_e3c}|{e3c_v7}|{ac_digest}"
+    return [
+        cache_dir
+        / (
+            hashlib.sha256(f"{tag}|{u}|{dig.get(u, '')}".encode()).hexdigest()[:32]
+            + ".npz"
+        )
+        for u in urls
+    ]
+
+
+def extract_physics_archive(  # noqa: PLR0913 Explicit CPU physics controls.
+    manifest_path: Path,
+    *,
+    work_dir: Path,
+    split: str = "train",
+    max_objects: int = 0,
+    compute_e3c: bool = False,
+    e3c_v7: bool = False,
+) -> ExtractedArchive:
+    """Extract CPU-only physics shards into `cache_phys_{split}` with zero GPU."""
+    opts = ExtractOptions(
+        work_dir=work_dir,
+        split=split,
+        max_objects=max_objects,
+        compute_e3c=compute_e3c,
+        e3c_v7=e3c_v7,
+    )
+    urls = _ordered_shard_urls(manifest_path, opts)
+    digests = _read_shard_digests(manifest_path)
+    field_autocorr = (
+        _measure_manifest_autocorr(
+            urls,
+            work_dir / f"fifo_ac_{split}",
+            cache_path=work_dir / f"autocorr_{split}.npz",
+            shard_digests=digests,
+        )
+        if compute_e3c
+        else None
+    )
+    ac_digest = _autocorr_digest(field_autocorr)
+    paths = _phys_shard_cache_paths(
+        urls,
+        work_dir / f"cache_phys_{split}",
+        compute_e3c=compute_e3c,
+        e3c_v7=e3c_v7,
+        ac_digest=ac_digest,
+        shard_digests=digests,
+    )
+    pending = [
+        (f"phys_{split}_{i:04d}.tar", url)
+        for i, (url, dst) in enumerate(zip(urls, paths, strict=True))
+        if not dst.exists()
+    ]
+    stream = cast(
+        "Generator[Path, None, None]",
+        stream_shards_fifo(
+            pending, fifo_dir=work_dir / f"fifo_phys_{split}", max_slots=4
+        ),
+    )
+    parts: list[ExtractedArchive] = []
+    n_rows = 0
+    with closing(stream):
+        for dst in paths:
+            if dst.exists():
+                part = _load_archive(dst)
+            else:
+                part = _extract_phys_shard(
+                    next(stream), field_autocorr=field_autocorr, e3c_v7=e3c_v7
+                )
+                _save_archive(part, dst)
+            parts.append(part)
+            n_rows += len(part.sample_ids)
+            if 0 < max_objects <= n_rows:
+                break
+    return _concat_archives(parts, embed_dim=0, limit=max_objects)
+
+
 def _shard_cache_paths(
     urls: list[str],
     models: Models,
@@ -1753,9 +2260,10 @@ def _shard_cache_paths(
     cache_dir = opts.work_dir / f"cache_{opts.split}"
     cache_dir.mkdir(parents=True, exist_ok=True)
     dig = _shard_digest_lookup(urls, shard_digests or {})
+    fp = opts.backbone_sha256 or _model_fingerprint(models)
     tag = (
         f"{CACHE_VERSION}|{models[0].cfg.num_band_tokens}|"
-        f"{_model_fingerprint(models)}|{opts.compute_e3c}|{ac_digest}"
+        f"{fp}|{opts.compute_e3c}|{opts.e3c_v7}|{ac_digest}"
     )
     if opts.tta_views != NUM_C4_VIEWS:
         tag = f"{tag}|tta={opts.tta_views}"
@@ -1769,6 +2277,46 @@ def _shard_cache_paths(
     ]
 
 
+def _resolve_extract_jobs(
+    urls: list[str],
+    models: Models,
+    opts: ExtractOptions,
+    *,
+    ac_digest: str,
+    digests: dict[str, str],
+) -> tuple[list[tuple[Path, bool, Path | None]], list[tuple[str, str]]]:
+    phys_paths: list[Path | None] = (
+        list(
+            _phys_shard_cache_paths(
+                urls,
+                opts.phys_cache_dir,
+                compute_e3c=opts.compute_e3c,
+                e3c_v7=opts.e3c_v7,
+                ac_digest=ac_digest,
+                shard_digests=digests,
+            )
+        )
+        if opts.phys_cache_dir is not None
+        else [None] * len(urls)
+    )
+    jobs = [
+        (p, p.exists(), pp)
+        for p, pp in zip(
+            _shard_cache_paths(
+                urls, models, opts, ac_digest=ac_digest, shard_digests=digests
+            ),
+            phys_paths,
+            strict=True,
+        )
+    ]
+    pending = [
+        (f"{opts.split}_{i:04d}.tar", url)
+        for i, (url, (_, hit, _)) in enumerate(zip(urls, jobs, strict=True))
+        if not hit
+    ]
+    return jobs, pending
+
+
 def extract_archive_features(
     manifest_path: Path,
     backbone: JWSTFoundationBackbone,
@@ -1777,6 +2325,12 @@ def extract_archive_features(
     opts: ExtractOptions,
 ) -> ExtractedArchive:
     """Extract archive features shard by shard and resume from `cache_{split}`."""
+    if next(backbone.parameters()).device.type == "cuda":
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
     models = (backbone, readout)
     urls = _ordered_shard_urls(manifest_path, opts)
     digests = _read_shard_digests(manifest_path)
@@ -1790,18 +2344,13 @@ def extract_archive_features(
         if opts.compute_e3c
         else None
     )
-    ac_digest = _autocorr_digest(field_autocorr)
-    jobs = [
-        (p, p.exists())
-        for p in _shard_cache_paths(
-            urls, models, opts, ac_digest=ac_digest, shard_digests=digests
-        )
-    ]
-    pending = [
-        (f"{opts.split}_{i:04d}.tar", url)
-        for i, (url, (_, hit)) in enumerate(zip(urls, jobs, strict=True))
-        if not hit
-    ]
+    jobs, pending = _resolve_extract_jobs(
+        urls,
+        models,
+        opts,
+        ac_digest=_autocorr_digest(field_autocorr),
+        digests=digests,
+    )
     stream = cast(
         "Generator[Path, None, None]",
         stream_shards_fifo(
@@ -1811,15 +2360,22 @@ def extract_archive_features(
     parts: list[ExtractedArchive] = []
     n_rows = 0
     with closing(stream):
-        for dst, hit in jobs:
+        for dst, hit, p_dst in jobs:
             if hit:
                 part = _load_archive(dst)
             else:
+                phys_part = (
+                    _load_archive(p_dst)
+                    if p_dst is not None and p_dst.exists()
+                    else None
+                )
                 part = _extract_shard(
                     next(stream),
                     models,
                     field_autocorr=field_autocorr,
                     tta_views=opts.tta_views,
+                    e3c_v7=opts.e3c_v7,
+                    phys_part=phys_part,
                 )
                 _save_archive(part, dst)
             parts.append(part)
@@ -2275,43 +2831,91 @@ def _mask_extended_brown_dwarf(bf_bd: Floats, achrom_morph: AnyFloats | None) ->
     return np.asarray(np.where(extended, np.nan, bf_bd), dtype=np.float64)
 
 
-def _sed_bayes_table(
-    band_phot: AnyFloats | None,
-    n: int,
+def _mask_extended_compact(
+    bf_vals: Floats,
     *,
-    achrom_morph: AnyFloats | None = None,
-) -> tuple[Floats, Float32s]:
-    """Return rare-class EVT surprise and the (N, 7) SED log Bayes factor table."""
-    # ponytail: a bright neighbour 10-20 px away merges the 2-sigma core isophote
-    # and masks crowded brown dwarfs. Upgrade to a fixed r<=3/r<=6 flux ratio if needed.
-    table = np.full((n, len(SED_CLASS_KEYS)), np.nan, dtype=np.float32)
-    if band_phot is None:
-        return np.zeros(n, dtype=np.float64), table
-    sed = np.asarray(band_phot[:, : len(SED_BANDS)], dtype=np.float64)
-    valid = np.isfinite(sed[..., 0]) & np.isfinite(sed[..., 1]) & (sed[..., 1] > 0.0)
-    # Group by observed filter set so unobserved medium bands cannot pass line guards.
+    achrom_morph: AnyFloats | None,
+    compact_ratio: AnyFloats | None,
+    field_names: Sequence[str] | None,
+) -> Floats:
+    if compact_ratio is None:
+        return _mask_extended_brown_dwarf(bf_vals, achrom_morph)
+    cr = np.asarray(compact_ratio, dtype=np.float64)
+    if len(cr) != len(bf_vals):
+        msg = f"compact_ratio length {len(cr)} != band_phot length {len(bf_vals)}."
+        raise ValueError(msg)
+    thr = np.full(len(cr), COMPACT_RATIO_MIN, dtype=np.float64)
+    if field_names is not None and len(field_names) == len(cr):
+        f_arr = np.array(field_names)
+        for fname in sorted(set(field_names)):
+            rows = np.flatnonzero((f_arr == fname) & (cr > 0.0))
+            if len(rows) >= MIN_STRATUM_ROWS:
+                q90 = float(np.quantile(cr[rows], 0.90))
+                cut = float(
+                    np.clip(
+                        COMPACT_RATIO_FIELD_FRAC * q90,
+                        COMPACT_RATIO_MIN,
+                        COMPACT_RATIO_MAX_THR,
+                    )
+                )
+                thr[f_arr == fname] = cut
+    extended = (cr > 0.0) & (cr < thr)
+    return np.asarray(np.where(extended, np.nan, bf_vals), dtype=np.float64)
+
+
+def _eval_sed_patterns(
+    flx: Floats, err: Floats, *, lam: Floats, dlam: Floats
+) -> dict[str, Floats]:
+    n = len(flx)
+    valid = np.isfinite(flx) & np.isfinite(err) & (err > 0.0)
     patterns, inv = np.unique(valid, axis=0, return_inverse=True)
-    # Leave unmeasured rows NaN so evt_surprise excludes them instead of ranking 0 high.
     bf_all = {k: np.full(n, np.nan, dtype=np.float64) for k in SED_CLASS_KEYS}
     for p_i, pat in enumerate(patterns):
         if int(np.sum(pat)) < MIN_SED_BANDS:
             continue
         rows = np.flatnonzero(inv == p_i)
         sub = analytical_sed_bayes_factors(
-            sed[rows][:, pat, 0],
-            sed[rows][:, pat, 1],
-            lam_um=SED_LAM_UM[pat],
-            dlam_um=SED_DLAM_UM[pat],
+            flx[rows][:, pat], err[rows][:, pat], lam_um=lam[pat], dlam_um=dlam[pat]
         )
         balm_pos = np.maximum(np.nan_to_num(sub["balmer_break"], nan=0.0), 0.0)
         for k in SED_CLASS_KEYS:
-            # Suppress ordinary Balmer-break galaxies from masquerading as line
-            # emitters while leaving LRD (real LRDs can carry breaks) untouched.
-            vals = sub[k] - balm_pos if k in ("oiii", "pop3_heii") else sub[k]
-            bf_all[k][rows] = vals
-    bf_all["brown_dwarf"] = _mask_extended_brown_dwarf(
-        bf_all["brown_dwarf"], achrom_morph
+            bf_all[k][rows] = (
+                sub[k] - balm_pos if k in ("oiii", "pop3_heii") else sub[k]
+            )
+    return bf_all
+
+
+def _sed_bayes_table(  # noqa: PLR0913 Optional morphology, compactness, and HST sidecar.
+    band_phot: AnyFloats | None,
+    n: int,
+    *,
+    achrom_morph: AnyFloats | None = None,
+    compact_ratio: AnyFloats | None = None,
+    hst_flux: AnyFloats | None = None,
+    hst_err: AnyFloats | None = None,
+    field_names: Sequence[str] | None = None,
+) -> tuple[Floats, Float32s]:
+    """Return rare-class EVT surprise and the SED log Bayes factor table."""
+    table = np.full((n, len(SED_CLASS_KEYS)), np.nan, dtype=np.float32)
+    if band_phot is None:
+        return np.zeros(n, dtype=np.float64), table
+    sed = np.asarray(band_phot[:, : len(SED_BANDS)], dtype=np.float64)
+    flx, err, lam, dlam = merge_hst_with_jwst_sed(
+        sed[..., 0],
+        sed[..., 1],
+        jwst_lam=SED_LAM_UM,
+        jwst_dlam=SED_DLAM_UM,
+        hst_flux=hst_flux,
+        hst_err=hst_err,
     )
+    bf_all = _eval_sed_patterns(flx, err, lam=lam, dlam=dlam)
+    for pt_key in ("brown_dwarf", "white_dwarf"):
+        bf_all[pt_key] = _mask_extended_compact(
+            bf_all[pt_key],
+            achrom_morph=achrom_morph,
+            compact_ratio=compact_ratio,
+            field_names=field_names,
+        )
     for col_i, k in enumerate(SED_CLASS_KEYS):
         table[:, col_i] = bf_all[k].astype(np.float32)
     surp = np.asarray(
@@ -2562,46 +3166,51 @@ def _phot_chi2_knn_ood(
     return out
 
 
-def _miri_colour(arch: ExtractedArchive, *, allow_f444w_limit: bool = False) -> Floats:
-    """Return ln(F770W / F444W) in a 0.36-arcsec beam.
-
-    Reference calls require 3 sigma in both bands. Blind calls with
-    `allow_f444w_limit=True` substitute the 3-sigma F444W upper limit when F770W is
-    detected so NIRCam-dark MIRI sources still register as red instead of NaN.
-    Longer MIRI bands (F1280W, F1500W) are excluded because their PSFs exceed 0.36
-    arcsec and most DJA reference fields lack coverage beyond F770W.
-    """
+def _miri_pair_colour(
+    arch: ExtractedArchive,
+    ref_col: int,
+    target_col: int,
+    *,
+    allow_f444w_limit: bool = False,
+) -> Floats:
     if arch.band_phot is None:
         return np.full(len(arch.sample_ids), np.nan, dtype=np.float64)
-    pair = arch.band_phot[:, -2:].astype(np.float64)
-    f444, e444 = pair[:, 0, 0], pair[:, 0, 1]
-    f770, e770 = pair[:, 1, 0], pair[:, 1, 1]
-    has_770 = (
-        np.isfinite(f770)
-        & np.isfinite(e770)
-        & (e770 > 0.0)
-        & (f770 > MIRI_MIN_SNR * e770)
+    bp = arch.band_phot.astype(np.float64)
+    f444, e444 = bp[:, ref_col, 0], bp[:, ref_col, 1]
+    f_m, e_m = bp[:, target_col, 0], bp[:, target_col, 1]
+    has_m = (
+        np.isfinite(f_m) & np.isfinite(e_m) & (e_m > 0.0) & (f_m > MIRI_MIN_SNR * e_m)
     )
     has_444_err = np.isfinite(e444) & (e444 > 0.0)
     if allow_f444w_limit:
-        seen = has_770 & has_444_err
+        seen = has_m & has_444_err
         denom = np.where(
             np.isfinite(f444),
             np.maximum(f444, MIRI_MIN_SNR * e444),
             MIRI_MIN_SNR * e444,
         )
     else:
-        seen = has_770 & has_444_err & np.isfinite(f444) & (f444 > MIRI_MIN_SNR * e444)
+        seen = has_m & has_444_err & np.isfinite(f444) & (f444 > MIRI_MIN_SNR * e444)
         denom = f444
-    safe_num = np.where(seen, f770, 1.0)
+    safe_num = np.where(seen, f_m, 1.0)
     safe_den = np.where(seen, denom, 1.0)
     return np.where(seen, np.log(safe_num / safe_den), np.nan)
 
 
-def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> Floats:
-    """Score the MIRI colour given morphology, with NaN where it is unmeasured."""
+def _miri_colour(arch: ExtractedArchive, *, allow_f444w_limit: bool = False) -> Floats:
+    """Return ln(F770W / F444W) in a 0.36-arcsec beam."""
+    return _miri_pair_colour(arch, -2, -1, allow_f444w_limit=allow_f444w_limit)
+
+
+def _miri_pair_tension(
+    ref_arch: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    ref_col: int,
+    target_col: int,
+) -> Floats:
     m_ref, m_bl = ref_arch.achrom_morph, blind_arch.achrom_morph
-    c_ref = _miri_colour(ref_arch, allow_f444w_limit=False)
+    c_ref = _miri_pair_colour(ref_arch, ref_col, target_col, allow_f444w_limit=False)
     ok = np.isfinite(c_ref)
     if m_ref is None or m_bl is None or int(np.sum(ok)) < MIN_STRATUM_ROWS:
         return np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
@@ -2609,15 +3218,38 @@ def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> F
     model = NonCircularTensionMLP(n_splits=TENSION_SPLITS, seed=42).fit(
         m_ref[ok], c_ref[ok], groups=fids[ok]
     )
-    c_exact = _miri_colour(blind_arch, allow_f444w_limit=False)
-    c_lim = _miri_colour(blind_arch, allow_f444w_limit=True)
-    # Upper-limit F444W gives a lower bound on ln(F770W/F444W). Keep only red
-    # limits above the predicted colour so shallow F444W never scores falsely blue.
+    c_exact = _miri_pair_colour(
+        blind_arch, ref_col, target_col, allow_f444w_limit=False
+    )
+    c_lim = _miri_pair_colour(blind_arch, ref_col, target_col, allow_f444w_limit=True)
     is_lim = np.isfinite(c_lim) & ~np.isfinite(c_exact)
     if np.any(is_lim):
         pred = model.predict(m_bl)[:, 0]
         c_lim = np.where(is_lim & (c_lim <= pred), np.nan, c_lim)
     return model.score(m_bl, c_lim)
+
+
+def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> Floats:
+    """Score univariate dual-beam MIRI colours given morphology."""
+    pairs: list[tuple[int, int]] = [(-2, -1)]
+    if (
+        ref_arch.band_phot is not None
+        and blind_arch.band_phot is not None
+        and ref_arch.band_phot.shape[1] == len(PHOT_BANDS)
+        and blind_arch.band_phot.shape[1] == len(PHOT_BANDS)
+    ):
+        pairs.append((-2, PHOT_F560W_COL))
+        pairs.extend((PHOT_TIER2_REF_COL, col) for col in PHOT_TIER2_MIRI_COLS)
+    scores = [
+        _miri_pair_tension(ref_arch, blind_arch, ref_col=rc, target_col=tc)
+        for rc, tc in pairs
+    ]
+    stacked = np.stack(scores, axis=0)
+    any_fin = np.any(np.isfinite(stacked), axis=0)
+    out = np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
+    if np.any(any_fin):
+        out[any_fin] = np.nanmax(stacked[:, any_fin], axis=0)
+    return out
 
 
 def _pair_surprisal(steer: _SteeredArchives) -> Floats:
@@ -2713,6 +3345,10 @@ class _BlindScores:
     spike: Floats | None = None
     sed_lnb: Float32s | None = None
     phot_ood: Floats | None = None
+    u_cohort_dist: Floats | None = None
+    veto_proba: Floats | None = None
+    has_hst: Bools | None = None
+    e3c_cols: tuple[str, ...] = ()
 
 
 def _rank_descending(scores: Floats, *, quarantine: Bools | None = None) -> Ints:
@@ -2726,12 +3362,17 @@ def _rank_descending(scores: Floats, *, quarantine: Bools | None = None) -> Ints
     return ranks
 
 
-def _coverage_strata(blind_arch: ExtractedArchive) -> Ints:
+def _coverage_strata(
+    blind_arch: ExtractedArchive, *, has_hst: Bools | None = None
+) -> Ints:
     has_sw = np.any(blind_arch.phot_vec[:, :2] != 0.0, axis=1).astype(np.intp)
     has_lw = np.any(blind_arch.phot_vec[:, 2:] != 0.0, axis=1).astype(np.intp)
     has_med = (blind_arch.u_obs[:, 8] >= 4.0).astype(np.intp)  # noqa: PLR2004 Medium-band survey threshold.
     has_miri = (blind_arch.u_obs[:, 9] > 0.0).astype(np.intp)
-    return np.asarray(has_sw * 8 + has_lw * 4 + has_med * 2 + has_miri, dtype=np.intp)
+    base = has_sw * 8 + has_lw * 4 + has_med * 2 + has_miri
+    if has_hst is not None and np.any(has_hst):
+        base = base + has_hst.astype(np.intp) * 16
+    return np.asarray(base, dtype=np.intp)
 
 
 def _flag_field_bursts(
@@ -2956,6 +3597,28 @@ def _report_row(
     }
 
 
+def _attach_optional_score_fields(
+    payload: dict[str, Any], blind_arch: ExtractedArchive, scores: _BlindScores
+) -> None:
+    if blind_arch.band_phot is not None:
+        payload["band_phot"] = blind_arch.band_phot
+    if blind_arch.compact_ratio is not None:
+        payload["compact_ratio"] = np.asarray(
+            blind_arch.compact_ratio, dtype=np.float32
+        )
+    if scores.sed_lnb is not None:
+        payload["sed_lnb"] = scores.sed_lnb
+        payload["sed_keys"] = np.array(SED_CLASS_KEYS)
+    if scores.e3c_cols:
+        payload["e3c_cols"] = np.array(scores.e3c_cols, dtype=np.str_)
+    if scores.has_hst is not None:
+        payload["has_hst"] = scores.has_hst.astype(np.bool_)
+    for key in ("sae_rho", "spike", "phot_ood", "u_cohort_dist", "veto_proba"):
+        val = getattr(scores, key)
+        if val is not None:
+            payload[key] = np.asarray(val, dtype=np.float32)
+
+
 def _save_blind_scores(
     dst: Path,
     blind_arch: ExtractedArchive,
@@ -3003,17 +3666,7 @@ def _save_blind_scores(
     }
     if prov:
         payload["provenance_json"] = np.array(json.dumps(prov, sort_keys=True))
-    if blind_arch.band_phot is not None:
-        payload["band_phot"] = blind_arch.band_phot
-    if scores.sae_rho is not None:
-        payload["sae_rho"] = scores.sae_rho.astype(np.float32)
-    if scores.spike is not None:
-        payload["spike"] = scores.spike.astype(np.float32)
-    if scores.sed_lnb is not None:
-        payload["sed_lnb"] = scores.sed_lnb
-        payload["sed_keys"] = np.array(SED_CLASS_KEYS)
-    if scores.phot_ood is not None:
-        payload["phot_ood"] = scores.phot_ood.astype(np.float32)
+    _attach_optional_score_fields(payload, blind_arch, scores)
     with written(dst) as tmp, tmp.open("wb") as fh:
         np.savez_compressed(fh, **payload)
 
@@ -3145,9 +3798,424 @@ def run_engine4_and_blind(  # noqa: PLR0913 The public runner has optional input
     )
 
 
-def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.stage_e34")
-    p.add_argument("mode", choices=("engine3", "engine4_blind"))
+@dataclass(frozen=True)
+class Engine4V7Options:
+    """Configure SAE-free v7 Engine 4 scoring, LSO veto, HST sidecar, and lanes."""
+
+    work_dir: Path
+    gold_catalog_path: Path | None = None
+    allow_overlap: bool = False
+    seed: int = 42
+    mahal_unit_norm: bool = False
+    hst_sidecar_ref: Path | None = None
+    hst_sidecar_blind: Path | None = None
+    veto_model: PhysicalArtifactVeto | None = None
+    band_match_ref: bool = False
+    provenance: dict[str, Any] | None = None
+
+
+def build_physical_veto_features(arch: ExtractedArchive) -> Floats:
+    """Build physical-only artefact features (no E3C scores and no embeddings)."""
+    n = len(arch.sample_ids)
+    spike = (
+        np.asarray(arch.spike, dtype=np.float64)
+        if arch.spike is not None
+        else np.zeros(n, dtype=np.float64)
+    )
+    morph = (
+        np.asarray(arch.achrom_morph, dtype=np.float64)
+        if arch.achrom_morph is not None
+        else np.zeros((n, 6), dtype=np.float64)
+    )
+    if arch.band_phot is not None:
+        bp = np.asarray(arch.band_phot[:, : len(SED_BANDS), :], dtype=np.float64)
+        ok = np.isfinite(bp[..., 0]) & np.isfinite(bp[..., 1]) & (bp[..., 1] > 0.0)
+        snr = np.where(ok, bp[..., 0] / np.maximum(bp[..., 1], 1e-12), 0.0)
+        n_det = np.sum(ok & (snr >= 3.0), axis=1).astype(np.float64)  # noqa: PLR2004 3-sigma detection.
+        max_snr = np.max(np.maximum(snr, 0.0), axis=1)
+    else:
+        n_det = np.zeros(n, dtype=np.float64)
+        max_snr = np.zeros(n, dtype=np.float64)
+    pv = np.where(arch.phot_vec != 0.0, arch.phot_vec.astype(np.float64), np.nan)
+    has_pv = np.any(np.isfinite(pv), axis=1)
+    pv_med = np.zeros(n, dtype=np.float64)
+    pv_iqr = np.zeros(n, dtype=np.float64)
+    if np.any(has_pv):
+        pv_med[has_pv] = np.nanmedian(pv[has_pv], axis=1)
+        pv_iqr[has_pv] = np.nanpercentile(pv[has_pv], 75, axis=1) - np.nanpercentile(
+            pv[has_pv], 25, axis=1
+        )
+    return np.column_stack([
+        spike,
+        arch.u_obs[:, U_WHT_STD],
+        arch.u_obs[:, U_VALID_FRAC],
+        morph,
+        (n_det >= 2.0).astype(np.float64),  # noqa: PLR2004 Multi-band indicator.
+        np.log1p(np.minimum(n_det, 4.0)),
+        np.log1p(np.maximum(max_snr, 0.0)),
+        pv_med,
+        pv_iqr,
+    ])
+
+
+def _mask_ref_to_blind_bands(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
+) -> ExtractedArchive:
+    if ref_arch.band_phot is None or blind_arch.band_phot is None:
+        return ref_arch
+    n_cols = min(ref_arch.band_phot.shape[1], blind_arch.band_phot.shape[1])
+    bl_seen = np.any(
+        np.isfinite(blind_arch.band_phot[:, :n_cols, 0])
+        & (blind_arch.band_phot[:, :n_cols, 1] > 0.0),
+        axis=0,
+    )
+    masked = ref_arch.band_phot.copy()
+    masked[:, :n_cols, :] = np.where(
+        bl_seen[None, :, None], masked[:, :n_cols, :], np.nan
+    )
+    return ExtractedArchive(
+        sample_ids=ref_arch.sample_ids,
+        field_names=ref_arch.field_names,
+        **{
+            k: (masked if k == "band_phot" else v)
+            for k, v in _archive_arrays(ref_arch).items()
+        },
+    )
+
+
+def _oas_surprise(
+    z_ref: AnyFloats | None,
+    z_query: AnyFloats | None,
+    *,
+    u_ref: Floats,
+    u_query: Floats,
+    unit_norm: bool,
+) -> Floats:
+    n_q = len(u_query)
+    if z_ref is None or z_query is None:
+        return np.zeros(n_q, dtype=np.float64)
+    ok_r, ok_q = np.any(z_ref != 0.0, axis=1), np.any(z_query != 0.0, axis=1)
+    if int(np.sum(ok_r)) < 8 or not np.any(ok_q):  # noqa: PLR2004 Need >= 8 ref rows.
+        return np.zeros(n_q, dtype=np.float64)
+    ridge = NuisanceRidgeResidualizer().fit(z_ref[ok_r], u_ref[ok_r])
+    zr = ridge.transform(z_ref[ok_r], u_ref[ok_r])
+    zq = ridge.transform(z_query[ok_q], u_query[ok_q])
+    raw = np.zeros(n_q, dtype=np.float64)
+    raw[ok_q] = OASMahalanobisModel(unit_norm=unit_norm).fit(zr).score(zq)
+    return evt_surprise(raw)
+
+
+def _cohort_ood_v7(
+    ref_arch: ExtractedArchive, blind_arch: ExtractedArchive
+) -> tuple[Floats, Floats, int]:
+    ridge = NuisanceRidgeResidualizer().fit(ref_arch.z_cls, ref_arch.u_obs)
+    ref_fids, ref_pm, bl_fids, bl_pm = _cohort_field_masks(
+        ref_arch.field_names, blind_arch.field_names
+    )
+    index = DeconfoundedReferenceIndex(
+        ridge.transform(ref_arch.z_cls, ref_arch.u_obs),
+        ReferenceMetadata(
+            ref_arch.ra_deg, ref_arch.dec_deg, ref_fids, ref_pm, ref_arch.u_obs
+        ),
+    )
+    res = index.query_cohort_ood(
+        ridge.transform(blind_arch.z_cls, blind_arch.u_obs),
+        ReferenceMetadata(
+            blind_arch.ra_deg, blind_arch.dec_deg, bl_fids, bl_pm, blind_arch.u_obs
+        ),
+        cohort=200,
+        k=15,
+        metric="euclidean",
+        return_u_dist=True,
+    )
+    raw, u_dist = cast("tuple[Floats, Floats]", res)
+    fin = np.isfinite(raw)
+    fill = float(np.median(raw[fin])) if np.any(fin) else 0.0
+    return np.where(fin, raw, fill), u_dist, int(np.sum(~fin))
+
+
+def _lobo_ood_v7(
+    ref_arch: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    hst_ref: tuple[Float32s, Float32s] | None,
+    hst_blind: tuple[Float32s, Float32s] | None,
+    seed: int,
+) -> Floats:
+    n = len(blind_arch.sample_ids)
+    if ref_arch.band_phot is None or blind_arch.band_phot is None:
+        return np.full(n, np.nan, dtype=np.float64)
+    n_sed = min(
+        len(SED_BANDS), ref_arch.band_phot.shape[1], blind_arch.band_phot.shape[1]
+    )
+    rf, re, lam, _ = merge_hst_with_jwst_sed(
+        ref_arch.band_phot[:, :n_sed, 0].astype(np.float64),
+        ref_arch.band_phot[:, :n_sed, 1].astype(np.float64),
+        jwst_lam=SED_LAM_UM[:n_sed],
+        jwst_dlam=SED_DLAM_UM[:n_sed],
+        hst_flux=None if hst_ref is None else hst_ref[0],
+        hst_err=None if hst_ref is None else hst_ref[1],
+    )
+    bf, be, _, _ = merge_hst_with_jwst_sed(
+        blind_arch.band_phot[:, :n_sed, 0].astype(np.float64),
+        blind_arch.band_phot[:, :n_sed, 1].astype(np.float64),
+        jwst_lam=SED_LAM_UM[:n_sed],
+        jwst_dlam=SED_DLAM_UM[:n_sed],
+        hst_flux=None if hst_blind is None else hst_blind[0],
+        hst_err=None if hst_blind is None else hst_blind[1],
+    )
+    lobo = PhotometricLOBOModel(seed=seed).fit(
+        rf, re, lam_um=lam, groups=_field_ids(ref_arch.field_names)
+    )
+    return lobo.score(bf, be)
+
+
+def _append_audit_lane(
+    top_rows: list[dict[str, Any]],
+    blind_arch: ExtractedArchive,
+    scores: _BlindScores,
+    *,
+    total_budget: int,
+) -> list[dict[str, Any]]:
+    flagged = np.flatnonzero(scores.quarantine)
+    n_audit = (
+        min(len(flagged), max(1, round(total_budget * AUDIT_LANE_FRAC)))
+        if len(flagged)
+        else 0
+    )
+    if n_audit == 0:
+        return top_rows
+    order = flagged[np.argsort(-scores.combined[flagged], kind="stable")[:n_audit]]
+    kept = top_rows[: max(0, total_budget - n_audit)]
+    for idx in order.tolist():
+        kept.append({
+            "rank": len(kept) + 1,
+            "lane": "quarantined_audit",
+            **_report_row(blind_arch, scores, int(idx)),
+        })
+    return kept
+
+
+def _score_v7_components(
+    ref_use: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    opts: Engine4V7Options,
+    hst_r: tuple[Float32s, Float32s] | None,
+    hst_b: tuple[Float32s, Float32s] | None,
+) -> tuple[Floats, dict[str, Any]]:
+    n = len(blind_arch.sample_ids)
+    cohort, u_dist, cohort_nan = _cohort_ood_v7(ref_use, blind_arch)
+    mahal = np.max(
+        [
+            _oas_surprise(
+                ref_use.z_cls,
+                blind_arch.z_cls,
+                u_ref=ref_use.u_obs,
+                u_query=blind_arch.u_obs,
+                unit_norm=opts.mahal_unit_norm,
+            ),
+            _oas_surprise(
+                ref_use.z_layers,
+                blind_arch.z_layers,
+                u_ref=ref_use.u_obs,
+                u_query=blind_arch.u_obs,
+                unit_norm=opts.mahal_unit_norm,
+            ),
+            _oas_surprise(
+                ref_use.z_band,
+                blind_arch.z_band,
+                u_ref=ref_use.u_obs,
+                u_query=blind_arch.u_obs,
+                unit_norm=opts.mahal_unit_norm,
+            ),
+        ],
+        axis=0,
+    )
+    patch = _oas_surprise(
+        ref_use.z_patch,
+        blind_arch.z_patch,
+        u_ref=ref_use.u_obs,
+        u_query=blind_arch.u_obs,
+        unit_norm=opts.mahal_unit_norm,
+    )
+    if blind_arch.patch_peak is not None:
+        patch = np.maximum(patch, evt_surprise(blind_arch.patch_peak))
+    learned, phot_ood, tension_r2 = _learned_tension_bundle(ref_use, blind_arch)
+    sed_surp, sed_lnb = _sed_bayes_table(
+        blind_arch.band_phot,
+        n,
+        achrom_morph=blind_arch.achrom_morph,
+        compact_ratio=blind_arch.compact_ratio,
+        hst_flux=None if hst_b is None else hst_b[0],
+        hst_err=None if hst_b is None else hst_b[1],
+        field_names=blind_arch.field_names,
+    )
+    components = np.stack([
+        cohort,
+        mahal,
+        patch,
+        np.max([evt_surprise(c) for c in blind_arch.e3c_scores.T], axis=0),
+        np.zeros(n, dtype=np.float64),
+        np.max(
+            [
+                learned,
+                evt_surprise(
+                    _lobo_ood_v7(
+                        ref_use,
+                        blind_arch,
+                        hst_ref=hst_r,
+                        hst_blind=hst_b,
+                        seed=opts.seed,
+                    )
+                ),
+                sed_surp,
+            ],
+            axis=0,
+        ),
+        np.zeros(n, dtype=np.float64),
+    ])
+    return components, {
+        "u_dist": u_dist,
+        "cohort_nan": cohort_nan,
+        "tension_r2": tension_r2,
+        "sed_lnb": sed_lnb,
+        "phot_ood": phot_ood,
+    }
+
+
+def _assemble_v7_scores(
+    blind_arch: ExtractedArchive,
+    components: Floats,
+    diag: dict[str, Any],
+    *,
+    opts: Engine4V7Options,
+    has_hst: Bools | None,
+) -> _BlindScores:
+    n = len(blind_arch.sample_ids)
+    fids = _field_ids(blind_arch.field_names, offset=BLIND_FIELD_OFFSET)
+    combined = _fuse_components_by_field(
+        components[list(FUSED_COMPONENTS_V7)],
+        fids,
+        weights=FAMILY_WEIGHTS_V7,
+        strata=_coverage_strata(blind_arch, has_hst=has_hst),
+    )
+    spike = (
+        np.clip(blind_arch.spike.astype(np.float64), 0.0, 1.0)
+        if blind_arch.spike is not None
+        else np.zeros(n, dtype=np.float64)
+    )
+    if opts.veto_model is not None:
+        x_phys = build_physical_veto_features(blind_arch)
+        veto_p = opts.veto_model.predict_proba(x_phys)
+        quar = opts.veto_model.quarantine_mask(x_phys)
+    else:
+        veto_p = spike
+        quar = spike >= SPIKE_FLAG_MIN
+    quar = _spatial_burst_quarantine(
+        blind_arch, fids=fids, combined=combined, rho_art=veto_p, quarantine=quar
+    )
+    return _BlindScores(
+        ax1=np.maximum(evt_surprise(components[0]), components[1]),
+        ax2=components[3],
+        ax3=np.zeros(n, dtype=np.float64),
+        ax4=components[5],
+        ax_patch=components[2],
+        components=components,
+        combined=combined,
+        ranks=_rank_descending(combined, quarantine=quar),
+        rho_art=np.zeros(n, dtype=np.float64),
+        quarantine=quar,
+        fids=fids,
+        spike=spike,
+        sed_lnb=diag["sed_lnb"],
+        phot_ood=diag["phot_ood"],
+        u_cohort_dist=diag["u_dist"],
+        veto_proba=veto_p,
+        has_hst=has_hst,
+        e3c_cols=E3C_COLS if blind_arch.e3c_scores.shape[1] == E3C_NUM_COLS else (),
+    )
+
+
+def run_engine4_v7(
+    ref_arch: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    opts: Engine4V7Options,
+) -> dict[str, Any]:
+    """Run SAE-free v7 Engine 4 with quarantine veto, OAS, LOBO, and HST sidecar."""
+    if not ref_arch.sample_ids or not blind_arch.sample_ids:
+        msg = "Need objects in both reference and blind archives."
+        raise ValueError(msg)
+    min_sep = _verify_sky_disjoint(
+        ref_arch, blind_arch, allow_overlap=opts.allow_overlap
+    )
+    ref_use = (
+        _mask_ref_to_blind_bands(ref_arch, blind_arch)
+        if opts.band_match_ref
+        else ref_arch
+    )
+    hst_r = (
+        load_hst_sidecar(opts.hst_sidecar_ref, ref_use.sample_ids)[:2]
+        if opts.hst_sidecar_ref is not None
+        else None
+    )
+    hst_b_all = (
+        load_hst_sidecar(opts.hst_sidecar_blind, blind_arch.sample_ids)
+        if opts.hst_sidecar_blind is not None
+        else None
+    )
+    components, diag = _score_v7_components(
+        ref_use,
+        blind_arch,
+        opts=opts,
+        hst_r=hst_r,
+        hst_b=None if hst_b_all is None else (hst_b_all[0], hst_b_all[1]),
+    )
+    scores = _assemble_v7_scores(
+        blind_arch,
+        components,
+        diag,
+        opts=opts,
+        has_hst=None if hst_b_all is None else hst_b_all[2],
+    )
+    summary: dict[str, Any] = {
+        "engine4_version": "v7",
+        "seed": opts.seed,
+        "n_ref": len(ref_use.sample_ids),
+        "field_counts": {
+            "ref": dict(sorted(Counter(ref_use.field_names).items())),
+            "blind": dict(sorted(Counter(blind_arch.field_names).items())),
+        },
+        "min_ref_blind_sep_arcsec": round(min_sep, 2),
+        "tension_r2": round(float(diag["tension_r2"]), 4),
+        "cohort_nan": int(diag["cohort_nan"]),
+        "hst_bands": list(HST_BANDS) if hst_b_all is not None else [],
+        "band_match_ref": opts.band_match_ref,
+        "mahal_unit_norm": opts.mahal_unit_norm,
+        **(opts.provenance or {}),
+    }
+    opts.work_dir.mkdir(parents=True, exist_ok=True)
+    report = _write_blind_outputs(
+        opts.work_dir,
+        blind_arch,
+        scores=scores,
+        summary=summary,
+        gold_catalog_path=opts.gold_catalog_path,
+    )
+    report["top200_shortlist"] = _append_audit_lane(
+        report["top200_shortlist"],
+        blind_arch,
+        scores,
+        total_budget=min(TOP_SHORTLIST, len(blind_arch.sample_ids)),
+    )
+    with written(opts.work_dir / "blind_discovery_report.json") as tmp:
+        tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def _add_e34_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("mode", choices=("engine3", "engine4_blind", "phys_only"))
     p.add_argument(
         "--preset",
         choices=tuple(dict.fromkeys((*BACKBONE_PRESETS, *RESIDUAL_PRESETS))),
@@ -3162,14 +4230,25 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--work-dir", type=Path, default=Path("/content/tierb_e34"))
     p.add_argument("--steps", type=int, default=None)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--max-wall-s", type=float, default=None)
     p.add_argument("--max-ref", type=int, default=0, help="0 reads every object")
     p.add_argument("--max-blind", type=int, default=0, help="0 reads every object")
+    p.add_argument("--split", type=str, default="train")
+    p.add_argument("--compute-e3c", action="store_true")
+    p.add_argument("--e3c-v7", action="store_true")
+    p.add_argument("--phys-cache-dir", type=Path, default=None)
     p.add_argument(
         "--drop-ref-overlap",
         action="store_true",
         help="drop reference rows within 60 arcsec of blind sky before scoring",
     )
     p.add_argument("--hf-repo", type=str, default=None)
+
+
+def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.stage_e34")
+    _add_e34_flags(p)
     args = p.parse_args(argv)
     if args.mode == "engine4_blind":
         if args.preset not in BACKBONE_PRESETS:
@@ -3179,7 +4258,7 @@ def _parse_e34_args(argv: list[str] | None) -> argparse.Namespace:
         if args.blind_manifest is None:
             p.error("engine4_blind requires --blind-manifest")
         args.steps = DEFAULT_SAE_STEPS if args.steps is None else args.steps
-    else:
+    elif args.mode == "engine3":
         args.preset = "het_35m" if args.preset == "vit_l_plus_36" else args.preset
         if args.preset not in RESIDUAL_PRESETS:
             p.error(f"engine3 requires a residual preset, got {args.preset!r}")
@@ -3196,7 +4275,11 @@ def _run_engine3_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, f
         device=dev,
         seed=args.seed,
         hf_repo=args.hf_repo,
+        batch_size=args.batch_size,
+        max_wall_s=args.max_wall_s,
     )
+    if stats.get("wall_stopped", 0.0) > 0.0:
+        return stats
     stem = (
         f"{args.preset}_bf16"
         if args.seed == 42  # noqa: PLR2004 Default seed keeps legacy filename.
@@ -3300,7 +4383,31 @@ def _filter_ref_overlap(
     return filtered, dropped
 
 
+def _run_phys_only_cli(args: argparse.Namespace) -> dict[str, Any]:
+    arch = extract_physics_archive(
+        args.img_manifest,
+        work_dir=args.work_dir,
+        split=args.split,
+        max_objects=args.max_ref,
+        compute_e3c=args.compute_e3c,
+        e3c_v7=args.e3c_v7,
+    )
+    return {
+        "mode": "phys_only",
+        "split": args.split,
+        "n_objects": len(arch.sample_ids),
+        "cache_dir": str(args.work_dir / f"cache_phys_{args.split}"),
+        "cache_version": CACHE_VERSION,
+    }
+
+
 def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, Any]:
+    if dev.type == "cuda":
+        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle.
+            configure_cuda_runtime,
+        )
+
+        configure_cuda_runtime()
     backbone_sha = file_sha256(args.backbone_ckpt)
     backbone, readout = _load_backbone_and_readout(
         args.preset, args.backbone_ckpt, e2_ckpt=args.e2_ckpt, dev=dev
@@ -3319,6 +4426,9 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
                 split="train",
                 max_objects=limit,
                 compute_e3c=is_blind,
+                e3c_v7=args.e3c_v7,
+                phys_cache_dir=args.phys_cache_dir,
+                backbone_sha256=backbone_sha,
             ),
         )
         for manifest, limit, is_blind in (
@@ -3352,13 +4462,20 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the CLI for Engine 3, Engine 4, and Blind 4-Field Discovery."""
+    """Run the CLI for Engine 3, Engine 4, and CPU physics extraction."""
     args = _parse_e34_args(argv)
     args.work_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "phys_only":
+        sys.stdout.write(json.dumps(_run_phys_only_cli(args), indent=2) + "\n")
+        return 0
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    run = _run_engine3_cli if args.mode == "engine3" else _run_engine4_cli
-    sys.stdout.write(json.dumps(run(args, dev), indent=2) + "\n")
-    return 0
+    res = (
+        _run_engine3_cli(args, dev)
+        if args.mode == "engine3"
+        else _run_engine4_cli(args, dev)
+    )
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    return WALL_STOP_EXIT_CODE if res.get("wall_stopped", 0.0) > 0.0 else 0
 
 
 if __name__ == "__main__":

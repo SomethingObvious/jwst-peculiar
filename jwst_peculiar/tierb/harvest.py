@@ -13,11 +13,13 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import sqlite3
 import sys
 import tarfile
 import tempfile
+import threading
 from typing import TYPE_CHECKING, Any
 import urllib.parse
 import urllib.request
@@ -75,11 +77,33 @@ SHUFFLE_BUFFER_SAMPLES = 2048
 # downstream scoring enforces strict_blind / ref_overlap_dropped checks instead.
 DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
     (150.12, 2.25, 1200.0),  # PRIMER-COSMOS is a blind holdout core.
-    (3.59, -30.39, 600.0),  # Abell 2744 is a blind holdout core.
+    (3.59, -30.39, 720.0),  # Abell 2744 is widened past abell2744par (570.8").
     (24.35, -8.45, 360.0),  # WHL0137 / Sunrise is a blind holdout core.
     (110.83, -73.45, 360.0),  # SMACS 0723 is a blind holdout core.
 )
-_BLIND_GUARD = SplitManifest(list(DEFAULT_BLIND_HOLDOUTS))
+FRESH_HOLDOUT_LOCKOUTS: tuple[tuple[float, float, float], ...] = (
+    (34.35, -5.18, 1800.0),  # MINERVA-UDS DR0 stays training- and ref-disjoint.
+    (215.949, 24.078, 900.0),  # CANUCS MACS 1423 is the fresh Phase 3 holdout.
+)
+_BLIND_GUARD = SplitManifest([*DEFAULT_BLIND_HOLDOUTS, *FRESH_HOLDOUT_LOCKOUTS])
+_LOCAL_EXCLUDED_TOKENS = (
+    "bgsub",
+    "bcgmodel",
+    "psfconv",
+    "jwst_niriss",
+    "hst_wfc3",
+)
+_SKY_WHT_BLOCK = 64
+_SKY_WHT_MIN_PIX = 16
+_BRIGHT_SNR_CUT = 3.0
+_POISSON_DIP_RATIO = 0.85
+_STRIPE_MIN_LINE_PIX = 32
+_STRIPE_MAX_Z = 6.0
+_DEAD_BAND_MIN_SNR = 2.0
+_QUALITY_MIN_SOURCES = 10
+_QUALITY_MAX_SOURCES = 200
+_QUALITY_HALF_BOX = 2
+_MAD_TO_SIGMA = 1.4826
 _HREF_RE = re.compile(
     r'href=["\'](https://s3\.amazonaws\.com/grizli-v2/JwstMosaics/v7/[^"\']+)["\']'
 )
@@ -222,6 +246,23 @@ def fetch_dja_v7_index(url: str = DJA_V7_INDEX_URL) -> dict[str, DjaFieldAssets]
     return parse_dja_v7_index(html_text)
 
 
+def _apply_catalog_quality_masks(
+    cols: dict[str, str], getter: Callable[[str], Any], ok: npt.NDArray[np.bool_]
+) -> npt.NDArray[np.bool_]:
+    if "flag" in cols:
+        # SEP bit 1 (0x01) marks deblended sources (arcs, pairs), not defects.
+        ok &= (np.asarray(getter(cols["flag"]), dtype=np.int64) & ~1) == 0
+    for zero_col in ("flag_artifact", "flag_high_bcgcontami", "warn_flag"):
+        if zero_col in cols:
+            vals = np.asarray(getter(cols[zero_col]), dtype=np.float64)
+            ok &= np.isfinite(vals) & (vals == 0.0)
+    for one_col in ("use_phot", "flag_nircam"):
+        if one_col in cols:
+            vals = np.asarray(getter(cols[one_col]), dtype=np.float64)
+            ok &= np.isfinite(vals) & (vals == 1.0)
+    return ok
+
+
 def _read_phot_catalog(
     phot_path: Path, *, max_sources: int, seed: int
 ) -> tuple[Floats, Floats]:
@@ -235,13 +276,9 @@ def _read_phot_catalog(
             raise ValueError(msg)
         ra = np.asarray(data[cols["ra"]], dtype=np.float64)
         dec = np.asarray(data[cols["dec"]], dtype=np.float64)
-        ok = np.isfinite(ra) & np.isfinite(dec)
-        if "flag" in cols:
-            # SEP bit 1 (0x01) marks deblended sources (arcs, pairs), not defects.
-            ok &= (np.asarray(data[cols["flag"]], dtype=np.int64) & ~1) == 0
-        if "flag_artifact" in cols:
-            fa = np.asarray(data[cols["flag_artifact"]], dtype=np.float64)
-            ok &= np.isfinite(fa) & (fa == 0.0)
+        ok = _apply_catalog_quality_masks(
+            cols, lambda name: data[name], np.isfinite(ra) & np.isfinite(dec)
+        )
         ra, dec = ra[ok], dec[ok]
     if max_sources > 0 and len(ra) > max_sources:
         rng = np.random.default_rng(seed)
@@ -266,21 +303,166 @@ def _read_first_image(path: Path) -> tuple[npt.NDArray[np.float32], Any]:
         return np.asarray(hdu.data, dtype=np.float32), hdu.header
 
 
-def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
-    raw_f, hdr = _read_first_image(sci_path)
-    raw_w, _ = _read_first_image(wht_path)
-    wcs = sky_wcs(hdr)
-    pix_arcsec = arcsec_per_pixel(wcs)
-    # Missing BUNIT must fall through to the 10 nJy fallback instead of silently
-    # assuming MJy/sr (which would bias fluxes by 4x-15x).
-    scale = to_mjy_sr(hdr) if "BUNIT" in hdr and str(hdr["BUNIT"]).strip() else None
-    if scale is None or scale <= 0.0:
-        # Shards hold MJy/sr only, so an unusable BUNIT is read as the DJA 10 nJy.
+def _read_i2d_sci_wht(
+    path: Path,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], Any]:
+    with fits.open(path, memmap=False) as hdul:
+        h_any: Any = hdul
+        sci_hdu = h_any["SCI"]
+        wht_hdu = h_any["WHT"]
+        return (
+            np.asarray(sci_hdu.data, dtype=np.float32),
+            np.asarray(wht_hdu.data, dtype=np.float32),
+            sci_hdu.header,
+        )
+
+
+def _repair_poisson_wht_blocks(
+    wht: npt.NDArray[np.float32],
+    sky: npt.NDArray[np.bool_],
+    bright: npt.NDArray[np.bool_],
+    *,
+    w_global: float,
+) -> npt.NDArray[np.float32]:
+    h, w = wht.shape
+    out = wht.copy()
+    for y0 in range(0, h, _SKY_WHT_BLOCK):
+        y1 = min(h, y0 + _SKY_WHT_BLOCK)
+        for x0 in range(0, w, _SKY_WHT_BLOCK):
+            x1 = min(w, x0 + _SKY_WHT_BLOCK)
+            b_tile = bright[y0:y1, x0:x1]
+            if not np.any(b_tile):
+                continue
+            s_tile = sky[y0:y1, x0:x1]
+            w_tile = out[y0:y1, x0:x1]
+            w_loc = (
+                float(np.median(w_tile[s_tile]))
+                if int(np.sum(s_tile)) >= _SKY_WHT_MIN_PIX
+                else w_global
+            )
+            dip = b_tile & (w_tile < _POISSON_DIP_RATIO * w_loc)
+            if np.any(dip):
+                w_tile[dip] = np.float32(w_loc)
+    return out
+
+
+def reconstruct_sky_wht(
+    flux: npt.NDArray[np.floating[Any]],
+    wht_or_rms: npt.NDArray[np.floating[Any]],
+    *,
+    is_rms: bool = False,
+) -> npt.NDArray[np.float32]:
+    """Reconstruct sky-only inverse-variance weight by undoing Poisson source dips."""
+    f_arr = np.asarray(flux, dtype=np.float32)
+    raw = np.asarray(wht_or_rms, dtype=np.float32)
+    valid = np.isfinite(f_arr) & np.isfinite(raw) & (raw > 0.0)
+    wht = np.where(valid, 1.0 / np.square(raw) if is_rms else raw, 0.0).astype(
+        np.float32
+    )
+    snr = np.where(valid, f_arr * np.sqrt(np.maximum(wht, 0.0)), 0.0)
+    sky = valid & (np.abs(snr) <= _BRIGHT_SNR_CUT)
+    bright = valid & (snr > _BRIGHT_SNR_CUT)
+    if int(np.sum(sky)) < _SKY_WHT_MIN_PIX or not np.any(bright):
+        return wht
+    return _repair_poisson_wht_blocks(
+        wht, sky, bright, w_global=float(np.median(wht[sky]))
+    )
+
+
+def _axis_stripe_z(
+    z_sky: npt.NDArray[np.float64], sky_mask: npt.NDArray[np.bool_], axis: int
+) -> float:
+    counts = np.sum(sky_mask, axis=axis)
+    good = counts >= _STRIPE_MIN_LINE_PIX
+    if int(np.sum(good)) < _STRIPE_MIN_LINE_PIX:
+        return 0.0
+    masked = np.where(sky_mask, z_sky, np.nan)
+    meds = np.nanmedian(masked, axis=axis)[good]
+    mad_lines = float(np.median(np.abs(meds - float(np.median(meds)))))
+    return mad_lines * math.sqrt(float(np.median(counts[good])))
+
+
+def _median_bright_peak_snr(
+    z: npt.NDArray[np.float64],
+    wcs: Any,  # noqa: ANN401 astropy has no types
+    coords: tuple[Floats, Floats] | None,
+) -> float:
+    if coords is None or len(coords[0]) < _QUALITY_MIN_SOURCES:
+        return math.nan
+    h_img, w_img = z.shape
+    xs, ys = wcs.all_world2pix(coords[0], coords[1], 0)
+    hb = _QUALITY_HALF_BOX
+    peaks = [
+        float(np.max(z[iy - hb : iy + hb + 1, ix - hb : ix + hb + 1]))
+        for cx, cy in zip(xs, ys, strict=True)
+        if hb <= (ix := round(float(cx))) < w_img - hb
+        and hb <= (iy := round(float(cy))) < h_img - hb
+    ]
+    if len(peaks) < _QUALITY_MIN_SOURCES:
+        return math.nan
+    top = np.sort(np.asarray(peaks, dtype=np.float64))[-_QUALITY_MAX_SOURCES:]
+    return float(np.median(top))
+
+
+def check_mosaic_band_quality(
+    mos: _LoadedMosaic,
+    coords: tuple[Floats, Floats] | None = None,
+) -> tuple[bool, dict[str, float]]:
+    """Flag dead-flux or strongly striped mosaics before shard harvesting."""
+    valid = np.isfinite(mos.flux) & np.isfinite(mos.wht) & (mos.wht > 0.0)
+    z = np.where(valid, mos.flux * np.sqrt(np.maximum(mos.wht, 0.0)), 0.0).astype(
+        np.float64
+    )
+    sky = valid & (np.abs(z) <= _BRIGHT_SNR_CUT)
+    sky_vals = z[sky]
+    sky_mad = (
+        float(np.median(np.abs(sky_vals - float(np.median(sky_vals)))))
+        if sky_vals.size >= _SKY_WHT_MIN_PIX
+        else 0.0
+    )
+    stripe_z = (
+        max(_axis_stripe_z(z, sky, axis=1), _axis_stripe_z(z, sky, axis=0))
+        / max(sky_mad, 1e-6)
+        if sky_mad > 0.0
+        else 0.0
+    )
+    med_peak_snr = _median_bright_peak_snr(z, mos.wcs, coords)
+    dead = math.isfinite(med_peak_snr) and med_peak_snr < _DEAD_BAND_MIN_SNR
+    metrics = {
+        "sky_sigma_mad": sky_mad * _MAD_TO_SIGMA,
+        "stripe_z": stripe_z,
+        "med_peak_snr": med_peak_snr,
+    }
+    return (not dead and stripe_z <= _STRIPE_MAX_Z), metrics
+
+
+def _resolve_bunit_scale(sci_path: Path, hdr: Any, pix_arcsec: float) -> float:  # noqa: ANN401 astropy has no types
+    raw_bunit = str(hdr.get("BUNIT", "")).strip() if "BUNIT" in hdr else ""
+    if not raw_bunit:
+        # Missing BUNIT falls back to DJA 10 nJy/px rather than silent MJy/sr.
         warnings.warn(
             f"{sci_path} has an unusable BUNIT. Assuming DJA 10 nJy per pixel.",
-            stacklevel=2,
+            stacklevel=3,
         )
-        scale = 10.0 / (pix_arcsec**2 * MJY_SR_TO_NJY_ARCSEC2)
+        return 10.0 / (pix_arcsec**2 * MJY_SR_TO_NJY_ARCSEC2)
+    scale = to_mjy_sr(hdr)
+    if scale is None or scale <= 0.0:
+        msg = f"{sci_path} has unrecognised BUNIT {raw_bunit!r}."
+        raise ValueError(msg)
+    return scale
+
+
+def _load_fits_pair(sci_path: Path, wht_path: Path) -> _LoadedMosaic:
+    if sci_path == wht_path:
+        raw_f, raw_w, hdr = _read_i2d_sci_wht(sci_path)
+    else:
+        raw_f, hdr = _read_first_image(sci_path)
+        raw_w, _ = _read_first_image(wht_path)
+        if "_rms.fits" in wht_path.name.lower():
+            raw_w = reconstruct_sky_wht(raw_f, raw_w, is_rms=True)
+    wcs = sky_wcs(hdr)
+    pix_arcsec = arcsec_per_pixel(wcs)
+    scale = _resolve_bunit_scale(sci_path, hdr, pix_arcsec)
     raw_f *= np.float32(scale)
     raw_w /= np.float32(scale**2)
     w_cal, _, _ = calibrate_sky_noise(raw_f, raw_w, inplace=True)
@@ -647,20 +829,44 @@ _LOCAL_BAND_RE = re.compile(
 )
 
 
-def discover_local_band_pairs(local_dir: Path) -> dict[str, tuple[Path, Path]]:
-    """Discover local science/weight FITS pairs (DJA v7/v8, MINERVA, COSMOS-Web)."""
+def _match_weight_companion(sci: Path) -> Path | None:
+    low = sci.name.lower()
+    if low.endswith(("_i2d.fits", "_i2d.fits.gz")):
+        return sci
+    if not low.endswith(("_sci.fits", "_sci.fits.gz")):
+        return None
+    for suffix in ("_wht", "_rms"):
+        cand = sci.with_name(
+            re.sub(
+                r"_sci(\.fits(?:\.gz)?)$",
+                rf"{suffix}\1",
+                sci.name,
+                flags=re.IGNORECASE,
+            )
+        )
+        if cand.is_file():
+            return cand
+    return None
+
+
+def discover_local_band_pairs(
+    local_dir: Path,
+    *,
+    name_tokens: tuple[str, ...] = (),
+) -> dict[str, tuple[Path, Path]]:
+    """Discover local science/weight FITS pairs (DJA, MINERVA, CANUCS, COSMOS-Web)."""
     pairs: dict[str, tuple[Path, Path]] = {}
+    req_tokens = tuple(tok.lower() for tok in name_tokens)
     for sci in sorted(local_dir.iterdir()):
         if not sci.is_file():
             continue
         low = sci.name.lower()
-        if not (low.endswith(("_sci.fits", "_sci.fits.gz"))):
+        if any(tok in low for tok in _LOCAL_EXCLUDED_TOKENS):
             continue
-        wht_name = re.sub(
-            r"_sci(\.fits(?:\.gz)?)$", r"_wht\1", sci.name, flags=re.IGNORECASE
-        )
-        wht = sci.with_name(wht_name)
-        if not wht.is_file():
+        if req_tokens and not all(tok in low for tok in req_tokens):
+            continue
+        wht = _match_weight_companion(sci)
+        if wht is None:
             continue
         all_hits = [m.group(1).lower() for m in _LOCAL_BAND_RE.finditer(sci.name)]
         if all_hits and all_hits[-1] in BAND_REGISTRY:
@@ -713,10 +919,9 @@ def _load_local_coords(
             raise ValueError(msg)
         ra = df[cols["ra"]].to_numpy(dtype=np.float64)
         dec = df[cols["dec"]].to_numpy(dtype=np.float64)
-        ok = np.isfinite(ra) & np.isfinite(dec)
-        if "flag_artifact" in cols:
-            fa = df[cols["flag_artifact"]].to_numpy(dtype=np.float64)
-            ok &= np.isfinite(fa) & (fa == 0.0)
+        ok = _apply_catalog_quality_masks(
+            cols, lambda name: df[name].to_numpy(), np.isfinite(ra) & np.isfinite(dec)
+        )
         ra, dec = ra[ok], dec[ok]
         if max_sources > 0 and len(ra) > max_sources:
             rng = np.random.default_rng(seed)
@@ -849,45 +1054,61 @@ def harvest_dja_field(
             store.close()
 
 
-def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
-    """Unpack one `.npz` sample from MJy/sr to nJy per pixel with a D4 transform."""
-    with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as npz:
-        blob = np.asarray(npz["packed_blob"], dtype=np.uint8)
-        lens = np.asarray(npz["packed_lens"], dtype=np.int64).tolist()
-        stream_id = torch.from_numpy(np.asarray(npz["stream_id"], dtype=np.int64))
-        band_slot = torch.from_numpy(np.asarray(npz["band_slot"], dtype=np.int64))
-        m_opt = torch.from_numpy(np.asarray(npz["m_opt"], dtype=np.float32))
-        src_pix = (
-            torch.from_numpy(np.asarray(npz["src_pix_arcsec"], dtype=np.float32))
-            if "src_pix_arcsec" in npz
-            else None
-        )
+def _unpack_blob_pairs(
+    blob: npt.NDArray[np.uint8], lens: list[int], m_opt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     flux_list, wht_list = [], []
     off = 0
-    for ln in lens:
+    for b_i, ln in enumerate(lens):
         f_i, w_i = unpack_sanitized_pair(bytes(blob[off : off + ln].tobytes()))
         off += ln
         flux_list.append(f_i)
         wht_list.append(w_i)
-    # The stored depth sits at its -6 clip in MJy/sr, so the weights replace it.
-    for b_i, w_i in enumerate(wht_list):
         seen = w_i[w_i > 0.0]
         if seen.size:
+            # The stored depth sits at its -6 clip in MJy/sr, so weights replace it.
             m_opt[b_i, 4] = log_depth(
                 MJY_SR_TO_NJY_PIX / math.sqrt(float(np.median(seen)))
             )
-    out: dict[str, torch.Tensor] = {
-        "flux": apply_d4_transform(torch.from_numpy(np.stack(flux_list)), d4_k)
-        * MJY_SR_TO_NJY_PIX,
-        "wht": apply_d4_transform(torch.from_numpy(np.stack(wht_list)), d4_k)
-        / MJY_SR_TO_NJY_PIX**2,
-        "m_opt": m_opt,
-        "stream_id": stream_id,
-        "band_slot": band_slot,
-    }
-    if src_pix is not None:
-        out["src_pix_arcsec"] = src_pix
+    return torch.from_numpy(np.stack(flux_list)), torch.from_numpy(np.stack(wht_list))
+
+
+def _unpack_sample_payload(
+    raw_bytes: bytes,
+    *,
+    d4_k: int,
+    check_blind: bool = False,
+    source_label: str = "",
+) -> dict[str, torch.Tensor]:
+    """Unpack one `.npz` sample in a single archive read, optionally checking blind."""
+    with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as npz:
+        if check_blind:
+            ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
+            dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
+            if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
+                msg = f"{source_label} lies in a blind cone."
+                raise RuntimeError(msg)
+        blob = np.asarray(npz["packed_blob"], dtype=np.uint8)
+        lens = np.asarray(npz["packed_lens"], dtype=np.int64).tolist()
+        m_opt = torch.from_numpy(np.asarray(npz["m_opt"], dtype=np.float32))
+        out: dict[str, torch.Tensor] = {
+            "m_opt": m_opt,
+            "stream_id": torch.from_numpy(np.asarray(npz["stream_id"], dtype=np.int64)),
+            "band_slot": torch.from_numpy(np.asarray(npz["band_slot"], dtype=np.int64)),
+        }
+        if "src_pix_arcsec" in npz:
+            out["src_pix_arcsec"] = torch.from_numpy(
+                np.asarray(npz["src_pix_arcsec"], dtype=np.float32)
+            )
+    flux_t, wht_t = _unpack_blob_pairs(blob, lens, m_opt)
+    out["flux"] = apply_d4_transform(flux_t, d4_k) * MJY_SR_TO_NJY_PIX
+    out["wht"] = apply_d4_transform(wht_t, d4_k) / MJY_SR_TO_NJY_PIX**2
     return out
+
+
+def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
+    """Unpack one `.npz` sample from MJy/sr to nJy per pixel with a D4 transform."""
+    return _unpack_sample_payload(raw_bytes, d4_k=d4_k, check_blind=False)
 
 
 def collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
@@ -928,18 +1149,40 @@ def iter_tar_npz(
 
 
 def _iter_tar_samples(
-    tar_path: Path, rng: np.random.Generator, *, shuffle: bool = True
+    tar_path: Path,
+    rng: np.random.Generator,
+    *,
+    shuffle: bool = True,
+    pool: ThreadPoolExecutor | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     try:
-        for name, raw in iter_tar_npz(tar_path, rng=rng if shuffle else None):
-            with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
-                ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
-                dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
-            # RuntimeError bypasses the corrupt-shard handler below.
-            if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
-                msg = f"{name} in {tar_path.name} lies in a blind cone."
-                raise RuntimeError(msg)
-            yield unpack_sample_dict(raw, d4_k=int(rng.integers(0, 8)))
+        items = iter_tar_npz(tar_path, rng=rng if shuffle else None)
+        if pool is None:
+            for name, raw in items:
+                yield _unpack_sample_payload(
+                    raw,
+                    d4_k=int(rng.integers(0, 8)),
+                    check_blind=True,
+                    source_label=f"{name} in {tar_path.name}",
+                )
+            return
+        chunk_size = 32
+        while True:
+            chunk = [
+                (name, raw, int(rng.integers(0, 8)))
+                for name, raw in itertools.islice(items, chunk_size)
+            ]
+            if not chunk:
+                break
+            yield from pool.map(
+                lambda entry: _unpack_sample_payload(
+                    entry[1],
+                    d4_k=entry[2],
+                    check_blind=True,
+                    source_label=f"{entry[0]} in {tar_path.name}",
+                ),
+                chunk,
+            )
     except (
         tarfile.TarError,
         EOFError,
@@ -971,11 +1214,12 @@ def _iter_lane_samples(
     fifo_dir: Path,
     rng: np.random.Generator,
     shuffle: bool,
+    pool: ThreadPoolExecutor | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     # The streamer deletes a shard once the next one is requested, so each lane needs
     # its own streamer to keep several shards open together.
     for tar_path in stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=1):
-        yield from _iter_tar_samples(tar_path, rng, shuffle=shuffle)
+        yield from _iter_tar_samples(tar_path, rng, shuffle=shuffle, pool=pool)
 
 
 def _iter_epoch_samples(
@@ -984,11 +1228,16 @@ def _iter_epoch_samples(
     fifo_dir: Path,
     rng: np.random.Generator,
     shuffle: bool,
+    pool: ThreadPoolExecutor | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     n_lanes = min(MAX_SHARD_LANES, len(shard_pairs)) if shuffle else 1
     lanes = [
         _iter_lane_samples(
-            shard_pairs[k::n_lanes], fifo_dir=fifo_dir, rng=rng, shuffle=shuffle
+            shard_pairs[k::n_lanes],
+            fifo_dir=fifo_dir,
+            rng=rng,
+            shuffle=shuffle,
+            pool=pool,
         )
         for k in range(n_lanes)
     ]
@@ -1001,6 +1250,111 @@ def _iter_epoch_samples(
                 yield sample
 
 
+def _pin_packed_batch(batch: PackedBandInputs) -> PackedBandInputs:
+    return PackedBandInputs(
+        flux_ref=batch.flux_ref.pin_memory(),
+        wht_cal=batch.wht_cal.pin_memory(),
+        m_opt=batch.m_opt.pin_memory(),
+        batch_idx=batch.batch_idx.pin_memory(),
+        stream_id=batch.stream_id.pin_memory(),
+        band_slot=batch.band_slot.pin_memory(),
+        batch_size=batch.batch_size,
+    )
+
+
+def _iter_batches_sync(  # noqa: PLR0913 Internal sync generator mirrors public options.
+    urls: list[str],
+    manifest_path: Path,
+    *,
+    fifo_dir: Path,
+    batch_size: int,
+    split: str,
+    seed: int,
+    shuffle: bool,
+    pool: ThreadPoolExecutor | None = None,
+) -> Iterator[PackedBandInputs]:
+    rng = np.random.default_rng(seed)
+    target_buf = max(batch_size * 4, SHUFFLE_BUFFER_SAMPLES) if shuffle else batch_size
+    buf: list[dict[str, torch.Tensor]] = []
+    for epoch in itertools.count():
+        order = rng.permutation(len(urls)) if shuffle else np.arange(len(urls))
+        shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order.tolist()]
+        n_seen = 0
+        for sample in _iter_epoch_samples(
+            shard_pairs, fifo_dir=fifo_dir, rng=rng, shuffle=shuffle, pool=pool
+        ):
+            n_seen += 1
+            buf.append(sample)
+            if len(buf) >= target_buf:
+                yield _pop_random_batch(buf, batch_size, rng)
+        if n_seen == 0:
+            msg = f"No readable samples in {len(urls)} {split} shards: {manifest_path}"
+            raise RuntimeError(msg)
+        while len(buf) >= batch_size:
+            yield _pop_random_batch(buf, batch_size, rng)
+
+
+def _put_or_stop(
+    out_q: queue.Queue[PackedBandInputs | BaseException | None],
+    item: PackedBandInputs | BaseException | None,
+    stop: threading.Event,
+) -> bool:
+    while not stop.is_set():
+        try:
+            out_q.put(item, timeout=0.1)
+        except queue.Full:
+            continue
+        else:
+            return True
+    return False
+
+
+def _produce_prefetched(
+    gen_factory: Callable[[ThreadPoolExecutor], Iterator[PackedBandInputs]],
+    out_q: queue.Queue[PackedBandInputs | BaseException | None],
+    stop: threading.Event,
+    *,
+    num_workers: int,
+    pin_memory: bool,
+) -> None:
+    try:
+        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+            for batch in gen_factory(pool):
+                ready = _pin_packed_batch(batch) if pin_memory else batch
+                if not _put_or_stop(out_q, ready, stop):
+                    return
+        _put_or_stop(out_q, None, stop)
+    except BaseException as exc:  # noqa: BLE001 Propagate producer errors to consumer.
+        _put_or_stop(out_q, exc, stop)
+
+
+def _iter_prefetched_batches(
+    gen_factory: Callable[[ThreadPoolExecutor], Iterator[PackedBandInputs]],
+    *,
+    num_workers: int,
+    pin_memory: bool,
+) -> Iterator[PackedBandInputs]:
+    out_q: queue.Queue[PackedBandInputs | BaseException | None] = queue.Queue(
+        maxsize=max(4, num_workers * 2)
+    )
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=_produce_prefetched,
+        args=(gen_factory, out_q, stop),
+        kwargs={"num_workers": num_workers, "pin_memory": pin_memory},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        while (item := out_q.get()) is not None:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
+        worker.join(timeout=2.0)
+
+
 def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-only.
     manifest_path: Path,
     *,
@@ -1009,11 +1363,15 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
     split: str = "train",
     seed: int = 42,
     shuffle: bool = True,
+    num_workers: int = 0,
+    pin_memory: bool = False,
 ) -> Iterator[PackedBandInputs]:
     """Stream `.tar` shards endlessly, mixing up to 4 at once when `shuffle` is set.
 
     The buffer empties at the end of each epoch, so a small split starts without
     filling all 2,048 places. D4 augmentation stays random when `shuffle` is off.
+    Setting `num_workers > 0` runs a background GIL-releasing prefetcher that
+    optionally pins tensors for non-blocking GPU transfers.
 
     Yields:
         Packed batches of `batch_size` samples.
@@ -1032,25 +1390,32 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
     if not urls:
         msg = f"No {split!r} shards found in manifest {manifest_path}."
         raise RuntimeError(msg)
-    rng = np.random.default_rng(seed)
-    target_buf = max(batch_size * 4, SHUFFLE_BUFFER_SAMPLES) if shuffle else batch_size
-    buf: list[dict[str, torch.Tensor]] = []
-    for epoch in itertools.count():
-        order = rng.permutation(len(urls)) if shuffle else np.arange(len(urls))
-        shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order.tolist()]
-        n_seen = 0
-        for sample in _iter_epoch_samples(
-            shard_pairs, fifo_dir=fifo_dir, rng=rng, shuffle=shuffle
+    if num_workers <= 0:
+        for batch in _iter_batches_sync(
+            urls,
+            manifest_path,
+            fifo_dir=fifo_dir,
+            batch_size=batch_size,
+            split=split,
+            seed=seed,
+            shuffle=shuffle,
         ):
-            n_seen += 1
-            buf.append(sample)
-            if len(buf) >= target_buf:
-                yield _pop_random_batch(buf, batch_size, rng)
-        if n_seen == 0:
-            msg = f"No readable samples in {len(urls)} {split} shards: {manifest_path}"
-            raise RuntimeError(msg)
-        while len(buf) >= batch_size:
-            yield _pop_random_batch(buf, batch_size, rng)
+            yield _pin_packed_batch(batch) if pin_memory else batch
+        return
+    yield from _iter_prefetched_batches(
+        lambda pool: _iter_batches_sync(
+            urls,
+            manifest_path,
+            fifo_dir=fifo_dir,
+            batch_size=batch_size,
+            split=split,
+            seed=seed,
+            shuffle=shuffle,
+            pool=pool,
+        ),
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
 
 
 def _local_shard_digests(shard_map: dict[str, list[str]]) -> dict[str, str]:

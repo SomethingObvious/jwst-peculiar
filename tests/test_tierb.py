@@ -1985,8 +1985,15 @@ def test_unusable_bunit_is_stored_in_mjy_sr(tmp_path: Path) -> None:
     load = vars(harvest_mod)["_load_fits_pair"]
     fits.setval(sci, "BUNIT", value="10*nJy")
     want = load(sci, wht).flux
+    # Non-empty unrecognised BUNIT fails closed instead of assuming 10 nJy/px.
     fits.setval(sci, "BUNIT", value="electron/s")
-    assert np.allclose(load(sci, wht).flux, want, rtol=1e-4)
+    with pytest.raises(ValueError, match="unrecognised BUNIT"):
+        load(sci, wht)
+    # Missing BUNIT keeps the DJA 10 nJy/px fallback with a warning.
+    with fits.open(sci, mode="update") as hdul:
+        hdul[0].header.pop("BUNIT", None)
+    with pytest.warns(UserWarning, match="unusable BUNIT"):
+        assert np.allclose(load(sci, wht).flux, want, rtol=1e-4)
 
 
 def test_point_source_score_ignores_distant_neighbours() -> None:
@@ -5048,3 +5055,85 @@ def test_wave_m40_burst_quarantine() -> None:
     q_art = burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
     assert int(np.sum(q_art[:15])) == 15
     assert not np.any(q_art[15:])
+
+
+def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
+    """Verify ELECTRONS/S conversion, fresh lockouts, and stripe quality gating."""
+    from jwst_peculiar.config import to_mjy_sr
+
+    sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
+    with fits.open(sci, mode="update") as hdul:
+        h = hdul[0].header
+        h["BUNIT"] = "ELECTRONS/S"
+        # COSMOS-Web ACS F814W photflam/photplam give 151.492 nJy per (e-/s).
+        h["PHOTFLAM"] = 7.02741e-20
+        h["PHOTPLAM"] = 8039.1
+    scale = to_mjy_sr(fits.getheader(sci))
+    assert scale is not None
+    assert scale * 23504.4305391 * (0.03**2) == pytest.approx(151.492, rel=1e-4)
+
+    guard = vars(harvest_mod)["_BLIND_GUARD"]
+    locked = guard.is_blind_locked(
+        np.array([34.35, 215.949, 3.59, 60.0]),
+        np.array([-5.18, 24.078, -30.20, 10.0]),
+    )
+    assert locked.tolist() == [True, True, True, False]
+
+    mos_ok = vars(harvest_mod)["_load_fits_pair"](sci, wht)
+    assert harvest_mod.check_mosaic_band_quality(mos_ok)[0] is True
+    stripe = (np.arange(mos_ok.flux.shape[0]) % 2 * 2 - 1)[:, None].astype(np.float32)
+    striped = replace(
+        mos_ok,
+        flux=mos_ok.flux + stripe * 5.0 / np.sqrt(np.maximum(mos_ok.wht, 1e-12)),
+    )
+    ok_bad, metrics = harvest_mod.check_mosaic_band_quality(striped)
+    assert ok_bad is False
+    assert metrics["stripe_z"] > 6.0
+
+
+def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
+    """Verify CANUCS sky-wht repair, derivative filtering, _i2d, and prefetch."""
+    rng = np.random.default_rng(7)
+    flux = rng.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+    rms = np.ones((128, 128), dtype=np.float32)
+    flux[60:68, 60:68] = 40.0
+    rms[60:68, 60:68] = 4.0
+    w_sky = harvest_mod.reconstruct_sky_wht(flux, rms, is_rms=True)
+    assert float(np.median(w_sky[60:68, 60:68])) == pytest.approx(1.0, rel=1e-3)
+
+    cdir = tmp_path / "canucs"
+    cdir.mkdir()
+    for name in (
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_v1_sci.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_v1_rms.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_bgsub_sci.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_bgsub_rms.fits",
+        "hlsp_canucs_jwst_niriss_macs1423-clu_f090w_v1_sci.fits",
+        "hlsp_canucs_jwst_niriss_macs1423-clu_f090w_v1_rms.fits",
+        "mosaic_nircam_f444w_COSMOS-Web_30mas_A10_i2d.fits",
+    ):
+        (cdir / name).write_bytes(b"")
+    pairs = harvest_mod.discover_local_band_pairs(cdir)
+    assert set(pairs) == {"f090w", "f444w"}
+    assert pairs["f090w"][1].name.endswith("_rms.fits")
+    assert pairs["f444w"][0] == pairs["f444w"][1]
+
+    urls = _write_tar_shards(
+        [(f"p{i:02d}", _packed_sample(i, size=8)) for i in range(16)],
+        out_dir=tmp_path / "pf",
+        prefix="pf",
+        samples_per_shard=8,
+    )
+    man_p = write_shard_manifest(tmp_path / "pf", {"train": urls, "val": []})
+    it = iter_packed_shard_batches(
+        man_p,
+        fifo_dir=tmp_path / "pf_fifo",
+        batch_size=4,
+        shuffle=False,
+        num_workers=2,
+        pin_memory=False,
+    )
+    got = list(itertools.islice(it, 4))
+    it.close()
+    assert len(got) == 4
+    assert all(b.batch_size == 4 for b in got)

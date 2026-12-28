@@ -190,10 +190,35 @@ def arcsec_per_pixel(wcs: SkyWcs) -> float:
     return float(np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))) * 3600)
 
 
+_C_ANG_PER_S = 2.99792458e18
+_ELECTRONS_PER_S_UNITS = frozenset({"electron/s", "electrons/s", "e-/s", "e/s"})
+
+
+def _electrons_per_sec_to_jy(raw_bunit: str, header: Any) -> float | None:  # noqa: ANN401 astropy has no types
+    if raw_bunit.strip().lower().replace(" ", "") not in _ELECTRONS_PER_S_UNITS:
+        return None
+    photflam, photplam = header.get("PHOTFLAM"), header.get("PHOTPLAM")
+    try:
+        flam = float(photflam) if photflam is not None else math.nan
+        plam = float(photplam) if photplam is not None else math.nan
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(flam) and math.isfinite(plam) and flam > 0.0 and plam > 0.0):
+        return None
+    # Convert erg/(cm^2 s A) per (e-/s) at pivot wavelength PHOTPLAM to Jy/pixel.
+    return flam * (plam**2) / _C_ANG_PER_S * 1e23
+
+
 def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
     """Return the factor that converts a mosaic's pixels to MJy/sr from its BUNIT."""
+    raw_bunit = str(header.get("BUNIT", "MJy/sr"))
+    elec_jy = _electrons_per_sec_to_jy(raw_bunit, header)
+    if elec_jy is not None:
+        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+        scale_jy: Any = (u.Jy / u.deg**2).to(u.MJy / u.sr)
+        return elec_jy * float(scale_jy) / area
     try:
-        unit = u.Unit(str(header.get("BUNIT", "MJy/sr")))
+        unit = u.Unit(raw_bunit)
     except (TypeError, ValueError):
         return None
     area = 1.0

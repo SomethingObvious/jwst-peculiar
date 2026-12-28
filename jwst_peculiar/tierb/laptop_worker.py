@@ -161,7 +161,12 @@ def _prepare_unet_phase_input(
         vis = torch.cat([vis, valid * c_m], dim=1)
         if net.cfg.mode == "ctx_stem":
             cross, has_c = build_cross_arm_context(
-                flux, wht, b_idx, s_id, max_shift_px=0.0
+                flux,
+                wht,
+                m_opt=meta,
+                batch_idx=b_idx,
+                stream_id=s_id,
+                max_shift_px=0.0,
             )
             vis = torch.cat([vis, cross.to(dtype=vis.dtype)], dim=1)
             meta = torch.cat([meta, has_c.to(dtype=meta.dtype)], dim=1)

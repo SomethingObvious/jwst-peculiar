@@ -5134,7 +5134,9 @@ def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
         pin_memory=False,
     )
     got = list(itertools.islice(it, 4))
-    it.close()
+    close_fn = getattr(it, "close", None)
+    if callable(close_fn):
+        close_fn()
     assert len(got) == 4
     assert all(b.batch_size == 4 for b in got)
 
@@ -5145,7 +5147,7 @@ def test_v7_engine3_variance_offset_and_cbpa() -> None:
 
     assert residuals_mod.E3C_NUM_COLS == 5
     sc, _ = make_guarded_checkerboard_masks(64, 64, offset_y=4, offset_x=4)
-    assert int(sc[:, 28:36, 28:36].sum(axis=(1, 2)).max()) == 64
+    assert int(np.max(sc[:, 28:36, 28:36].sum(axis=(1, 2)))) == 64
 
     f, w = torch.tensor([100.0]), torch.tensor([4.0])
     va = residuals_mod.asinh_aleatoric_variance(f, w)
@@ -5252,7 +5254,7 @@ def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
         dlam_um=dlam,
     )
     assert float(bf_jw["lrd"][0]) > 25.0
-    assert np.isnan(bf_jw["white_dwarf"][0])
+    assert float(bf_jw["white_dwarf"][0]) == 0.0
 
     wd_sed = 20.0 * vars(spectral_mod)["_white_dwarf_template"](
         np.concatenate([hst_mod.HST_LAM_UM, lam]), 4000.0
@@ -5299,7 +5301,8 @@ def test_v7_paired_injection_head_roundtrip(tmp_path: Path) -> None:
         head(tok + 1.0, val), head(tok, val), head(tok - 0.5, val)
     )
     assert torch.isfinite(loss)
-    loss.backward()
+    grads = torch.autograd.grad(loss, list(head.parameters()))
+    assert all(torch.isfinite(g).all() for g in grads)
     head.eval()
     hp = ph_mod.save_paired_head(
         head,

@@ -932,11 +932,10 @@ def _score_sed_chunk(
             eligible=line_eligible,
             has_templates=len(bank["heii_lines"]) > 0,
         ),
-        "white_dwarf": _break_bf(
+        "white_dwarf": _safe_log_bf(
             _one_param_log_evidence(ctx, bank["white_dwarf"]),
             np.maximum(z_null, _one_param_log_evidence(ctx, bank["null_stellar"])),
-            eligible=eligible,
-            has_templates=len(bank["white_dwarf"]) > 0,
+            eligible,
         ),
     }
 

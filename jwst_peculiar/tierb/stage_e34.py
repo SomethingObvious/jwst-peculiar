@@ -9,7 +9,7 @@ import argparse
 from collections import Counter
 import contextlib
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
 import io
@@ -33,6 +33,7 @@ import torch
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 
 from jwst_peculiar.config import written
+from jwst_peculiar.tierb.autopilot import WALL_STOP_EXIT_CODE
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     FP32MasterEMA,
@@ -44,7 +45,6 @@ from jwst_peculiar.tierb.backbone import (
 )
 from jwst_peculiar.tierb.cloud import (
     MAX_NONFINITE_STEPS,
-    WALL_STOP_EXIT_CODE,
     AtomicCheckpointSyncer,
     bf16_autocast,
     file_sha256,
@@ -463,7 +463,12 @@ def _attach_e3_v7_channels(
     vis = torch.cat([vis, valid_ch * (1.0 - c_mask)], dim=1)
     if cfg.mode == "ctx_stem":
         ctx, has_ctx = build_cross_arm_context(
-            flux, wht, b_idx, s_id, max_shift_px=E3_SHIFT_AUG_MAX_PX
+            flux,
+            wht,
+            m_opt=meta,
+            batch_idx=b_idx,
+            stream_id=s_id,
+            max_shift_px=E3_SHIFT_AUG_MAX_PX,
         )
         return torch.cat([vis, ctx.to(dtype=vis.dtype)], dim=1), torch.cat(
             [meta, has_ctx.to(dtype=meta.dtype)], dim=1
@@ -3873,14 +3878,7 @@ def _mask_ref_to_blind_bands(
     masked[:, :n_cols, :] = np.where(
         bl_seen[None, :, None], masked[:, :n_cols, :], np.nan
     )
-    return ExtractedArchive(
-        sample_ids=ref_arch.sample_ids,
-        field_names=ref_arch.field_names,
-        **{
-            k: (masked if k == "band_phot" else v)
-            for k, v in _archive_arrays(ref_arch).items()
-        },
-    )
+    return replace(ref_arch, band_phot=masked)
 
 
 def _oas_surprise(

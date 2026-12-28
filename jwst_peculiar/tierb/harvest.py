@@ -420,11 +420,14 @@ def check_mosaic_band_quality(
         if sky_vals.size >= _SKY_WHT_MIN_PIX
         else 0.0
     )
+    # Use clipped valid pixels so strong (>3 sigma) 1D stripes are not masked out.
+    z_clip = np.clip(z, -20.0, 20.0)
+    norm_mad = max(sky_mad, 1.0 / _MAD_TO_SIGMA)
     stripe_z = (
-        max(_axis_stripe_z(z, sky, axis=1), _axis_stripe_z(z, sky, axis=0))
-        / max(sky_mad, 1e-6)
-        if sky_mad > 0.0
-        else 0.0
+        max(
+            _axis_stripe_z(z_clip, valid, axis=1), _axis_stripe_z(z_clip, valid, axis=0)
+        )
+        / norm_mad
     )
     med_peak_snr = _median_bright_peak_snr(z, mos.wcs, coords)
     dead = math.isfinite(med_peak_snr) and med_peak_snr < _DEAD_BAND_MIN_SNR

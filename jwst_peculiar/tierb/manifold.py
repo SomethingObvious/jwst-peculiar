@@ -1379,7 +1379,7 @@ class PhotometricLOBOModel:
     def __init__(self, *, alpha: float = 10.0, seed: int = 42) -> None:
         self.alpha = alpha
         self.seed = seed
-        self._models: dict[int, tuple[Ints, Ridge, float]] = {}
+        self._models: dict[int, tuple[Ints, Floats, float, float]] = {}
 
     def _fit_one_band(
         self,
@@ -1389,7 +1389,7 @@ class PhotometricLOBOModel:
         *,
         lam_um: Floats,
         groups: Ints | None,
-    ) -> tuple[Ints, Ridge, float] | None:
+    ) -> tuple[Ints, Floats, float, float] | None:
         other = np.flatnonzero(np.abs(lam_um - lam_um[col]) >= LOBO_SAME_LAM_UM)
         rows = np.flatnonzero(
             valid[:, col] & (np.sum(valid[:, other], axis=1) >= 2)  # noqa: PLR2004 Need >= 2 other bands.
@@ -1417,7 +1417,12 @@ class PhotometricLOBOModel:
             oof[va] = Ridge(alpha=self.alpha).fit(x_raw[tr], y[tr]).predict(x_raw[va])
         sig_pred = max(1.4826 * float(np.median(np.abs(y - oof))), SCALE_ZERO_TOL)
         full = Ridge(alpha=self.alpha).fit(x_raw, y)
-        return other.astype(np.intp), full, sig_pred
+        return (
+            other.astype(np.intp),
+            np.asarray(full.coef_, dtype=np.float64),
+            float(full.intercept_),
+            sig_pred,
+        )
 
     def fit(
         self,
@@ -1444,7 +1449,7 @@ class PhotometricLOBOModel:
             return out
         valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
         best = np.full(n, -np.inf, dtype=np.float64)
-        for col, (other, reg, sig_pred) in self._models.items():
+        for col, (other, coef, intercept, sig_pred) in self._models.items():
             ok = valid[:, col] & (
                 np.sum(valid[:, other], axis=1) >= 2  # noqa: PLR2004 Need >= 2 other bands.
             )
@@ -1456,6 +1461,6 @@ class PhotometricLOBOModel:
             )
             y_q = np.arcsinh(flux[rows, col] / 10.0)
             sig_obs = err[rows, col] / np.hypot(10.0, flux[rows, col])
-            z = np.abs(y_q - reg.predict(x_q)) / np.hypot(sig_obs, sig_pred)
+            z = np.abs(y_q - (x_q @ coef + intercept)) / np.hypot(sig_obs, sig_pred)
             best[rows] = np.maximum(best[rows], z)
         return np.where(np.isfinite(best) & (best > -1.0), best, np.nan)

@@ -287,9 +287,15 @@ def asinh_aleatoric_variance(
     wht: torch.Tensor,
     *,
     alpha_sys: float = DEFAULT_ALPHA_SYS,
+    mu_hat: torch.Tensor | None = None,
+    blend_weight: float = 0.0,
 ) -> torch.Tensor:
     """Transform physical pixel variance W^-1 + (alpha_sys * f)^2 into asinh space."""
     f_f = flux_var.float()
+    if mu_hat is not None and blend_weight > 0.0:
+        f_hat = CANONICAL_F0 * torch.sinh(mu_hat.detach().float().clamp(-12.0, 12.0))
+        bw = min(max(float(blend_weight), 0.0), 1.0)
+        f_f = (1.0 - bw) * f_f + bw * f_hat
     w_f = wht.float().clamp(min=MIN_VALID_WHT)
     var_f = (1.0 / w_f) + (alpha_sys * f_f).square()
     return var_f / (CANONICAL_F0**2 + f_f.square())
@@ -351,12 +357,13 @@ def build_cross_arm_context(  # noqa: PLR0913 Context builder inputs are explici
         flux, wht, m_opt=m_opt, slot=batch_idx * 2 + stream_id, n_slots=n_slots
     )
     opp = batch_idx * 2 + (1 - stream_id)
-    ow = w_sum[opp]
-    has_opp = (ow > 0.0).float()
+    has_opp = (w_sum[opp] > 0.0).float()
     ctx3 = torch.stack(
         [
-            has_opp * torch.asinh(fw_sum[opp] / ow.clamp(min=1e-12) / CANONICAL_F0),
-            has_opp * (0.5 * torch.log((ow * 100.0).clamp(min=1e-12))).clamp(-8.0, 8.0),
+            has_opp
+            * torch.asinh(fw_sum[opp] / w_sum[opp].clamp(min=1e-12) / CANONICAL_F0),
+            has_opp
+            * (0.5 * torch.log((w_sum[opp] * 100.0).clamp(min=1e-12))).clamp(-8.0, 8.0),
             has_opp * (lam_num[opp] / lam_w[opp].clamp(min=1e-12))[:, None, None],
         ],
         dim=1,
@@ -366,7 +373,10 @@ def build_cross_arm_context(  # noqa: PLR0913 Context builder inputs are explici
         ctx3 = _shift_spatial_tensor(
             ctx3, float(shift[0].item()), float(shift[1].item())
         )
-    return ctx3.to(dtype=flux.dtype), (lam_w[opp] > 0.0).float().unsqueeze(-1)
+    opp_has = (lam_w[opp] > 0.0).float()
+    return ctx3.to(dtype=flux.dtype), torch.stack(
+        [opp_has, opp_has * (lam_num[opp] / lam_w[opp].clamp(min=1e-12))], dim=-1
+    )
 
 
 class _ChannelRMSNorm2d(nn.Module):

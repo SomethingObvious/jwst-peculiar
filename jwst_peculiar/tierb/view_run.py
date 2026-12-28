@@ -511,12 +511,16 @@ def _check_verdicts(out: Path, t: pd.DataFrame) -> dict[str, tuple[float, float]
 
 def _merge_triage(t: pd.DataFrame, path: Path) -> pd.DataFrame:
     """Attach optional `discovery_triage.py` CSV/JSON columns by sample id."""
-    rows: list[dict[str, Any]] = (
-        json.loads(path.read_text(encoding="utf-8"))
-        if path.suffix.lower() == ".json"
-        else pd.read_csv(path).to_dict(orient="records")
-    )
-    lut = {str(r["sample_id"]): r for r in rows if "sample_id" in r}
+    if path.suffix.lower() == ".json":
+        raw_rows = cast(
+            "list[dict[str, Any]]", json.loads(path.read_text(encoding="utf-8"))
+        )
+    else:
+        raw_rows = [
+            {str(k): v for k, v in rec.items()}
+            for rec in pd.read_csv(path).to_dict(orient="records")
+        ]
+    lut = {str(r["sample_id"]): r for r in raw_rows if "sample_id" in r}
     out = t.copy()
     for col in (
         "triage_status",

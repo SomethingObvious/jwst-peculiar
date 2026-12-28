@@ -57,15 +57,18 @@ LANES = {
     "explore": "a diverse pick on the combined score",
     "exploit": "the next highest embedding score",
     "disagree": "the next highest tension score",
+    "quarantined_audit": "a high-scoring quarantined audit check",
 }
 ENSEMBLE_LANES = {
     "explore": "a diverse pick on the ensemble combined score",
     "exploit": "the sharpest single fused axis across the ensemble",
     "disagree": "the next highest cross-seed and U-Net disagreement",
+    "quarantined_audit": "a high-scoring quarantined audit check",
 }
 SED_NAMES = {
     "lrd": "a little red dot",
     "brown_dwarf": "a brown dwarf",
+    "white_dwarf": "a cool white dwarf",
     "dropout_z10": "a dropout beyond redshift 10",
     "oiii": "an [O III] emitter",
     "pop3_heii": "a He II 1640 emitter",
@@ -506,14 +509,38 @@ def _check_verdicts(out: Path, t: pd.DataFrame) -> dict[str, tuple[float, float]
     return {k: old_sky[k] for k in keys if k in old_sky}
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Write view.yaml, rank.csv, and multi-band sheets for one Tier B blind run."""
+def _merge_triage(t: pd.DataFrame, path: Path) -> pd.DataFrame:
+    """Attach optional `discovery_triage.py` CSV/JSON columns by sample id."""
+    rows: list[dict[str, Any]] = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.suffix.lower() == ".json"
+        else pd.read_csv(path).to_dict(orient="records")
+    )
+    lut = {str(r["sample_id"]): r for r in rows if "sample_id" in r}
+    out = t.copy()
+    for col in (
+        "triage_status",
+        "triage_catalog",
+        "triage_match_id",
+        "triage_sep_arcsec",
+    ):
+        out[col] = [lut.get(str(sid), {}).get(col, "") for sid in out["id"].tolist()]
+    return out
+
+
+def _parse_view_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.view_run")
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--blind-manifest", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--redshifts", type=Path, help="CSV with ra, dec, and z_phot")
-    a = p.parse_args(argv)
+    p.add_argument("--triage", type=Path, help="CSV or JSON from discovery_triage.py")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Write view.yaml, rank.csv, and multi-band sheets for one Tier B blind run."""
+    a = _parse_view_args(argv)
     if a.out.exists() and any(a.out.iterdir()) and not (a.out / "view.yaml").exists():
         msg = f"{a.out} is non-empty and is not an existing Tier B view folder."
         raise SystemExit(msg)
@@ -524,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     _check_verdicts(a.out, t)
     if a.redshifts is not None:
         t["z_phot"] = _redshifts(t, a.redshifts)
+    if a.triage is not None:
+        t = _merge_triage(t, a.triage)
     ids = [str(v) for v in t["id"].tolist()]
     got = _samples(a.blind_manifest, _sky_map(t), a.work_dir / "fifo_view")
     side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))

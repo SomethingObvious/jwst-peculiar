@@ -5436,3 +5436,84 @@ def test_v7_selective_bf16_and_deploy_v2_run_key(tmp_path: Path) -> None:
     k1 = vars(deploy_mod)["_run_key_payload"](cfg)
     f_hst.write_bytes(b"v2-updated")
     assert vars(deploy_mod)["_run_key_payload"](cfg) != k1
+
+
+def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
+    """Verify 0.35/0.50 match, Gaia epoch shift, no-match label, and PM gate."""
+    from jwst_peculiar.tierb import discovery_triage as tri_mod
+    from jwst_peculiar.tierb import view_run as vr_mod
+
+    gaia = tri_mod.CatalogSpec(
+        name="gaia_dr3",
+        ra_deg=np.array([150.0]),
+        dec_deg=np.array([2.0]),
+        labels=["G1"],
+        radius_arcsec=tri_mod.GAIA_MATCH_ARCSEC,
+        pm_ra_mas_yr=np.array([100.0]),
+        pm_dec_mas_yr=np.array([0.0]),
+        ref_epoch=2016.0,
+    )
+    simbad = tri_mod.CatalogSpec(
+        name="simbad",
+        ra_deg=np.array([151.0]),
+        dec_deg=np.array([2.0]),
+        labels=["S1"],
+        radius_arcsec=tri_mod.EXT_MATCH_ARCSEC,
+    )
+    ra_prop, dec_prop = tri_mod.propagate_gaia_epoch(
+        gaia.ra_deg,
+        gaia.dec_deg,
+        pm_ra_mas_yr=np.array([100.0]),
+        pm_dec_mas_yr=np.array([0.0]),
+        obs_epoch=2024.0,
+    )
+    rows = tri_mod.triage_candidates(
+        ["gaia_hit", "simbad_hit", "unmatched"],
+        np.array([float(ra_prop[0]), 151.0 + 0.45 / 3600.0, 152.0]),
+        np.array([float(dec_prop[0]), 2.0, 2.0]),
+        catalogs=[gaia, simbad],
+        obs_epoch=2024.0,
+    )
+    assert rows[0]["triage_status"] == "matched:gaia_dr3"
+    assert rows[1]["triage_status"] == "matched:simbad"
+    assert rows[2]["triage_status"] == tri_mod.NO_MATCH_LABEL
+    csv_p, _ = tri_mod.write_triage_outputs(rows, tmp_path / "tri")
+    merged = vars(vr_mod)["_merge_triage"](
+        pd.DataFrame({"id": ["gaia_hit", "unmatched"]}), csv_p
+    )
+    assert merged["triage_status"].tolist() == ["matched:gaia_dr3", "no match found"]
+
+    rng = np.random.default_rng(5)
+    pm_ok = tri_mod.evaluate_targeted_pm(
+        tri_mod.TargetedPMInput(
+            sample_id="wd_pm",
+            hst_epoch_yr=2009.0,
+            jwst_epoch_yr=2024.0,
+            hst_coadd_span_yr=0.5,
+            compact_both_epochs=True,
+            opposite_epoch_snr=1.2,
+            raw_offset_mas=(300.0, 0.0),
+            stat_sig_mas=(2.0, 1.5),
+            anchor_offsets_mas=rng.normal(0.0, 2.0, size=(16, 2)),
+            anchor_xy_arcsec=rng.uniform(-20.0, 20.0, size=(16, 2)),
+        )
+    )
+    assert pm_ok["passed"] is True
+    assert pm_ok["snr_floor"] > 30.0
+    pm_dirty = tri_mod.evaluate_targeted_pm(
+        tri_mod.TargetedPMInput(
+            sample_id="dirty",
+            hst_epoch_yr=2009.0,
+            jwst_epoch_yr=2024.0,
+            hst_coadd_span_yr=4.5,
+            compact_both_epochs=True,
+            opposite_epoch_snr=6.0,
+            raw_offset_mas=(300.0, 0.0),
+            stat_sig_mas=(2.0, 1.5),
+            anchor_offsets_mas=rng.normal(0.0, 2.0, size=(16, 2)),
+            anchor_xy_arcsec=rng.uniform(-20.0, 20.0, size=(16, 2)),
+        )
+    )
+    assert pm_dirty["passed"] is False
+    assert "dirty_opposite_epoch_blink" in pm_dirty["reasons"]
+    assert "hst_coadd_span_exceeds_3yr" in pm_dirty["reasons"]

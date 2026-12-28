@@ -18,7 +18,12 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 from typing_extensions import override
 
-from jwst_peculiar.tierb.harmonize import DEFAULT_ALPHA_SYS, total_pixel_variance
+from jwst_peculiar.tierb.harmonize import (
+    CANONICAL_F0,
+    DEFAULT_ALPHA_SYS,
+    MIN_VALID_WHT,
+    total_pixel_variance,
+)
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -26,7 +31,17 @@ if TYPE_CHECKING:
     Floats = npt.NDArray[np.float64]
     Float32s = npt.NDArray[np.float32]
 
+E3C_COLS: tuple[str, ...] = (
+    "s_pt_xband_coinc",
+    "s_pt_intra_coinc",
+    "s_arc_best",
+    "z_chi2_best",
+    "s_chrom_full",
+)
+E3C_NUM_COLS = len(E3C_COLS)
+E3C_MAX_BANDS_V7 = 24
 ARC_ANGLES = 8
+ARC_CURVED_RADIUS_PX = 5.0
 ARC_KERNEL_SIZE = 13
 PREWHITEN_KERNEL_SIZE = 13
 PREWHITEN_FFT_SIZE = 32
@@ -48,6 +63,9 @@ MIN_PT_COVERAGE = 0.5
 NDIM_3D = 3
 _ARC_MC_SAMPLES = 8192
 _TWO_RINGS = 2
+_CR_Z_THRESH = 2.5
+_CR_MIN_CHI2_PIX = 3.0
+_SATTERTHWAITE_MIN_STD = 1e-6
 
 
 @dataclass(frozen=True)
@@ -57,6 +75,8 @@ class LocalizationContext:
     autocorr_9x9: npt.NDArray[np.floating[Any]]
     fwhm_px: npt.NDArray[np.floating[Any]]
     var_epi: npt.NDArray[np.floating[Any]] | None = None
+    lam_um: npt.NDArray[np.floating[Any]] | None = None
+    curved_arcs: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,9 +84,14 @@ class ResidualUNetConfig:
     """Configure the Engine 3 checkerboard-masked heteroscedastic ConvNeXt-U-Net."""
 
     base_ch: int = 96
+    in_ch: int = 4
     meta_dim: int = 6
     ch_mults: tuple[int, ...] = (1, 2, 4, 8)
     blocks_per_stage: int = 3
+    mode: str = "single"
+    cbpa_scales: tuple[int, ...] = ()
+    fused_rmsnorm: bool = False
+    random_grid_offset: bool = False
 
 
 RESIDUAL_PRESETS: dict[str, ResidualUNetConfig] = {
@@ -84,6 +109,37 @@ RESIDUAL_PRESETS: dict[str, ResidualUNetConfig] = {
         base_ch=160,
         ch_mults=(1, 2, 4, 8),
         blocks_per_stage=4,
+    ),
+    "het_35m_v7": ResidualUNetConfig(
+        base_ch=96,
+        in_ch=5,
+        meta_dim=6,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=3,
+        mode="single",
+        fused_rmsnorm=True,
+        random_grid_offset=True,
+    ),
+    "het_35m_ctx": ResidualUNetConfig(
+        base_ch=96,
+        in_ch=8,
+        meta_dim=8,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=3,
+        mode="ctx_stem",
+        fused_rmsnorm=True,
+        random_grid_offset=True,
+    ),
+    "xband_dual_24m": ResidualUNetConfig(
+        base_ch=96,
+        in_ch=5,
+        meta_dim=8,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=3,
+        mode="xband_cbpa",
+        cbpa_scales=(16, 8),
+        fused_rmsnorm=True,
+        random_grid_offset=True,
     ),
 }
 
@@ -204,18 +260,21 @@ def _dilate_mask(mask: npt.NDArray[np.bool_], guard: int) -> npt.NDArray[np.bool
     return out
 
 
-def make_guarded_checkerboard_masks(
+def make_guarded_checkerboard_masks(  # noqa: PLR0913 Grid offset options are keyword-only.
     height: int = 64,
     width: int = 64,
     *,
     core: int = CHECKER_CORE,
     guard: int = CHECKER_GUARD,
+    offset_y: int = 0,
+    offset_x: int = 0,
 ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
     """Return 4-phase (score_masks, context_masks) with a 2-pixel PSF guard ring."""
     score = np.zeros((4, height, width), dtype=bool)
     ctx = np.zeros((4, height, width), dtype=bool)
     gy, gx = np.mgrid[:height, :width]
-    by, bx = gy // core, gx // core
+    by = (gy + (offset_y % core)) // core
+    bx = (gx + (offset_x % core)) // core
     for phase in range(4):
         s_mask = ((by % 2) == (phase // 2)) & ((bx % 2) == (phase % 2))
         score[phase] = s_mask
@@ -223,26 +282,204 @@ def make_guarded_checkerboard_masks(
     return score, ctx
 
 
+def asinh_aleatoric_variance(
+    flux_var: torch.Tensor,
+    wht: torch.Tensor,
+    *,
+    alpha_sys: float = DEFAULT_ALPHA_SYS,
+) -> torch.Tensor:
+    """Transform physical pixel variance W^-1 + (alpha_sys * f)^2 into asinh space."""
+    f_f = flux_var.float()
+    w_f = wht.float().clamp(min=MIN_VALID_WHT)
+    var_f = (1.0 / w_f) + (alpha_sys * f_f).square()
+    return var_f / (CANONICAL_F0**2 + f_f.square())
+
+
+def _shift_spatial_tensor(x: torch.Tensor, dy: float, dx: float) -> torch.Tensor:
+    if dy == 0.0 and dx == 0.0:
+        return x
+    n, _, h, w = x.shape
+    theta = torch.zeros((n, 2, 3), device=x.device, dtype=torch.float32)
+    theta[:, 0, 0] = 1.0
+    theta[:, 1, 1] = 1.0
+    theta[:, 0, 2] = -2.0 * dx / max(w - 1, 1)
+    theta[:, 1, 2] = -2.0 * dy / max(h - 1, 1)
+    grid = F.affine_grid(theta, list(x.size()), align_corners=True)
+    return F.grid_sample(
+        x.float(), grid, mode="bilinear", padding_mode="border", align_corners=True
+    ).to(dtype=x.dtype)
+
+
+def _accumulate_arm_maps(
+    flux: torch.Tensor,
+    wht: torch.Tensor,
+    *,
+    m_opt: torch.Tensor,
+    slot: torch.Tensor,
+    n_slots: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev, h, w = flux.device, flux.shape[1], flux.shape[2]
+    valid = torch.isfinite(flux) & torch.isfinite(wht) & (wht > 0.0)
+    f_c = torch.where(valid, flux.float(), 0.0)
+    w_c = torch.where(valid, wht.float(), 0.0)
+    w_sum = torch.zeros((n_slots, h, w), device=dev).index_add_(0, slot, w_c)
+    fw_sum = torch.zeros((n_slots, h, w), device=dev).index_add_(0, slot, f_c * w_c)
+    w_mean = w_c.mean(dim=(1, 2))
+    lam_w = torch.zeros((n_slots,), device=dev).index_add_(0, slot, w_mean)
+    lam_num = torch.zeros((n_slots,), device=dev).index_add_(
+        0, slot, m_opt[:, 0].float() * w_mean
+    )
+    return w_sum, fw_sum, lam_w, lam_num
+
+
+def build_cross_arm_context(  # noqa: PLR0913 Context builder inputs are explicit.
+    flux: torch.Tensor,
+    wht: torch.Tensor,
+    *,
+    m_opt: torch.Tensor,
+    batch_idx: torch.Tensor,
+    stream_id: torch.Tensor,
+    max_shift_px: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build 3-channel opposite-arm context (asinh flux, log wht, eff log lam)."""
+    n = flux.shape[0]
+    if n > 0 and int(stream_id.max().item()) >= _TWO_RINGS:
+        msg = "Cross-arm context requires core bands only (stream_id < 2)."
+        raise ValueError(msg)
+    n_slots = (int(batch_idx.max().item()) + 1) * 2 if n > 0 else 0
+    w_sum, fw_sum, lam_w, lam_num = _accumulate_arm_maps(
+        flux, wht, m_opt=m_opt, slot=batch_idx * 2 + stream_id, n_slots=n_slots
+    )
+    opp = batch_idx * 2 + (1 - stream_id)
+    ow = w_sum[opp]
+    has_opp = (ow > 0.0).float()
+    ctx3 = torch.stack(
+        [
+            has_opp * torch.asinh(fw_sum[opp] / ow.clamp(min=1e-12) / CANONICAL_F0),
+            has_opp * (0.5 * torch.log((ow * 100.0).clamp(min=1e-12))).clamp(-8.0, 8.0),
+            has_opp * (lam_num[opp] / lam_w[opp].clamp(min=1e-12))[:, None, None],
+        ],
+        dim=1,
+    )
+    if max_shift_px > 0.0 and n > 0:
+        shift = torch.empty((2,)).uniform_(-max_shift_px, max_shift_px)
+        ctx3 = _shift_spatial_tensor(
+            ctx3, float(shift[0].item()), float(shift[1].item())
+        )
+    return ctx3.to(dtype=flux.dtype), (lam_w[opp] > 0.0).float().unsqueeze(-1)
+
+
 class _ChannelRMSNorm2d(nn.Module):
     """Apply FP32 channel-wise RMSNorm with zero spatial GroupNorm seam leakage."""
 
-    def __init__(self, ch: int, eps: float = 1e-6) -> None:
+    def __init__(self, ch: int, eps: float = 1e-6, *, fused: bool = False) -> None:
         super().__init__()
+        self.ch = ch
         self.weight = nn.Parameter(torch.ones(1, ch, 1, 1))
         self.eps = eps
+        self.fused = fused
 
     @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused:
+            nhwc = x.permute(0, 2, 3, 1)
+            normed = F.rms_norm(
+                nhwc,
+                (self.ch,),
+                self.weight.view(self.ch).to(dtype=nhwc.dtype),
+                self.eps,
+            )
+            return normed.permute(0, 3, 1, 2)
         xf = x.float()
         rms = torch.rsqrt(xf.pow(2).mean(dim=1, keepdim=True) + self.eps)
         return (xf * rms * self.weight.float()).to(dtype=x.dtype)
 
 
+class _CrossBandPixelAttention(nn.Module):
+    """Attend across bands of the same object per spatial cell using FP32 softmax."""
+
+    def __init__(self, ch: int, num_heads: int = 4) -> None:
+        super().__init__()
+        attn_dim = max(num_heads * 8, ch // 2)
+        self.num_heads = num_heads
+        self.head_dim = attn_dim // num_heads
+        self.attn_dim = self.num_heads * self.head_dim
+        self.norm = _ChannelRMSNorm2d(ch, fused=True)
+        self.qkv = nn.Conv2d(ch, 3 * self.attn_dim, kernel_size=1, bias=False)
+        self.proj = nn.Conv2d(self.attn_dim, ch, kernel_size=1, bias=False)
+        self.ls = nn.Parameter(torch.full((1, ch, 1, 1), 1e-4))
+
+    def _pack_by_object(
+        self, feat: torch.Tensor, batch_idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz = int(batch_idx.max().item()) + 1
+        counts = torch.bincount(batch_idx, minlength=bsz)
+        k_max = max(int(counts.max().item()), 1)
+        pos = torch.zeros_like(batch_idx)
+        for obj_i in range(bsz):
+            idx = torch.nonzero(batch_idx == obj_i, as_tuple=False).squeeze(-1)
+            pos[idx] = torch.arange(idx.numel(), device=batch_idx.device)
+        n, c, h, w = feat.shape
+        del n
+        packed = feat.new_zeros((bsz, k_max, c, h, w))
+        packed[batch_idx, pos] = feat
+        valid = torch.zeros((bsz, k_max), device=feat.device, dtype=torch.bool)
+        valid[batch_idx, pos] = True
+        return packed, valid, pos, counts
+
+    def _attend_fp32(
+        self, packed: torch.Tensor, valid: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        bsz, k_max, _, h, w = packed.shape
+        # Explicit FP32-softmax matmul avoids cuDNN SDP float-mask issues.
+        q, k, v = (
+            t.transpose(1, 2)
+            for t in packed
+            .permute(0, 3, 4, 1, 2)
+            .reshape(bsz * h * w, k_max, 3, self.num_heads, self.head_dim)
+            .unbind(dim=2)
+        )
+        with torch.amp.autocast(device_type=packed.device.type, enabled=False):
+            logits = torch.matmul(q.float(), k.float().transpose(-2, -1)) / math.sqrt(
+                self.head_dim
+            )
+            k_mask = (
+                valid[:, None, None, :]
+                .expand(bsz, h, w, k_max)
+                .reshape(bsz * h * w, 1, 1, k_max)
+            )
+            out_hw = torch.matmul(
+                F.softmax(logits.masked_fill(~k_mask, -1e9), dim=-1), v.float()
+            ).to(dtype=dtype)
+        return (
+            out_hw
+            .transpose(1, 2)
+            .reshape(bsz, h, w, k_max, self.attn_dim)
+            .permute(0, 3, 4, 1, 2)
+        )
+
+    @override
+    def forward(
+        self,
+        x: torch.Tensor,
+        batch_idx: torch.Tensor | None,
+        stream_id: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if batch_idx is None or x.shape[0] <= 1:
+            return x
+        if stream_id is not None and int(stream_id.max().item()) >= _TWO_RINGS:
+            msg = "Cross-band attention requires core bands only (stream_id < 2)."
+            raise ValueError(msg)
+        packed, valid, pos, _ = self._pack_by_object(self.qkv(self.norm(x)), batch_idx)
+        out_p = self._attend_fp32(packed, valid, x.dtype)
+        return cast("torch.Tensor", x + self.ls * self.proj(out_p[batch_idx, pos]))
+
+
 class _ConvNeXtBlock(nn.Module):
-    def __init__(self, ch: int, meta_dim: int) -> None:
+    def __init__(self, ch: int, meta_dim: int, *, fused_norm: bool = False) -> None:
         super().__init__()
         self.dw = nn.Conv2d(ch, ch, kernel_size=5, padding=2, groups=ch)
-        self.norm = _ChannelRMSNorm2d(ch)
+        self.norm = _ChannelRMSNorm2d(ch, fused=fused_norm)
         self.pw1 = nn.Conv2d(ch, ch * 3, kernel_size=1)
         self.pw2 = nn.Conv2d(ch * 3, ch, kernel_size=1)
         self.film = nn.Linear(meta_dim, 2 * ch)
@@ -257,10 +494,12 @@ class _ConvNeXtBlock(nn.Module):
 
 
 class _ConvNeXtStage(nn.Module):
-    def __init__(self, ch: int, meta_dim: int, depth: int) -> None:
+    def __init__(
+        self, ch: int, meta_dim: int, depth: int, *, fused_norm: bool = False
+    ) -> None:
         super().__init__()
         self.blocks = nn.ModuleList([
-            _ConvNeXtBlock(ch, meta_dim) for _ in range(depth)
+            _ConvNeXtBlock(ch, meta_dim, fused_norm=fused_norm) for _ in range(depth)
         ])
 
     @override
@@ -279,9 +518,10 @@ class HeteroscedasticResidualUNet(nn.Module):
         self.cfg = ResidualUNetConfig() if cfg is None else cfg
         chs = [self.cfg.base_ch * m for m in self.cfg.ch_mults]
         depth = self.cfg.blocks_per_stage
-        self.stem = nn.Conv2d(4, chs[0], kernel_size=3, padding=1)
+        fn = self.cfg.fused_rmsnorm
+        self.stem = nn.Conv2d(self.cfg.in_ch, chs[0], kernel_size=3, padding=1)
         self.enc_stages = nn.ModuleList([
-            _ConvNeXtStage(ch, self.cfg.meta_dim, depth) for ch in chs
+            _ConvNeXtStage(ch, self.cfg.meta_dim, depth, fused_norm=fn) for ch in chs
         ])
         self.downs = nn.ModuleList([
             nn.Conv2d(chs[i], chs[i + 1], kernel_size=2, stride=2)
@@ -292,9 +532,21 @@ class HeteroscedasticResidualUNet(nn.Module):
             for i in range(len(chs) - 2, -1, -1)
         ])
         self.dec_stages = nn.ModuleList([
-            _ConvNeXtStage(chs[i], self.cfg.meta_dim, depth)
+            _ConvNeXtStage(chs[i], self.cfg.meta_dim, depth, fused_norm=fn)
             for i in range(len(chs) - 2, -1, -1)
         ])
+        self.cbpa_enc = nn.ModuleDict()
+        self.cbpa_dec = nn.ModuleDict()
+        if self.cfg.mode == "xband_cbpa":
+            scales = set(self.cfg.cbpa_scales)
+            for idx, ch in enumerate(chs):
+                side = 64 // (2**idx)
+                if side in scales:
+                    self.cbpa_enc[str(idx)] = _CrossBandPixelAttention(ch)
+            for dec_i, enc_i in enumerate(range(len(chs) - 2, -1, -1)):
+                side = 64 // (2**enc_i)
+                if side in scales:
+                    self.cbpa_dec[str(dec_i)] = _CrossBandPixelAttention(chs[enc_i])
         self.head = nn.Conv2d(chs[0], 2, kernel_size=1)
 
     @override
@@ -302,17 +554,22 @@ class HeteroscedasticResidualUNet(nn.Module):
         self,
         x4: torch.Tensor,
         meta: torch.Tensor,
+        *,
+        batch_idx: torch.Tensor | None = None,
+        stream_id: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (mu_pred [B,H,W], log_var_epi [B,H,W])."""
         skips: list[torch.Tensor] = []
         h = self.stem(x4)
         for idx, stage in enumerate(self.enc_stages):
             h = stage(h, meta)
+            if str(idx) in self.cbpa_enc:
+                h = self.cbpa_enc[str(idx)](h, batch_idx, stream_id)
             if idx < len(self.downs):
                 skips.append(h)
                 h = self.downs[idx](h)
-        for up, dec, skip in zip(
-            self.ups, self.dec_stages, reversed(skips), strict=True
+        for dec_i, (up, dec, skip) in enumerate(
+            zip(self.ups, self.dec_stages, reversed(skips), strict=True)
         ):
             u = up(h)
             if u.shape[-2:] != skip.shape[-2:]:
@@ -320,6 +577,8 @@ class HeteroscedasticResidualUNet(nn.Module):
                     u, size=skip.shape[-2:], mode="bilinear", align_corners=False
                 )
             h = dec(u + skip, meta)
+            if str(dec_i) in self.cbpa_dec:
+                h = self.cbpa_dec[str(dec_i)](h, batch_idx, stream_id)
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             bias = None if self.head.bias is None else self.head.bias.float()
             out = F.conv2d(h.float(), self.head.weight.float(), bias)
@@ -366,6 +625,25 @@ def _arc_ridge_kernels(size: int = ARC_KERNEL_SIZE) -> list[Floats]:
         u = gx * math.cos(theta) + gy * math.sin(theta)
         v = -gx * math.sin(theta) + gy * math.cos(theta)
         kern = np.exp(-0.5 * (v / 0.85) ** 2) * np.exp(-0.5 * (u / 2.8) ** 2)
+        norm_val = math.sqrt(float(np.sum(kern**2)))
+        kernels.append(np.asarray(kern / max(norm_val, 1e-12), dtype=np.float64))
+    return kernels
+
+
+def _curved_arc_ridge_kernels(
+    size: int = ARC_KERNEL_SIZE, radius: float = ARC_CURVED_RADIUS_PX
+) -> list[Floats]:
+    """Build eight-angle curved thin-arc ridge filters of radius `radius` px."""
+    half = size // 2
+    gy, gx = np.mgrid[-half : half + 1, -half : half + 1]
+    kernels: list[Floats] = []
+    for idx in range(ARC_ANGLES):
+        theta = idx * (2.0 * math.pi) / ARC_ANGLES
+        u = gx * math.cos(theta) + gy * math.sin(theta)
+        v = -gx * math.sin(theta) + gy * math.cos(theta)
+        dr = np.hypot(u, v - radius) - radius
+        arc_s = radius * np.arctan2(u, np.maximum(radius - v, 1e-6))
+        kern = np.exp(-0.5 * (dr / 0.85) ** 2) * np.exp(-0.5 * (arc_s / 2.8) ** 2)
         norm_val = math.sqrt(float(np.sum(kern**2)))
         kernels.append(np.asarray(kern / max(norm_val, 1e-12), dtype=np.float64))
     return kernels
@@ -467,11 +745,12 @@ def floor_autocorr_psd(rk: Floats) -> Floats:
     return out
 
 
-def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, float]:
-    w_arcs = np.stack(
-        [_prewhiten_kernel(ak, psd) for ak in _arc_ridge_kernels()], axis=0
-    )
-    wf = w_arcs.reshape(ARC_ANGLES, -1)
+def _calibrate_arc_family(
+    kernels: list[Floats], psd: Floats, r_mat: Floats
+) -> tuple[Floats, float, float]:
+    w_arcs = np.stack([_prewhiten_kernel(ak, psd) for ak in kernels], axis=0)
+    n_k = len(kernels)
+    wf = w_arcs.reshape(n_k, -1)
     cov = wf @ r_mat @ wf.T
     sig_arcs = np.sqrt(
         np.maximum(
@@ -483,12 +762,44 @@ def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, floa
     corr_psd = (vecs * np.maximum(vals, 1e-6)) @ vecs.T
     diag = np.sqrt(np.maximum(np.diag(corr_psd), 1e-12))
     corr_psd = corr_psd / (diag[:, None] * diag[None, :])
-    chol = np.linalg.cholesky(corr_psd + 1e-9 * np.eye(ARC_ANGLES))
-    arc_max = np.max(_arc_mc_normals() @ chol.T, axis=1)
+    chol = np.linalg.cholesky(corr_psd + 1e-9 * np.eye(n_k))
+    arc_max = np.max(_arc_mc_normals()[:, :n_k] @ chol.T, axis=1)
     return (
         w_arcs / sig_arcs[:, None, None],
         float(np.mean(arc_max)),
         max(float(np.std(arc_max)), 1e-6),
+    )
+
+
+def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, float]:
+    return _calibrate_arc_family(_arc_ridge_kernels(), psd, r_mat)
+
+
+@dataclass(frozen=True)
+class _CurvedArcCache:
+    curved_norm: Floats
+    curved_mean: float
+    curved_std: float
+
+
+@lru_cache(maxsize=64)
+def _cached_curved_bank(rk_bytes: bytes, rk_shape: tuple[int, int]) -> _CurvedArcCache:
+    rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
+    rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
+    psd = _psd_from_autocorr(rk_psd)
+    r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)
+    norm, mean, std = _calibrate_arc_family(_curved_arc_ridge_kernels(), psd, r_mat)
+    return _CurvedArcCache(curved_norm=norm, curved_mean=mean, curved_std=std)
+
+
+@lru_cache(maxsize=64)
+def _cached_curved_fft(
+    rk_bytes: bytes, rk_shape: tuple[int, int], fft_shape: tuple[int, int]
+) -> npt.NDArray[np.complex128]:
+    cb = _cached_curved_bank(rk_bytes, rk_shape)
+    return np.asarray(
+        rfft2(cb.curved_norm[:, ::-1, ::-1], s=fft_shape, axes=(-2, -1)),
+        dtype=np.complex128,
     )
 
 
@@ -725,16 +1036,44 @@ def _apply_pt_variance_mask(
     return np.where(pt_ok, pt_map, 0.0), pt_ok, full_ok
 
 
+def _merge_curved_arc(
+    arc_pair: tuple[Floats, Floats],
+    z_clean: Floats,
+    *,
+    full_ok: npt.NDArray[np.bool_],
+    rk_key: tuple[bytes, tuple[int, int], float],
+    fft_shape: tuple[int, int],
+) -> tuple[Floats, Floats]:
+    s_arc, s_arc_iso = arc_pair
+    cb = _cached_curved_bank(rk_key[0], rk_key[1])
+    c_resp = _correlate_with_fft(
+        z_clean,
+        _cached_curved_fft(rk_key[0], rk_key[1], fft_shape),
+        k_size=PREWHITEN_KERNEL_SIZE,
+        fft_shape=fft_shape,
+    )
+    c_arc = np.where(
+        full_ok, (np.max(c_resp, axis=0) - cb.curved_mean) / cb.curved_std, 0.0
+    )
+    c_iso = np.where(
+        full_ok,
+        np.maximum((np.min(c_resp, axis=0) - cb.curved_mean) / cb.curved_std, 0.0),
+        0.0,
+    )
+    use_c = c_arc > s_arc
+    return np.where(use_c, c_arc, s_arc), np.where(use_c, c_iso, s_arc_iso)
+
+
 def _band_whitened_maps(
     z_band: Floats,
     valid_band: npt.NDArray[np.bool_],
     *,
     rk: Floats,
     fwhm_px: float,
+    curved_arcs: bool = False,
 ) -> tuple[Floats, Floats, Floats, Floats, npt.NDArray[np.bool_], float]:
     rk64 = np.ascontiguousarray(rk, dtype=np.float64)
-    fwhm_q = round(fwhm_px, 4)
-    rk_key = (rk64.tobytes(), (rk64.shape[0], rk64.shape[1]), fwhm_q)
+    rk_key = (rk64.tobytes(), (rk64.shape[0], rk64.shape[1]), round(fwhm_px, 4))
     filt = _cached_band_filters(*rk_key)
     fft_shape = (
         next_fast_len(z_band.shape[0] + PREWHITEN_KERNEL_SIZE - 1),
@@ -747,22 +1086,33 @@ def _band_whitened_maps(
         k_size=PREWHITEN_KERNEL_SIZE,
         fft_shape=fft_shape,
     )
-    s_pt, _, full_ok = _apply_pt_variance_mask(resp[0], valid_band, filt, fwhm_q=fwhm_q)
+    s_pt, _, full_ok = _apply_pt_variance_mask(
+        resp[0], valid_band, filt, fwhm_q=rk_key[2]
+    )
     pad = (PREWHITEN_KERNEL_SIZE - filt.pk.shape[0]) // 2
-    unit = float(np.sum(filt.w_pt[pad:-pad, pad:-pad] * filt.pk)) / filt.sig_pt
+    s_arc = np.where(
+        full_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0
+    )
+    s_arc_iso = np.where(
+        full_ok,
+        np.maximum((np.min(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
+        0.0,
+    )
+    if curved_arcs:
+        s_arc, s_arc_iso = _merge_curved_arc(
+            (s_arc, s_arc_iso),
+            z_clean,
+            full_ok=full_ok,
+            rk_key=rk_key,
+            fft_shape=fft_shape,
+        )
     return (
         s_pt,
-        np.where(
-            full_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0
-        ),
-        np.where(
-            full_ok,
-            np.maximum((np.min(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
-            0.0,
-        ),
+        s_arc,
+        s_arc_iso,
         _satterthwaite_chi2_z(z_clean, valid_band, rk64),
         full_ok,
-        unit,
+        float(np.sum(filt.w_pt[pad:-pad, pad:-pad] * filt.pk)) / filt.sig_pt,
     )
 
 
@@ -814,20 +1164,19 @@ def whitened_localization_maps(
     )
     rk_arr = np.asarray(ctx.autocorr_9x9, dtype=np.float64)
     fwhm_arr = np.asarray(ctx.fwhm_px, dtype=np.float64)
-    s_pt = np.zeros_like(z_res)
-    s_arc = np.zeros_like(z_res)
-    s_arc_iso = np.zeros_like(z_res)
-    z_chi2 = np.zeros_like(z_res)
-    gain = np.zeros_like(z_res)
+    s_pt, s_arc, s_arc_iso, z_chi2, gain = (np.zeros_like(z_res) for _ in range(5))
     for b in range(z_res.shape[0]):
         s_pt[b], s_arc[b], s_arc_iso[b], z_chi2[b], full_ok, unit = _band_whitened_maps(
             z_res[b],
             valid[b],
             rk=rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr,
             fwhm_px=float(fwhm_arr[b]),
+            curved_arcs=ctx.curved_arcs,
         )
         # Skip border and hole-adjacent pixels whose clipped PSF would fake a trough.
         gain[b] = np.where(full_ok, unit / sig[b], 0.0)
+    if ctx.lam_um is not None:
+        fwhm_arr = np.asarray(ctx.lam_um, dtype=np.float64)
     return {
         "s_pt": s_pt.astype(np.float32),
         "s_arc": s_arc.astype(np.float32),
@@ -836,3 +1185,136 @@ def whitened_localization_maps(
         "s_chrom": _peak_chromatic_excess(s_pt, gain, fwhm_arr),
         "z_res": z_res.astype(np.float32),
     }
+
+
+def _ev_deflate(score: float, n_trials: float) -> float:
+    if score <= 0.0 or n_trials <= 1.0:
+        return max(score, 0.0)
+    return math.sqrt(max(score**2 - 2.0 * math.log(n_trials), 0.0))
+
+
+def _psf_support_mask(z_res: Floats, *, frac: float = 0.25) -> npt.NDArray[np.bool_]:
+    """Reject 1-pixel CR halos where a 7x7 peak lacks multi-pixel PSF support."""
+    abs_z = np.abs(z_res)
+    peak = maximum_filter(abs_z, size=(1, PATCH_CHI2_SIZE, PATCH_CHI2_SIZE))
+    # Count pixels in each 7x7 window reaching `frac` of the local peak.
+    strong = abs_z >= np.maximum(frac * peak, _CR_Z_THRESH)
+    support = np.stack([
+        _box_sum_sat(strong[b].astype(np.float64), PATCH_CHI2_SIZE)
+        for b in range(abs_z.shape[0])
+    ])
+    cr_halo = (peak > _CR_Z_THRESH) & (support < _TWO_RINGS)
+    return np.asarray(~cr_halo, dtype=bool)
+
+
+def _satterthwaite_m_eff(s_pt: Floats, mask_2d: npt.NDArray[np.bool_]) -> float:
+    k = s_pt.shape[0]
+    if k <= 1:
+        return float(k)
+    flat = s_pt[:, mask_2d]
+    if flat.shape[1] < MIN_RING_PIX:
+        return float(k)
+    std = np.std(flat, axis=1, keepdims=True)
+    active = std[:, 0] > _SATTERTHWAITE_MIN_STD
+    if int(np.sum(active)) <= 1:
+        return 1.0
+    normed = (flat[active] - np.mean(flat[active], axis=1, keepdims=True)) / std[active]
+    corr = (normed @ normed.T) / float(flat.shape[1])
+    np.fill_diagonal(corr, 1.0)
+    n_act = float(int(np.sum(active)))
+    return max(1.0, (n_act * n_act) / max(float(np.sum(np.maximum(corr, 0.0))), n_act))
+
+
+def _xband_coinc_score(
+    s_pt: Floats, near_mask: npt.NDArray[np.bool_], m_eff: float
+) -> float:
+    k = s_pt.shape[0]
+    if k < _TWO_RINGS:
+        return 0.0
+    # Drop the strongest single band at each pixel so 1-band CRs contribute zero.
+    abs_near = np.sort(np.abs(s_pt[:, near_mask]), axis=0)
+    rem = abs_near[:-1]
+    scale = math.sqrt(max(m_eff - 1.0, 1.0) / max(k - 1, 1))
+    comb = np.sqrt(np.sum(rem**2, axis=0)) * scale / math.sqrt(max(k - 1, 1))
+    raw = float(np.max(np.minimum(abs_near[-2], comb) * math.sqrt(2.0)))
+    return _ev_deflate(raw, max(m_eff, 1.0))
+
+
+def _cr_proof_arc_and_chi2(
+    maps: dict[str, Float32s],
+    psf_ok: npt.NDArray[np.bool_],
+    *,
+    near_mask: npt.NDArray[np.bool_],
+    arc_opts: tuple[float, int, bool],
+) -> tuple[float, float]:
+    s_arc = np.asarray(maps["s_arc"], dtype=np.float64)
+    s_arc_iso = np.asarray(maps["s_arc_iso"], dtype=np.float64)
+    z_chi2_psf = np.where(psf_ok, np.asarray(maps["z_chi2"], dtype=np.float64), 0.0)
+    z_res = np.asarray(maps["z_res"], dtype=np.float64)
+    k = s_arc.shape[0]
+    arc_gated = np.where(
+        s_arc
+        > arc_opts[0] * maximum_filter(s_arc_iso, size=(1, arc_opts[1], arc_opts[1])),
+        s_arc,
+        0.0,
+    )
+    arc_clean = np.where(
+        psf_ok | (np.sum(arc_gated > _CR_Z_THRESH, axis=0) >= _TWO_RINGS)[None, :, :],
+        arc_gated,
+        0.0,
+    )
+    chi2_pix = np.stack([
+        _box_sum_sat(
+            (np.abs(z_res[b]) > _CR_Z_THRESH).astype(np.float64), PATCH_CHI2_SIZE
+        )
+        for b in range(k)
+    ])
+    chi2_ok = psf_ok & (
+        (chi2_pix >= _CR_MIN_CHI2_PIX)
+        | (np.sum(z_chi2_psf > _CR_Z_THRESH, axis=0) >= _TWO_RINGS)[None, :, :]
+    )
+    return (
+        _ev_deflate(
+            float(np.max(arc_clean if arc_opts[2] else arc_clean[:, near_mask])),
+            float(k),
+        ),
+        _ev_deflate(
+            float(np.max(np.where(chi2_ok, z_chi2_psf, 0.0)[:, near_mask])), float(k)
+        ),
+    )
+
+
+def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundle.
+    maps: dict[str, Float32s],
+    *,
+    near_mask: npt.NDArray[np.bool_],
+    chrom_inner_mask: npt.NDArray[np.bool_],
+    arc_iso_ratio: float = 1.5,
+    arc_pt_mask_size: int = 21,
+    has_core: bool = True,
+    beam_chrom: float = 0.0,
+) -> Float32s:
+    """Compute the 5-D CR-proof E3C summary vector matching `E3C_COLS`."""
+    s_pt = np.asarray(maps["s_pt"], dtype=np.float64)
+    k = s_pt.shape[0]
+    if k == 0:
+        return np.zeros(E3C_NUM_COLS, dtype=np.float32)
+    psf_ok = _psf_support_mask(np.asarray(maps["z_res"], dtype=np.float64))
+    m_eff = _satterthwaite_m_eff(s_pt, near_mask)
+    s_pt_xband = _xband_coinc_score(s_pt, near_mask, m_eff)
+    s_pt_intra = _ev_deflate(
+        float(np.max(np.where(psf_ok, np.abs(s_pt), 0.0)[:, near_mask])), float(k)
+    )
+    s_arc_best, z_chi2_best = _cr_proof_arc_and_chi2(
+        maps,
+        psf_ok,
+        near_mask=near_mask,
+        arc_opts=(arc_iso_ratio, arc_pt_mask_size, has_core),
+    )
+    s_chrom = np.asarray(maps["s_chrom"], dtype=np.float64)
+    chrom_ok = np.any(psf_ok, axis=0) & near_mask & chrom_inner_mask
+    off_chrom = float(np.max(np.where(chrom_ok, np.abs(s_chrom), 0.0)))
+    return np.array(
+        [s_pt_xband, s_pt_intra, s_arc_best, z_chi2_best, max(off_chrom, beam_chrom)],
+        dtype=np.float32,
+    )

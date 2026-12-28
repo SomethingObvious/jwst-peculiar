@@ -5137,3 +5137,70 @@ def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
     it.close()
     assert len(got) == 4
     assert all(b.batch_size == 4 for b in got)
+
+
+def test_v7_engine3_variance_offset_and_cbpa() -> None:
+    """Verify v7 variance parity, 4-px grid offset, and CBPA stream guard."""
+    from jwst_peculiar.tierb.harmonize import total_pixel_variance
+
+    assert residuals_mod.E3C_NUM_COLS == 5
+    sc, _ = make_guarded_checkerboard_masks(64, 64, offset_y=4, offset_x=4)
+    assert int(sc[:, 28:36, 28:36].sum(axis=(1, 2)).max()) == 64
+
+    f, w = torch.tensor([100.0]), torch.tensor([4.0])
+    va = residuals_mod.asinh_aleatoric_variance(f, w)
+    want_va = total_pixel_variance(f.numpy(), w.numpy()) / (100.0 + 100.0**2)
+    assert np.allclose(va.numpy(), want_va, rtol=1e-5)
+
+    cfg_cb = residuals_mod.ResidualUNetConfig(
+        base_ch=8,
+        in_ch=5,
+        meta_dim=8,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=1,
+        mode="xband_cbpa",
+        cbpa_scales=(16, 8),
+        fused_rmsnorm=True,
+    )
+    net = HeteroscedasticResidualUNet(cfg_cb)
+    x5, m8 = torch.zeros((2, 5, 64, 64)), torch.zeros((2, 8))
+    mu, lv = net(x5, m8, batch_idx=torch.tensor([0, 0]), stream_id=torch.tensor([0, 1]))
+    assert mu.shape == (2, 64, 64)
+    assert lv.dtype == torch.float32
+    with pytest.raises(ValueError, match="stream_id < 2"):
+        net(x5, m8, batch_idx=torch.tensor([0, 0]), stream_id=torch.tensor([0, 2]))
+
+
+def test_v7_engine3_cr_proof_5d_e3c() -> None:
+    """Verify 5-D E3C rejects 1-pixel CRs while detecting genuine PSF SNe."""
+    from jwst_peculiar.tierb.harmonize import identity_autocorr
+
+    gy, gx = np.mgrid[:64, :64] - 31.5
+    rad = np.hypot(gx, gy)
+    psf = np.exp(-0.5 * ((gx - 4.0) ** 2 + (gy - 4.0) ** 2) / 0.85**2)
+    ctx = residuals_mod.LocalizationContext(
+        identity_autocorr(),
+        np.full(4, 2.0),
+        lam_um=np.array([1.15, 1.5, 2.77, 4.44]),
+        curved_arcs=True,
+    )
+    base = np.random.default_rng(0).normal(0.0, 1.0, (4, 64, 64)).astype(np.float32)
+    cr = base.copy()
+    cr[0, 33, 33] += 50.0
+    sn = base.copy()
+    sn[0] += (10.0 * psf).astype(np.float32)
+    sn[1] += (10.0 * psf).astype(np.float32)
+    cr_sc = residuals_mod.summarize_e3c_v7(
+        whitened_localization_maps(cr, np.zeros_like(cr), np.ones_like(cr), ctx=ctx),
+        near_mask=rad <= 14.0,
+        chrom_inner_mask=rad >= 2.5,
+    )
+    sn_sc = residuals_mod.summarize_e3c_v7(
+        whitened_localization_maps(sn, np.zeros_like(sn), np.ones_like(sn), ctx=ctx),
+        near_mask=rad <= 14.0,
+        chrom_inner_mask=rad >= 2.5,
+    )
+    assert cr_sc.shape == (5,)
+    assert float(np.max(cr_sc)) < 3.5
+    assert sn_sc[0] > 7.0
+    assert sn_sc[1] > 10.0

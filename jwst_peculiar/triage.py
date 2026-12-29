@@ -332,11 +332,14 @@ def _dpp_select(
 def _log1p_norm(sv: Floats) -> Floats:
     lo = float(np.quantile(sv, 0.01))
     sv_c = np.maximum(sv, lo)
-    hi = float(np.max(sv_c))
+    # Cap at q995 + 6 so one extreme outlier cannot compress genuine anomalies to 1.0.
+    hi_cap = float(np.quantile(sv_c, 0.995)) + 6.0
+    hi = min(float(np.max(sv_c)), hi_cap)
     if hi <= lo:
         return np.zeros(len(sv), dtype=float)
+    denom = max(math.log1p(hi - lo), EPS)
     return np.asarray(
-        np.clip(np.log1p(sv_c - lo) / max(math.log1p(hi - lo), EPS), 0.0, 1.0),
+        np.clip(np.log1p(np.minimum(sv_c, hi) - lo) / denom, 0.0, 1.0),
         dtype=float,
     )
 

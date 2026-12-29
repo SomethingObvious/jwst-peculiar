@@ -26,6 +26,7 @@ class PairedHeadConfig:
     hidden_dim: int = 384
     num_heads: int = 8
     dropout: float = 0.1
+    num_outputs: int = 1
 
 
 class PairedInjectionHead(nn.Module):
@@ -48,31 +49,40 @@ class PairedInjectionHead(nn.Module):
             nn.Linear(2 * h_dim, h_dim),
             nn.GELU(),
             nn.Dropout(self.cfg.dropout),
-            nn.Linear(h_dim, 1),
+            nn.Linear(h_dim, self.cfg.num_outputs),
         )
 
     @override
     def forward(
         self, tokens: torch.Tensor, pad_valid: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Return scalar anomaly logit `(B,)` from frozen Engine 1 tokens."""
+        """Return `(B,)` or `(B, num_outputs)` logits from frozen Engine 1 tokens."""
         bsz, seq, _ = tokens.shape
         x = self.norm(tokens.float())
         if pad_valid is not None:
             x = x * pad_valid.unsqueeze(-1).to(dtype=x.dtype)
-        h = self.drop(F.gelu(self.in_proj(x)))
-        k, v = self.kv(h).view(bsz, seq, 2, self.num_heads, self.head_dim).unbind(dim=2)
-        q = self.query.expand(bsz, -1, -1, -1)
+        k, v = (
+            self
+            .kv(self.drop(F.gelu(self.in_proj(x))))
+            .view(bsz, seq, 2, self.num_heads, self.head_dim)
+            .unbind(dim=2)
+        )
         attn_mask = None
         if pad_valid is not None:
             safe = pad_valid.clone()
             safe[:, 0] |= ~pad_valid.any(dim=1)
             attn_mask = safe[:, None, None, :]
         pooled = F.scaled_dot_product_attention(
-            q, k.transpose(1, 2), v.transpose(1, 2), attn_mask=attn_mask
+            self.query.expand(bsz, -1, -1, -1),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attn_mask=attn_mask,
         )
-        flat = pooled.transpose(1, 2).reshape(bsz, 2 * self.cfg.hidden_dim)
-        return cast("torch.Tensor", self.mlp(flat).squeeze(-1))
+        out = cast(
+            "torch.Tensor",
+            self.mlp(pooled.transpose(1, 2).reshape(bsz, 2 * self.cfg.hidden_dim)),
+        )
+        return out.squeeze(-1) if self.cfg.num_outputs == 1 else out
 
 
 def paired_ranking_loss(
@@ -115,6 +125,7 @@ def save_paired_head(
         "embed_dim": str(head.cfg.embed_dim),
         "hidden_dim": str(head.cfg.hidden_dim),
         "num_heads": str(head.cfg.num_heads),
+        "num_outputs": str(head.cfg.num_outputs),
         "backbone_sha256": backbone_sha256,
         "preset": preset,
         "lofo_recall_1pct": f"{lofo_recall_1pct:.4f}",
@@ -143,6 +154,7 @@ def load_paired_head(
         embed_dim=int(meta["embed_dim"]),
         hidden_dim=int(meta["hidden_dim"]),
         num_heads=int(meta["num_heads"]),
+        num_outputs=int(meta.get("num_outputs", "1")),
     )
     head = PairedInjectionHead(cfg)
     head.load_state_dict(load_file(str(path), device="cpu"), strict=True)

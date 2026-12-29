@@ -16,7 +16,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from scipy.stats import hypergeom
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold, KFold
 from sklearn.neural_network import MLPRegressor
 import torch
@@ -1425,12 +1425,29 @@ class PhysicalArtifactVeto:
         if self.coef is None:
             msg = "PhysicalArtifactVeto must be fitted before predict_proba()."
             raise RuntimeError(msg)
+        if x_phys.ndim != 2 or x_phys.shape[1] != len(self.coef):  # noqa: PLR2004 2-D feature matrix.
+            msg = f"Expected x_phys width {len(self.coef)}, got shape {x_phys.shape}."
+            raise ValueError(msg)
         logits = (
             self._standardize(x_phys) @ self.coef + self.intercept + self.prior_shift
         )
         return np.asarray(
             1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0))), np.float64
         )
+
+    def calibrate_clean_threshold(
+        self,
+        x_clean: npt.NDArray[np.floating[Any]],
+        *,
+        alpha: float = 0.01,
+        min_tau: float = 0.20,
+    ) -> float:
+        """Set Neyman-Pearson quarantine threshold on clean-interior reference rows."""
+        if len(x_clean) == 0:
+            return self.tau_quar
+        q = float(np.quantile(self.predict_proba(x_clean), 1.0 - alpha))
+        self.tau_quar = max(float(min_tau), min(q, 0.999))
+        return self.tau_quar
 
     def quarantine_mask(self, x_phys: npt.NDArray[np.floating[Any]]) -> Bools:
         """Return quarantine-only boolean mask (never multiplies anomaly score)."""
@@ -1474,55 +1491,73 @@ class PhysicalArtifactVeto:
 
 
 class PhotometricLOBOModel:
-    """Predict each band from all other wavelengths via OOF Ridge with same-lam mask."""
+    """Pattern-exact Schur-complement EIV LOBO preserving same-wavelength exclusion."""
 
-    def __init__(self, *, alpha: float = 10.0, seed: int = 42) -> None:
+    def __init__(
+        self,
+        *,
+        alpha: float = 10.0,
+        seed: int = 42,
+        shrink: float = 0.02,
+        sys_frac: float = 0.05,
+        floor_std: float = 0.03,
+    ) -> None:
         self.alpha = alpha
         self.seed = seed
-        self._models: dict[int, tuple[Ints, Floats, float, float]] = {}
+        self.shrink = shrink
+        self.sys_frac = sys_frac
+        self.floor_std = floor_std
+        self._mu: Floats | None = None
+        self._sigma: Floats | None = None
+        self._lam_um: Floats | None = None
+        self._fit_ok: Bools | None = None
 
-    def _fit_one_band(
-        self,
-        col: int,
-        flux: Floats,
-        valid: Bools,
-        *,
-        lam_um: Floats,
-        groups: Ints | None,
-    ) -> tuple[Ints, Floats, float, float] | None:
-        other = np.flatnonzero(np.abs(lam_um - lam_um[col]) >= LOBO_SAME_LAM_UM)
-        rows = np.flatnonzero(
-            valid[:, col] & (np.sum(valid[:, other], axis=1) >= 2)  # noqa: PLR2004 Need >= 2 other bands.
+    def _to_asinh_and_sig(self, flux: Floats, err: Floats) -> tuple[Floats, Floats]:
+        x = np.arcsinh(flux / 10.0)
+        eff_err = np.hypot(err, self.sys_frac * np.abs(flux))
+        sig_x = eff_err / np.hypot(10.0, flux)
+        return np.asarray(x, dtype=np.float64), np.asarray(sig_x, dtype=np.float64)
+
+    def _band_robust_stats(
+        self, x_raw: Floats, sig_x: Floats, valid: Bools
+    ) -> tuple[Floats, Floats, Floats, Bools]:
+        n, b_cnt = x_raw.shape
+        mu = np.zeros(b_cnt, dtype=np.float64)
+        scale = np.full(b_cnt, 0.05, dtype=np.float64)
+        med_var = np.zeros(b_cnt, dtype=np.float64)
+        fit_ok = np.zeros(b_cnt, dtype=np.bool_)
+        min_rows = min(LOBO_MIN_REF_ROWS, max(n // 2, 10))
+        for b in range(b_cnt):
+            vb = valid[:, b]
+            if int(np.sum(vb)) < min_rows:
+                continue
+            vals = x_raw[vb, b]
+            m_b = float(np.median(vals))
+            mu[b] = m_b
+            scale[b] = max(1.4826 * float(np.median(np.abs(vals - m_b))), 0.05)
+            med_var[b] = float(np.median(sig_x[vb, b] ** 2))
+            fit_ok[b] = True
+        return mu, scale, med_var, fit_ok
+
+    def _fit_spd_cov(
+        self, x_raw: Floats, valid: Bools, stats: tuple[Floats, Floats, Floats]
+    ) -> Floats:
+        mu, scale, med_var = stats
+        centered = np.where(
+            valid,
+            np.clip(x_raw - mu[None, :], -6.0 * scale[None, :], 6.0 * scale[None, :]),
+            0.0,
         )
-        if len(rows) < LOBO_MIN_REF_ROWS or len(other) == 0:
-            return None
-        if len(rows) > LOBO_MAX_REF_ROWS:
-            rng = np.random.default_rng(self.seed + col)
-            rows = np.sort(rng.choice(rows, size=LOBO_MAX_REF_ROWS, replace=False))
-        x_raw = np.where(
-            valid[rows][:, other], np.arcsinh(flux[rows][:, other] / 10.0), 0.0
-        )
-        y = np.arcsinh(flux[rows, col] / 10.0)
-        grp = None if groups is None else groups[rows]
-        n_sp = (
-            min(3, len(np.unique(grp)))
-            if grp is not None and len(np.unique(grp)) >= 2  # noqa: PLR2004 Minimum 2 groups.
-            else 3
-        )
-        splits = _make_oof_splits(
-            x_raw, y[:, None], n_splits=n_sp, seed=self.seed, groups=grp
-        )
-        oof = np.zeros_like(y)
-        for tr, va in splits:
-            oof[va] = Ridge(alpha=self.alpha).fit(x_raw[tr], y[tr]).predict(x_raw[va])
-        sig_pred = max(1.4826 * float(np.median(np.abs(y - oof))), SCALE_ZERO_TOL)
-        full = Ridge(alpha=self.alpha).fit(x_raw, y)
-        return (
-            other.astype(np.intp),
-            np.asarray(full.coef_, dtype=np.float64),
-            float(full.intercept_),
-            sig_pred,
-        )
+        vf = valid.astype(np.float64)
+        cov = (centered.T @ centered) / np.maximum(vf.T @ vf - 1.0, 1.0)
+        cov = 0.5 * (cov + cov.T)
+        f2 = self.floor_std**2
+        diag = np.maximum(np.diag(cov) - med_var, f2)
+        np.fill_diagonal(cov, diag)
+        shrunk = (1.0 - self.shrink) * cov + self.shrink * np.diag(diag)
+        vals_e, vecs_e = np.linalg.eigh(shrunk)
+        spd = (vecs_e * np.maximum(vals_e, f2)[None, :]) @ vecs_e.T
+        return np.asarray(0.5 * (spd + spd.T), dtype=np.float64)
 
     def fit(
         self,
@@ -1532,35 +1567,87 @@ class PhotometricLOBOModel:
         lam_um: Floats,
         groups: Ints | None = None,
     ) -> PhotometricLOBOModel:
-        """Fit per-band OOF predictors masking all columns within 0.01 um."""
-        valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
-        self._models = {}
-        for col in range(flux.shape[1]):
-            fitted = self._fit_one_band(col, flux, valid, lam_um=lam_um, groups=groups)
-            if fitted is not None:
-                self._models[col] = fitted
+        """Fit deconvolved SPD covariance on observed arcsinh fluxes."""
+        _ = groups
+        f64, e64 = np.asarray(flux, dtype=np.float64), np.asarray(err, dtype=np.float64)
+        valid = np.isfinite(f64) & np.isfinite(e64) & (e64 > 0.0)
+        x_raw, sig_x = self._to_asinh_and_sig(
+            np.where(valid, f64, 0.0), np.where(valid, e64, 0.0)
+        )
+        mu, scale, med_var, fit_ok = self._band_robust_stats(x_raw, sig_x, valid)
+        self._mu = mu
+        self._sigma = self._fit_spd_cov(x_raw, valid, (mu, scale, med_var))
+        self._lam_um, self._fit_ok = np.asarray(lam_um, dtype=np.float64), fit_ok
         return self
 
+    def _pattern_weights(self, obs: Ints) -> tuple[Floats, Floats, Bools]:
+        if self._sigma is None or self._lam_um is None:
+            msg = "PhotometricLOBOModel must be fitted before _pattern_weights()."
+            raise RuntimeError(msg)
+        k = len(obs)
+        lam_o = self._lam_um[obs]
+        sig_oo = self._sigma[np.ix_(obs, obs)]
+        same = np.abs(lam_o[:, None] - lam_o[None, :]) < LOBO_SAME_LAM_UM
+        same[np.arange(k), np.arange(k)] = False
+        if not np.any(same):
+            prec = np.linalg.inv(sig_oo)
+            d_p = np.maximum(np.diag(prec), 1e-12)
+            return prec / d_p[:, None], 1.0 / d_p, np.ones(k, dtype=np.bool_)
+        # Block-Schur exclusion preserves exact 0.0 weight on colliding wavelengths.
+        w_mat = np.zeros((k, k), dtype=np.float64)
+        v_cond = np.ones(k, dtype=np.float64)
+        active = np.zeros(k, dtype=np.bool_)
+        for j in range(k):
+            rem = np.flatnonzero((np.arange(k) != j) & ~same[j])
+            if len(rem) < 2:  # noqa: PLR2004 Need >= 2 non-colliding predictors.
+                continue
+            w_r = np.linalg.solve(sig_oo[np.ix_(rem, rem)], sig_oo[rem, j])
+            w_mat[j, j], w_mat[j, rem] = 1.0, -w_r
+            v_cond[j] = max(float(sig_oo[j, j] - sig_oo[j, rem] @ w_r), 1e-6)
+            active[j] = True
+        return w_mat, v_cond, active
+
+    def _score_pattern(
+        self,
+        obs: Ints,
+        rows: Ints,
+        *,
+        x_q: Floats,
+        sx_q: Floats,
+    ) -> Floats | None:
+        if self._mu is None:
+            return None
+        w_mat, v_cond, active = self._pattern_weights(obs)
+        if not np.any(active):
+            return None
+        dx = x_q[np.ix_(rows, obs)] - self._mu[obs][None, :]
+        vx = sx_q[np.ix_(rows, obs)] ** 2
+        res = dx @ w_mat[active].T
+        var_tot = v_cond[active][None, :] + vx @ (w_mat[active] ** 2).T
+        return np.asarray(
+            np.max(np.abs(res) / np.sqrt(np.maximum(var_tot, 1e-8)), axis=1),
+            dtype=np.float64,
+        )
+
     def score(self, flux: Floats, err: Floats) -> Floats:
-        """Return max absolute symmetric-denominator LOBO z-score per object."""
+        """Return max absolute Schur-complement EIV LOBO z-score per object."""
         n = len(flux)
         out = np.full(n, np.nan, dtype=np.float64)
-        if not self._models or n == 0:
+        if self._mu is None or self._sigma is None or self._fit_ok is None or n == 0:
             return out
-        valid = np.isfinite(flux) & np.isfinite(err) & (err > 0.0)
-        best = np.full(n, -np.inf, dtype=np.float64)
-        for col, (other, coef, intercept, sig_pred) in self._models.items():
-            ok = valid[:, col] & (
-                np.sum(valid[:, other], axis=1) >= 2  # noqa: PLR2004 Need >= 2 other bands.
-            )
-            if not np.any(ok):
-                continue
-            rows = np.flatnonzero(ok)
-            x_q = np.where(
-                valid[rows][:, other], np.arcsinh(flux[rows][:, other] / 10.0), 0.0
-            )
-            y_q = np.arcsinh(flux[rows, col] / 10.0)
-            sig_obs = err[rows, col] / np.hypot(10.0, flux[rows, col])
-            z = np.abs(y_q - (x_q @ coef + intercept)) / np.hypot(sig_obs, sig_pred)
-            best[rows] = np.maximum(best[rows], z)
-        return np.where(np.isfinite(best) & (best > -1.0), best, np.nan)
+        f64, e64 = np.asarray(flux, dtype=np.float64), np.asarray(err, dtype=np.float64)
+        valid = np.isfinite(f64) & np.isfinite(e64) & (e64 > 0.0) & self._fit_ok[None]
+        x_q, sx_q = self._to_asinh_and_sig(
+            np.where(valid, f64, 0.0), np.where(valid, e64, 0.0)
+        )
+        groups: dict[bytes, list[int]] = {}
+        for i in range(n):
+            if int(np.sum(valid[i])) >= 3:  # noqa: PLR2004 Need >= 3 observed bands.
+                groups.setdefault(valid[i].tobytes(), []).append(i)
+        for key, idxs in groups.items():
+            rows = np.asarray(idxs, dtype=np.intp)
+            obs = np.flatnonzero(np.frombuffer(key, dtype=np.bool_))
+            vals = self._score_pattern(obs, rows, x_q=x_q, sx_q=sx_q)
+            if vals is not None:
+                out[rows] = vals
+        return out

@@ -6018,3 +6018,143 @@ def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
     )
     assert cl[0] == cl[1]
     assert cl[0] != cl[2]
+
+
+def test_r5_wave0_e3c_and_veto_invariance() -> None:
+    """Verify sparse 2-of-16 xband, F070W 3x3 PSF support, hex spokes, and veto."""
+    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
+
+    rng = np.random.default_rng(7)
+    s_pt = rng.normal(0.0, 1.0, (16, 64, 64))
+    s_pt[0, 32, 32] = 20.0
+    s_pt[1, 32, 32] = 20.0
+    assert (
+        vars(residuals_mod)["_xband_coinc_score"](
+            s_pt, np.ones((64, 64), dtype=bool), 12.0
+        )
+        > 20.0
+    )
+    k = vg_mod.jwst_hex_psf_kernel(0.704, pix_arcsec=0.03)
+    z_pt = np.zeros((1, 64, 64), dtype=np.float64)
+    c0 = k.shape[0] // 2
+    z_pt[0, 32 - c0 : 32 + c0 + 1, 32 - c0 : 32 + c0 + 1] = (
+        25.0 * k / np.sqrt(np.sum(k**2))
+    )
+    assert bool(vars(residuals_mod)["_psf_support_mask"](z_pt)[0, 32, 32]) is True
+    z_cr = np.zeros((1, 64, 64), dtype=np.float64)
+    z_cr[0, 32, 32] = 50.0
+    assert bool(vars(residuals_mod)["_psf_support_mask"](z_cr)[0, 32, 32]) is False
+    arch = _blind_archive(8, seed=29)
+    m1 = np.ones((8, 6), dtype=np.float32)
+    x1 = stage_e34.build_physical_veto_features(replace(arch, achrom_morph=m1))
+    assert x1.shape == (8, 14)
+    assert np.allclose(
+        x1, stage_e34.build_physical_veto_features(replace(arch, achrom_morph=m1 + 5.0))
+    )
+
+
+def test_r5_wave0_hex_spokes() -> None:
+    """Verify multi-spoke hex guard keeps 4-spoke stars and rejects off-nuclear SNe."""
+    y, x = np.mgrid[:64, :64]
+    r, th = np.hypot(y - 31.5, x - 31.5), np.arctan2(y - 31.5, x - 31.5)
+    star4 = (
+        120.0 * np.exp(-0.5 * (r / 1.5) ** 2)
+        + 12.0 * np.maximum(np.cos(6.0 * th), 0.0) ** 8 * (r > 5.0)
+    ) * (x >= 20)
+    sn = 80.0 * np.exp(-0.5 * (r / 2.5) ** 2) + 30.0 * np.exp(
+        -0.5 * ((x - 40.5) ** 2 + (y - 31.5) ** 2)
+    )
+    for img, want_hi in ((star4, True), (sn, False)):
+        res_a = (
+            img
+            - residuals_mod.azimuthal_host_subtract(img[None], np.ones((1, 64, 64)))[0]
+        )
+        sc = vars(stage_e34)["_hex_star_score"](
+            img, res_a - float(np.median(res_a[r > 6.0])), r > 6.0
+        )
+        assert (sc > 0.8) if want_hi else (sc == 0.0)
+
+
+def test_r5_wave0_lobo_collision_and_ci() -> None:
+    """Verify Schur-LOBO same-wavelength exclusion and CI alignment."""
+    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
+
+    rng = np.random.default_rng(19)
+    lam_dup = np.array([0.810, 0.814, 1.50, 2.00, 3.56, 4.44])
+    bf = np.exp(rng.normal(2.0, 0.3, size=(80, 1))) * np.linspace(1.0, 2.0, 6)
+    lobo = manifold_mod.PhotometricLOBOModel().fit(
+        bf, np.full_like(bf, 0.2), lam_um=lam_dup
+    )
+    w_mat, _, active = vars(manifold_mod.PhotometricLOBOModel)["_pattern_weights"](
+        lobo, np.arange(6, dtype=np.intp)
+    )
+    assert active[0]
+    assert active[1]
+    assert float(w_mat[0, 1]) == 0.0
+    assert float(w_mat[1, 0]) == 0.0
+    pt, lo, hi = vg_mod.field_bootstrap_ci(
+        np.array([10.0, 10.0, -np.inf, -np.inf]),
+        ["a", "a", "b", "b"],
+        np.linspace(0.0, 1.0, 100),
+        n_boot=200,
+    )
+    assert lo <= pt <= hi
+    assert pt == pytest.approx(0.5)
+
+
+def test_r5_wave0_q3_clean_evt() -> None:
+    """Verify Q3 OIII routing and quarantined spike immunity on Q1/Q2/Q6."""
+    rng = np.random.default_rng(105)
+    sed_lnb = np.full((60, len(spectral_mod.SED_CLASS_KEYS)), -2.0, dtype=np.float32)
+    sed_lnb[:12, spectral_mod.SED_CLASS_KEYS.index("oiii")] = np.linspace(3.0, 12.0, 12)
+    e3c = rng.normal(1.0, 0.4, size=(60, 5)).astype(np.float32)
+    e3c[0, [0, 2]] = 10.0
+    quar = np.arange(60) >= 50
+    base = {
+        "sample_id": np.array([f"s{i}" for i in range(60)]),
+        "z": rng.normal(size=(2, 7, 60)).astype(np.float32),
+        "e3c_scores": e3c,
+        "u_unet": rng.uniform(0.0, 2.0, size=60).astype(np.float32),
+        "sed_lnb": sed_lnb,
+    }
+    f0 = np.zeros(60, dtype=np.intp)
+    ch_clean = vars(lw_mod)["_build_v7_channel_scores"](
+        base, fids=f0, strata=f0, quar=quar
+    )
+    poison = {**base, "e3c_scores": e3c.copy(), "u_unet": base["u_unet"].copy()}
+    poison["e3c_scores"][50:] = 999.0
+    poison["u_unet"][50:] = 999.0
+    ch_pois = vars(lw_mod)["_build_v7_channel_scores"](
+        poison, fids=f0, strata=f0, quar=quar
+    )
+    assert np.all(np.isfinite(ch_clean["Q3_lrd_highz"][:12]))
+    for key in ("Q1_lens_arc", "Q2_transient_point", "Q6_unimagined_ood"):
+        assert np.allclose(ch_clean[key][:50], ch_pois[key][:50], atol=1e-12)
+
+
+def test_r5_wave0_head4_and_redirect_auth(tmp_path: Path) -> None:
+    """Verify 4-output PairedInjectionHead and cross-host redirect auth strip."""
+    import requests
+
+    from jwst_peculiar.tierb import paired_head as ph_mod
+
+    head4 = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=8, num_heads=2, num_outputs=4)
+    )
+    hp4 = ph_mod.save_paired_head(
+        head4, tmp_path / "h4.safetensors", backbone_sha256="sha1", preset="p"
+    )
+    assert ph_mod.load_paired_head(hp4, expected_backbone_sha256="sha1")(
+        torch.randn(3, 5, 16)
+    ).shape == (3, 4)
+    sess = vars(cloud_mod)["_RedirectSafeSession"]()
+    orig = requests.Request(
+        "GET", "https://huggingface.co/f.tar", headers={"Authorization": "Bearer s"}
+    ).prepare()
+    resp = requests.Response()
+    resp.request = orig
+    redir = requests.Request(
+        "GET", "https://cdn-lfs.hf.co/b", headers={"Authorization": "Bearer s"}
+    ).prepare()
+    sess.rebuild_auth(redir, resp)
+    assert "Authorization" not in redir.headers

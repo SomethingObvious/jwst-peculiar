@@ -123,7 +123,12 @@ def pending_chunks(
 def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     """Execute one deployment pass in an isolated child process to reset WDDM VRAM."""
     env = os.environ.copy()
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_ALLOC_CONF)
+    alloc_conf = (
+        "expandable_segments:True"
+        if sys.platform.startswith("linux")
+        else DEFAULT_ALLOC_CONF
+    )
+    env.setdefault("PYTORCH_ALLOC_CONF", alloc_conf)
     cmd = [sys.executable, "-m", module_entry, *args]
     res = subprocess.run(cmd, env=env, check=False)  # noqa: S603 Command runs the local interpreter.
     return int(res.returncode)

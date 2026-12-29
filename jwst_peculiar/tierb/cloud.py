@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from dataclasses import dataclass, replace
+from email.message import Message
 from functools import partial
 import hashlib
 import importlib
@@ -30,8 +31,11 @@ import huggingface_hub
 from huggingface_hub import CommitOperationAdd
 from huggingface_hub.errors import HfHubHTTPError, RemoteEntryNotFoundError
 import numpy as np
+import requests
+from requests.adapters import HTTPAdapter
 from safetensors.torch import load_file, save_file
 import torch
+from typing_extensions import override
 
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.autopilot import (
@@ -237,13 +241,66 @@ def hf_token_for_repo(repo_id: str) -> str | None:
     return _hf_token_for_url(f"https://huggingface.co/{repo_id.strip('/')}/")
 
 
+class _RedirectSafeSession(requests.Session):
+    """Strip Authorization when redirected across hosts (e.g. HF Hub -> CDN)."""
+
+    @override
+    def rebuild_auth(
+        self,
+        prepared_request: requests.PreparedRequest,
+        response: requests.Response,
+    ) -> None:
+        orig_host = urllib.parse.urlparse(response.request.url or "").hostname
+        new_host = urllib.parse.urlparse(prepared_request.url or "").hostname
+        if orig_host != new_host:
+            prepared_request.headers.pop("Authorization", None)
+
+
+_DOWNLOAD_TLS = threading.local()
+
+
+def _download_session() -> requests.Session:
+    sess = getattr(_DOWNLOAD_TLS, "session", None)
+    if sess is None:
+        sess = _RedirectSafeSession()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update({"User-Agent": "jwst-tierb/1.0"})
+        _DOWNLOAD_TLS.session = sess
+    return sess
+
+
 def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
-    with (
-        urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 URL uses a validated http, https, or file scheme.
-        tmp.open("wb") as out,
-    ):
-        shutil.copyfileobj(resp, out, length=1024 * 1024)
-        expected = resp.headers.get("Content-Length")
+    url = req.full_url
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme == "file":
+        with (
+            urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 Validated file scheme.
+            tmp.open("wb") as out,
+        ):
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+            expected = resp.headers.get("Content-Length")
+    else:
+        hdrs = dict(req.header_items())
+        auth = req.unredirected_hdrs.get("Authorization")
+        if auth:
+            hdrs["Authorization"] = auth
+        try:
+            with _download_session().get(
+                url, headers=hdrs, stream=True, timeout=120
+            ) as resp:
+                resp.raise_for_status()
+                expected = resp.headers.get("Content-Length")
+                with tmp.open("wb") as out:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            out.write(chunk)
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else 500
+            raise urllib.error.HTTPError(url, code, str(exc), Message(), None) from exc
+        except requests.RequestException as exc:
+            raise OSError(str(exc)) from exc
     if expected is not None and tmp.stat().st_size < int(expected):
         msg = f"Truncated shard download: {tmp.stat().st_size} < {expected}"
         raise OSError(msg)

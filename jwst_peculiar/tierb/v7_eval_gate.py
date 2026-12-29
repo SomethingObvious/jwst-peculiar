@@ -544,7 +544,8 @@ def clean_bg_recall_at_fpr(
 ) -> float:
     """Return recall at `fpr` calibrated strictly on clean background rows alone."""
     bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
-    pos = pos_scores[np.isfinite(pos_scores)]
+    # Keep -inf quarantined positives in the denominator to match field_bootstrap_ci.
+    pos = pos_scores[~np.isnan(pos_scores)]
     if len(bg) == 0 or len(pos) == 0:
         return 0.0
     thr = float(np.quantile(bg, 1.0 - fpr))

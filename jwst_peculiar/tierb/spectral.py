@@ -48,7 +48,7 @@ BD_TROUGHS = (
 BD_CO_CENTER_UM = 4.63
 BD_CO_SIGMA_UM = 0.14
 BD_CO_DEPTHS = (0.0, 0.65)
-BD_TEFF_GRID_K = (500.0, 750.0, 1000.0, 1300.0)
+BD_TEFF_GRID_K = (300.0, 380.0, 500.0, 750.0, 1000.0, 1300.0)
 # J-band light escapes from layers near 1.6 Teff, so a Teff blackbody alone is too red.
 BD_J_HEATING = (1.0, 1.6)
 WD_TEFF_GRID_K = (3000.0, 4000.0, 5000.0, 7000.0, 10000.0, 15000.0)
@@ -56,7 +56,7 @@ WD_CIA_TEFF_MAX = 5000.0
 WD_OPTICAL_MAX_UM = 0.85
 WD_IR_MIN_UM = 1.5
 STELLAR_LOCUS_TEFF_K = (2800.0, 3400.0, 4200.0, 5200.0, 6200.0)
-LRD_Z_GRID = tuple(round(4.0 + 0.25 * i, 2) for i in range(27))
+LRD_Z_GRID = tuple(round(4.0 + 0.25 * i, 2) for i in range(35))
 SIGLIP_INIT_LOG_TEMP = math.log(10.0)
 SIGLIP_INIT_BIAS = -5.0
 MIN_CHI2_DENOM = 1e-24

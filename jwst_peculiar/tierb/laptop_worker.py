@@ -9,6 +9,7 @@ import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
+import gc
 import hashlib
 import json
 import math
@@ -68,7 +69,7 @@ from jwst_peculiar.triage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping, Sequence
 
     import numpy.typing as npt
 
@@ -187,13 +188,15 @@ def _archives(
     return ref, blind
 
 
-def _prepare_unet_phase_input(
+def _prepare_unet_phase_input(  # noqa: PLR0913 Phase input with optional hoisted cross-arm context.
     x4: torch.Tensor,
     meta: torch.Tensor,
     *,
     ctx_mask: torch.Tensor,
     net: HeteroscedasticResidualUNet,
     raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    cached_ctx: tuple[torch.Tensor, torch.Tensor] | None = None,
+    cross_arm_mode: str = "unmasked",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     c_m = (~ctx_mask).to(dtype=x4.dtype)
     vis = x4 * c_m
@@ -202,16 +205,31 @@ def _prepare_unet_phase_input(
         valid = ((wht > 0.0) & torch.isfinite(flux)).to(dtype=x4.dtype).unsqueeze(1)
         vis = torch.cat([vis, valid * c_m], dim=1)
         if net.cfg.mode == "ctx_stem":
-            cross, has_c = build_cross_arm_context(
-                flux,
-                wht,
-                m_opt=meta,
-                batch_idx=b_idx,
-                stream_id=s_id,
-                max_shift_px=0.0,
-            )
-            vis = torch.cat([vis, cross.to(dtype=vis.dtype)], dim=1)
-            meta = torch.cat([meta, has_c.to(dtype=meta.dtype)], dim=1)
+            if cross_arm_mode == "blind":
+                cross = torch.zeros(
+                    (len(flux), 3, *flux.shape[1:]), device=vis.device, dtype=vis.dtype
+                )
+                has_c = torch.zeros(
+                    (len(flux), 2), device=meta.device, dtype=meta.dtype
+                )
+            else:
+                if cached_ctx is None:
+                    cross, has_c = build_cross_arm_context(
+                        flux,
+                        wht,
+                        m_opt=meta,
+                        batch_idx=b_idx,
+                        stream_id=s_id,
+                        max_shift_px=0.0,
+                    )
+                else:
+                    cross, has_c = cached_ctx
+                cross = cross.to(dtype=vis.dtype)
+                if cross_arm_mode == "masked_ctx":
+                    cross = cross * c_m
+                has_c = has_c.to(dtype=meta.dtype)
+            vis = torch.cat([vis, cross], dim=1)
+            meta = torch.cat([meta, has_c], dim=1)
         elif net.cfg.mode == "xband_cbpa":
             zeros = torch.zeros((len(flux), 2), device=meta.device, dtype=meta.dtype)
             meta = torch.cat([meta, zeros], dim=1)
@@ -221,13 +239,14 @@ def _prepare_unet_phase_input(
 
 
 @torch.no_grad()
-def _unet_moments(
+def _unet_moments(  # noqa: PLR0913 Explicit U-Net ensemble inference inputs.
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     *,
     x4: torch.Tensor,
     meta: torch.Tensor,
     raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    cross_arm_mode: str = "unmasked",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Models-outer / phases-inner keeps peak activation VRAM minimal on laptops.
     mu = torch.zeros(
@@ -236,11 +255,32 @@ def _unet_moments(
     lv = torch.zeros_like(mu)
     b_idx = None if raw is None else raw[2]
     s_id = None if raw is None else raw[3]
+    # Hoist cross-arm context once per chunk instead of recomputing 3 models x 4 phases.
+    cached_ctx: tuple[torch.Tensor, torch.Tensor] | None = None
+    if (
+        raw is not None
+        and cross_arm_mode != "blind"
+        and any(net.cfg.mode == "ctx_stem" and net.cfg.in_ch >= 5 for net in nets)  # noqa: PLR2004 v7 ctx_stem.
+    ):
+        cached_ctx = build_cross_arm_context(
+            raw[0],
+            raw[1],
+            m_opt=meta,
+            batch_idx=raw[2],
+            stream_id=raw[3],
+            max_shift_px=0.0,
+        )
     for m, net in enumerate(nets):
         is_cbpa = net.cfg.mode == "xband_cbpa"
         for score, ctx in zip(*masks, strict=True):
             x_in, m_in = _prepare_unet_phase_input(
-                x4, meta, ctx_mask=ctx, net=net, raw=raw
+                x4,
+                meta,
+                ctx_mask=ctx,
+                net=net,
+                raw=raw,
+                cached_ctx=cached_ctx,
+                cross_arm_mode=cross_arm_mode,
             )
             with bf16_autocast(x4.device):
                 a, s = net(
@@ -255,12 +295,14 @@ def _unet_moments(
 
 
 @torch.no_grad()
-def _unet_host(
+def _unet_host(  # noqa: PLR0913 Explicit U-Net host reconstruction options.
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     *,
     batch_stream: tuple[torch.Tensor, torch.Tensor] | None = None,
+    cross_arm_mode: str = "unmasked",
+    decouple_epistemic: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     flux, wht, meta = tensors
     mu, lv = _unet_moments(
@@ -269,6 +311,7 @@ def _unet_host(
         x4=derive_four_channel_inputs(flux, wht),
         meta=meta,
         raw=None if batch_stream is None else (flux, wht, *batch_stream),
+        cross_arm_mode=cross_arm_mode,
     )
     f0_sq = CANONICAL_F0**2
     mu_mean = mu.mean(dim=0)
@@ -281,12 +324,18 @@ def _unet_host(
     epi = v_m.mean(dim=0) + mu.var(dim=0, correction=0)
     mi = (0.5 * ((var_a + epi).log() - (var_a + v_m).log().mean(dim=0))).clamp(min=0.0)
     host = CANONICAL_F0 * torch.sinh(mu_mean.clamp(-MU_CLAMP, MU_CLAMP))
-    return host, (f0_sq + host.square()) * epi, mi
+    # Keep aleatoric host variance v_m intact while keeping inter-seed epistemic
+    # disagreement strictly in MI so OOD anomalies do not self-suppress z_res.
+    return (
+        host,
+        (f0_sq + host.square()) * (v_m.mean(dim=0) if decouple_epistemic else epi),
+        mi,
+    )
 
 
 def _score_e3c_cpu_batch(
     samples: list[Sample],
-    kernels: list[Floats],
+    kernels: Sequence[Floats | tuple[Floats, Floats]],
     parts: list[tuple[torch.Tensor, ...]],
     *,
     e3c_v7: bool,
@@ -294,19 +343,27 @@ def _score_e3c_cpu_batch(
     scorer = e34._quick_e3c_v7_scores if e3c_v7 else e34._quick_e3c_max_scores
     e3c_out: list[list[float]] = []
     mi_out: list[float] = []
-    for s, rk, h, v, u in zip(samples, kernels, *parts, strict=True):
-        e3c_out.append(scorer(s, rk, host=(h.numpy(), v.numpy())).tolist())
+    for s, rk_pair, h, v, u in zip(samples, kernels, *parts, strict=True):
+        e3c_out.append(
+            scorer(
+                s,
+                rk_pair[0] if isinstance(rk_pair, tuple) else rk_pair,
+                host=(h.numpy(), v.numpy()),
+                sky_alpha=rk_pair[1] if isinstance(rk_pair, tuple) else None,
+            ).tolist()
+        )
         mi_out.append(max((float(val) for val in u.tolist()), default=0.0))
     return e3c_out, mi_out
 
 
-def _unet_chunk_gpu(
+def _unet_chunk_gpu(  # noqa: PLR0913 Explicit U-Net chunk execution arguments.
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     samples: list[Sample],
     *,
     dev: torch.device,
     e3c_v7: bool,
+    cross_arm_mode: str = "unmasked",
 ) -> list[tuple[torch.Tensor, ...]] | None:
     max_b = E3C_MAX_BANDS_V7 if e3c_v7 else e34.E3C_MAX_BANDS
     sel = [torch.from_numpy(e34._rank_core_bands(s, max_bands=max_b)) for s in samples]
@@ -328,6 +385,7 @@ def _unet_chunk_gpu(
         masks,
         (tensors[0], tensors[1], tensors[2]),
         batch_stream=(b_idx, s_id),
+        cross_arm_mode=cross_arm_mode,
     )
     near = torch.from_numpy(
         e34._radius_grid(e34.STAMP_PX) <= e34.E3C_TARGET_RADIUS_PX
@@ -352,11 +410,11 @@ def _unet_rows(  # pyright: ignore[reportUnusedFunction]
 
 
 def _cast_selective_bf16(net: HeteroscedasticResidualUNet) -> None:
-    """Cast non-head Conv2d/Linear weights to BF16 while keeping net.head FP32."""
+    """Cast non-head Conv2d/ConvTranspose2d/Linear weights to BF16 keeping head FP32."""
     for name, mod in net.named_modules():
         if name == "head" or name.startswith("head."):
             mod.to(dtype=torch.float32)
-        elif isinstance(mod, (nn.Conv2d, nn.Linear)):
+        elif isinstance(mod, (nn.Conv2d, nn.ConvTranspose2d, nn.Linear)):
             mod.to(dtype=torch.bfloat16)
 
 
@@ -377,7 +435,9 @@ def _load_unets(
     return nets
 
 
-def _field_kernel(rk: dict[str, Floats], sid: str) -> Floats:
+def _field_kernel(
+    rk: Mapping[str, Floats | tuple[Floats, Floats]], sid: str
+) -> Floats | tuple[Floats, Floats]:
     field = sid.rsplit("_", 1)[0].removesuffix("_gold")
     if field not in rk:
         msg = (
@@ -463,9 +523,10 @@ def _run_unet_shard(  # noqa: PLR0913 Explicit shard runtime inputs.
     *,
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
-    rk: dict[str, Floats],
+    rk: Mapping[str, Floats | tuple[Floats, Floats]],
     e3c_v7: bool = False,
     e3c_workers: int = DEFAULT_E3C_WORKERS,
+    cross_arm_mode: str = "unmasked",
 ) -> None:
     records = e34._read_tar_records(tar)
     ids = [r[0] for r in records]
@@ -479,7 +540,12 @@ def _run_unet_shard(  # noqa: PLR0913 Explicit shard runtime inputs.
         for cut in _band_budget_chunks(samples, e3c_v7=e3c_v7):
             sub_s, sub_k = samples[cut], kern[cut]
             parts = _unet_chunk_gpu(
-                nets, masks, sub_s, dev=masks[0].device, e3c_v7=e3c_v7
+                nets,
+                masks,
+                sub_s,
+                dev=masks[0].device,
+                e3c_v7=e3c_v7,
+                cross_arm_mode=cross_arm_mode,
             )
             pending.append(
                 (len(sub_s), dim)
@@ -504,15 +570,12 @@ def _unet_pass(ctx: _RunCtx) -> None:
     masks = (torch.from_numpy(raw[0]).to(ctx.dev), torch.from_numpy(raw[1]).to(ctx.dev))
     blind_path = Path(ctx.spec["blind"])
     urls: list[str] = list(json.loads(blind_path.read_bytes())["train"])
-    rk = {
-        k: v[0]
-        for k, v in e34._measure_manifest_autocorr(
-            urls,
-            ctx.work / "fifo_ac",
-            cache_path=ctx.work / "autocorr.npz",
-            shard_digests=e34._read_shard_digests(blind_path),
-        ).items()
-    }
+    rk = e34._measure_manifest_autocorr(
+        urls,
+        ctx.work / "fifo_ac",
+        cache_path=ctx.work / "autocorr.npz",
+        shard_digests=e34._read_shard_digests(blind_path),
+    )
     ctx.out.mkdir(parents=True, exist_ok=True)
     jobs = [(ctx.out / f"{i:05d}.npz", u) for i, u in enumerate(urls)]
     jobs = [(dst, u) for dst, u in jobs if not dst.exists()]
@@ -885,6 +948,11 @@ def _unit_rows_f32(x: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return np.asarray(x / np.maximum(norm, 1e-12), dtype=np.float32)
 
 
+def _clean_evt(vals: AnyFloats, clean: npt.NDArray[np.bool_]) -> Floats:
+    """Fit EVT surprise only on non-quarantined rows so artefacts cannot skew GPD."""
+    return evt_surprise(np.where(clean, np.asarray(vals, dtype=np.float64), np.nan))
+
+
 def _build_q6_score(
     payload: dict[str, Any],
     *,
@@ -899,10 +967,7 @@ def _build_q6_score(
     phys_keys = ("u_unet", "lobo_ood", "opt_tension", "phot_ood")
     missing = np.full(n, np.nan, dtype=np.float64)
     q6_axes = [
-        *(
-            evt_surprise(np.asarray(payload.get(k, missing), dtype=np.float64))
-            for k in phys_keys
-        ),
+        *(_clean_evt(payload.get(k, missing), clean) for k in phys_keys),
         z_mean[0],
         z_mean[1],
         _seed_disagreement(z_arr),
@@ -942,7 +1007,7 @@ def _build_sed_q_scores(
     sed_arr = np.asarray(sed_lnb, dtype=np.float64)
     idx_map = {k: i for i, k in enumerate(SED_CLASS_KEYS)}
     q3_cols = tuple(
-        idx_map[k] for k in ("lrd", "dropout_z10", "pop3_heii") if k in idx_map
+        idx_map[k] for k in ("lrd", "dropout_z10", "pop3_heii", "oiii") if k in idx_map
     )
     q5_cols = tuple(idx_map[k] for k in ("brown_dwarf", "white_dwarf") if k in idx_map)
     return (
@@ -963,19 +1028,31 @@ def _build_v7_channel_scores(
     z_mean = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)
     e3c = np.asarray(payload["e3c_scores"], dtype=np.float64)
     if e3c.shape[1] >= E3C_NUM_COLS:
-        q1_raw = np.maximum(evt_surprise(e3c[:, 2]), evt_surprise(e3c[:, 3]))
+        q1_raw = np.maximum(_clean_evt(e3c[:, 2], clean), _clean_evt(e3c[:, 3], clean))
         q2_raw = np.max(
-            [evt_surprise(e3c[:, 0]), evt_surprise(e3c[:, 1]), evt_surprise(e3c[:, 4])],
+            [
+                _clean_evt(e3c[:, 0], clean),
+                _clean_evt(e3c[:, 1], clean),
+                _clean_evt(e3c[:, 4], clean),
+            ],
             axis=0,
         )
     else:
         q1_raw, q2_raw = z_mean[3], z_mean[3]
-    # PairedInjectionHead enters strictly the <=15% Q1_lens_arc lane, never Q6.
+    # PairedInjectionHead enters strictly known-phenomenon lanes, never Q6.
     if "paired_z" in payload:
-        q1_raw = np.maximum(
-            q1_raw, evt_surprise(np.asarray(payload["paired_z"], dtype=np.float64))
-        )
+        pz = np.asarray(payload["paired_z"], dtype=np.float64)
+        if pz.ndim == 2 and pz.shape[1] >= 4:  # noqa: PLR2004 4-family routed head.
+            q1_raw = np.maximum(q1_raw, _clean_evt(pz[:, 0], clean))
+            q2_raw = np.maximum(q2_raw, _clean_evt(pz[:, 1], clean))
+        else:
+            q1_raw = np.maximum(q1_raw, _clean_evt(pz, clean))
     q3_raw, q5_raw = _build_sed_q_scores(payload, n, clean=clean)
+    if "paired_z" in payload:
+        pz = np.asarray(payload["paired_z"], dtype=np.float64)
+        if pz.ndim == 2 and pz.shape[1] >= 4:  # noqa: PLR2004 4-family routed head.
+            q3_raw = np.maximum(q3_raw, _clean_evt(pz[:, 2], clean))
+            q5_raw = np.maximum(q5_raw, _clean_evt(pz[:, 3], clean))
     miri_raw = np.asarray(
         payload.get("miri_tension", np.full(n, np.nan)), dtype=np.float64
     )
@@ -1369,6 +1446,23 @@ def _unet_cache_dir(work: Path, spec: dict[str, Any]) -> Path:
     return work / f"unet_{digest}"
 
 
+def _run_backbone_pass(ctx: _RunCtx, n: int) -> None:
+    strict_blind = bool(ctx.spec.get("strict_blind", False))
+    for seed in range(len(ctx.spec["backbones"])):
+        ref, blind = _archives(ctx, seed)
+        if len(blind.sample_ids) != n:
+            got_n = len(blind.sample_ids)
+            msg = f"The blind manifest holds {got_n} objects, not {n}."
+            raise ValueError(msg)
+        # Fail fast on strict_blind or gutted reference before the U-Net pass.
+        e34._filter_ref_overlap(ref, blind, strict_blind=strict_blind)
+        # Release multi-GB per-seed archives and CUDA cache between seeds.
+        del ref, blind
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the pass that deploy_laptop names."""
     args = _parse_args(argv)
@@ -1383,17 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
     ctx = _RunCtx(spec, work, _unet_cache_dir(work, spec), dev)
     stage = str(args.pass_name)
     if stage == STEP_BACKBONE:
-        strict_blind = bool(spec.get("strict_blind", False))
-        for seed in range(len(spec["backbones"])):
-            ref, blind = _archives(ctx, seed)
-            if len(blind.sample_ids) != n:
-                got_n = len(blind.sample_ids)
-                msg = f"The blind manifest holds {got_n} objects, not {n}."
-                raise ValueError(msg)
-            # Fail fast on strict_blind or gutted reference before the U-Net pass.
-            e34._filter_ref_overlap(ref, blind, strict_blind=strict_blind)
-            # Release multi-GB per-seed archives before loading the second seed.
-            del ref, blind
+        _run_backbone_pass(ctx, n)
     elif stage == STEP_RESIDUALS:
         _unet_pass(ctx)
     elif stage == STEP_TRIAGE:

@@ -65,6 +65,8 @@ _ARC_MC_SAMPLES = 8192
 _TWO_RINGS = 2
 _CR_Z_THRESH = 2.5
 _CR_MIN_CHI2_PIX = 3.0
+_CR_SUPPORT_SIZE = 3
+_CR_SUPPORT_FRAC = 0.12
 _SATTERTHWAITE_MIN_STD = 1e-6
 
 
@@ -792,7 +794,7 @@ class _CurvedArcCache:
     curved_std: float
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached_curved_bank(rk_bytes: bytes, rk_shape: tuple[int, int]) -> _CurvedArcCache:
     rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
     rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
@@ -802,7 +804,7 @@ def _cached_curved_bank(rk_bytes: bytes, rk_shape: tuple[int, int]) -> _CurvedAr
     return _CurvedArcCache(curved_norm=norm, curved_mean=mean, curved_std=std)
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached_curved_fft(
     rk_bytes: bytes, rk_shape: tuple[int, int], fft_shape: tuple[int, int]
 ) -> npt.NDArray[np.complex128]:
@@ -813,7 +815,7 @@ def _cached_curved_fft(
     )
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached_band_filters(
     rk_bytes: bytes, rk_shape: tuple[int, int], fwhm_q: float
 ) -> _BandFilterCache:
@@ -839,7 +841,7 @@ def _cached_band_filters(
     )
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached_bank_fft(
     rk_key: tuple[bytes, tuple[int, int], float],
     fft_shape: tuple[int, int],
@@ -851,7 +853,7 @@ def _cached_bank_fft(
     )
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached_pk_fft(
     fwhm_q: float, fft_shape: tuple[int, int]
 ) -> npt.NDArray[np.complex128]:
@@ -970,13 +972,10 @@ def _rescale_hole_pixels(
     half = PREWHITEN_KERNEL_SIZE // 2
     padded = np.pad(valid_f, half, mode="constant")
     w_flat = filt.w_pt.ravel()
-    patches = np.stack([
-        padded[
-            int(y_i) : int(y_i) + PREWHITEN_KERNEL_SIZE,
-            int(x_i) : int(x_i) + PREWHITEN_KERNEL_SIZE,
-        ].ravel()
-        for y_i, x_i in zip(ys, xs, strict=True)
-    ])
+    win = np.lib.stride_tricks.sliding_window_view(
+        padded, (PREWHITEN_KERNEL_SIZE, PREWHITEN_KERNEL_SIZE)
+    )
+    patches = win[ys, xs].reshape(len(ys), -1)
     w_m = patches * w_flat[None, :]
     quad = np.sum((w_m @ filt.r_mat) * w_m, axis=1)
     sig_loc = np.sqrt(
@@ -1071,7 +1070,7 @@ def _merge_curved_arc(
         0.0,
     )
     use_c = c_arc > s_arc
-    return np.where(use_c, c_arc, s_arc), np.where(use_c, c_iso, s_arc_iso)
+    return np.where(use_c, c_arc, s_arc), np.maximum(s_arc_iso, c_iso)
 
 
 def _band_whitened_maps(
@@ -1203,17 +1202,38 @@ def _ev_deflate(score: float, n_trials: float) -> float:
     return math.sqrt(max(score**2 - 2.0 * math.log(n_trials), 0.0))
 
 
-def _psf_support_mask(z_res: Floats, *, frac: float = 0.25) -> npt.NDArray[np.bool_]:
-    """Reject 1-pixel CR halos where a 7x7 peak lacks multi-pixel PSF support."""
+def _psf_support_mask(
+    z_res: Floats, *, frac: float = _CR_SUPPORT_FRAC
+) -> npt.NDArray[np.bool_]:
+    """Reject 1-pixel single-band CR halos lacking same-sign 3x3 PSF support."""
     abs_z = np.abs(z_res)
     peak = maximum_filter(abs_z, size=(1, PATCH_CHI2_SIZE, PATCH_CHI2_SIZE))
-    # Count pixels in each 7x7 window reaching `frac` of the local peak.
-    strong = abs_z >= np.maximum(frac * peak, _CR_Z_THRESH)
-    support = np.stack([
-        _box_sum_sat(strong[b].astype(np.float64), PATCH_CHI2_SIZE)
-        for b in range(abs_z.shape[0])
+    thr = np.maximum(frac * peak, _CR_Z_THRESH)
+    # Require a same-sign 3x3 neighbor so sharp F070W/F090W PSFs pass while
+    # random 7x7 noise cannot rescue a 1-pixel cosmic ray. Also exempt pixels
+    # independently exceeding _CR_Z_THRESH in >= 2 bands (40 mas SW stars).
+    pos_s = np.stack([
+        _box_sum_sat((z_res[b] >= thr[b]).astype(np.float64), _CR_SUPPORT_SIZE)
+        for b in range(z_res.shape[0])
     ])
-    cr_halo = (peak > _CR_Z_THRESH) & (support < _TWO_RINGS)
+    neg_s = np.stack([
+        _box_sum_sat((z_res[b] <= -thr[b]).astype(np.float64), _CR_SUPPORT_SIZE)
+        for b in range(z_res.shape[0])
+    ])
+    supp = np.where(z_res >= 0.0, pos_s, neg_s)
+    multi_band = np.sum(abs_z > _CR_Z_THRESH, axis=0) >= _TWO_RINGS
+    cr_peak = (
+        (abs_z > _CR_Z_THRESH)
+        & (abs_z == peak)
+        & (supp < _TWO_RINGS)
+        & ~multi_band[None, :, :]
+    )
+    cr_halo = (
+        maximum_filter(
+            cr_peak.astype(np.uint8), size=(1, PATCH_CHI2_SIZE, PATCH_CHI2_SIZE)
+        )
+        > 0
+    )
     return np.asarray(~cr_halo, dtype=bool)
 
 
@@ -1232,7 +1252,7 @@ def _satterthwaite_m_eff(s_pt: Floats, mask_2d: npt.NDArray[np.bool_]) -> float:
     corr = (normed @ normed.T) / float(flat.shape[1])
     np.fill_diagonal(corr, 1.0)
     n_act = float(int(np.sum(active)))
-    return max(1.0, (n_act * n_act) / max(float(np.sum(np.maximum(corr, 0.0))), n_act))
+    return max(1.0, (n_act * n_act) / max(float(np.sum(corr * corr)), n_act))
 
 
 def _xband_coinc_score(
@@ -1241,13 +1261,19 @@ def _xband_coinc_score(
     k = s_pt.shape[0]
     if k < _TWO_RINGS:
         return 0.0
-    # Drop the strongest single band at each pixel so 1-band CRs contribute zero.
-    abs_near = np.sort(np.abs(s_pt[:, near_mask]), axis=0)
-    rem = abs_near[:-1]
-    scale = math.sqrt(max(m_eff - 1.0, 1.0) / max(k - 1, 1))
-    comb = np.sqrt(np.sum(rem**2, axis=0)) * scale / math.sqrt(max(k - 1, 1))
-    raw = float(np.max(np.minimum(abs_near[-2], comb) * math.sqrt(2.0)))
-    return _ev_deflate(raw, max(m_eff, 1.0))
+    # Drop the strongest band at each pixel (1-band CRs -> 0) and require same-sign
+    # coincidence so opposite-sign noise cannot double the false-positive rate.
+    near = s_pt[:, near_mask]
+    coinc = np.maximum(
+        np.sort(np.maximum(near, 0.0), axis=0)[-2],
+        np.sort(np.maximum(-near, 0.0), axis=0)[-2],
+    )
+    # Convert the 2nd-strongest band into an equivalent 1-band bivariate Gaussian
+    # sigma without 1/(k-1) sparsity collapse as v7 scales to 24 bands.
+    rho_eff = min(max((float(k) / max(m_eff, 1.0) - 1.0) / max(k - 1, 1), 0.0), 1.0)
+    raw = float(np.max(coinc)) * math.sqrt(2.0 / (1.0 + rho_eff))
+    n_pairs = max(m_eff * (m_eff - 1.0) / 2.0, 1.0)
+    return _ev_deflate(raw, n_pairs)
 
 
 def _cr_proof_arc_and_chi2(

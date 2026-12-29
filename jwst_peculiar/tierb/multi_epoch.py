@@ -20,6 +20,7 @@ MIN_EPOCHS = 2
 MIN_ANCHORS = 8
 MIN_AFFINE_ANCHORS = 12
 CLIP_SIGMA = 3.0
+CLIP_AFFINE_SIGMA = 4.0
 CLIP_PASSES = 3
 MIN_TIME_VAR = 1e-12
 MIN_SPAN_YR = 1e-4
@@ -29,6 +30,28 @@ MAX_DIPOLE_RATIO = 0.15
 MIN_SW_TRANSIENT_SNR = 5.0
 MIN_LW_TRANSIENT_SNR = 4.0
 MAX_STATIONARY_DRIFT_AS_HR = 0.05
+SEAM_ANGLES = 12
+SEAM_MAX_OUTLIERS = 2
+SEAM_MIN_SIDE = 5
+SEAM_MIN_SIDE_FLOOR = 3
+SEAM_SIDE_DIVISOR = 4
+SEAM_MAX_TRIM_RMS_MAS = 15.0
+SEAM_MAX_TRIM_GRAD = 0.15
+SEAM_MIN_GRAD_T = 3.0
+SEAM_MAX_STEP_MAS = 25.0
+
+
+@dataclass(frozen=True)
+class SeamAssessment:
+    """Hold trimmed affine scatter, studentized shear, and half-plane step metrics."""
+
+    trim_rms_mas: float
+    trim_grad_mas_per_arcsec: float
+    trim_grad_t: float
+    max_step_mas: float
+    n_outliers: int
+    n_anchors: int
+    is_clean: bool
 
 
 @dataclass(frozen=True)
@@ -133,6 +156,126 @@ def _fit_affine_plane(
     return float(ce[0]), float(cn[0]), rms_e, rms_n, shear
 
 
+def _clip_affine_mask(
+    xy: Floats, offsets: Floats, *, mask: NDArray[np.bool_], min_keep: int
+) -> NDArray[np.bool_]:
+    """Iteratively clip high-residual anchors after detrending the affine plane."""
+    keep = mask.copy()
+    design = np.column_stack([np.ones(len(xy)), xy[:, 0], xy[:, 1]])
+    for _ in range(CLIP_PASSES):
+        if int(keep.sum()) <= min_keep:
+            break
+        beta, *_ = np.linalg.lstsq(design[keep], offsets[keep], rcond=None)
+        res = offsets - design @ beta
+        se = max(MAD_TO_SIGMA * float(np.median(np.abs(res[keep, 0]))), 1e-6)
+        sn = max(MAD_TO_SIGMA * float(np.median(np.abs(res[keep, 1]))), 1e-6)
+        nxt = keep & (np.hypot(res[:, 0] / se, res[:, 1] / sn) <= CLIP_AFFINE_SIGMA)
+        if int(nxt.sum()) < min_keep or np.array_equal(nxt, keep):
+            break
+        keep = nxt
+    return keep
+
+
+def _affine_grad_tstat(xk: Floats, res: Floats, beta: Floats) -> float:
+    """Return max studentized Wald t-statistic across the 4 affine shear slopes."""
+    dof = max(len(xk) - xk.shape[1], 1)
+    xtx_inv = np.linalg.pinv(xk.T @ xk)
+    diag_s = np.maximum(np.diag(xtx_inv)[1:], 1e-12)
+    t_max = 0.0
+    for col in range(2):
+        s2 = max(float(np.sum(res[:, col] ** 2)) / dof, 1e-12)
+        se = np.sqrt(s2 * diag_s)
+        t_max = max(t_max, float(np.max(np.abs(beta[1:, col]) / se)))
+    return t_max
+
+
+def _trim_affine_outliers(
+    offs: Floats,
+    xy: Floats,
+    *,
+    limits: tuple[float, float, float],
+) -> tuple[float, float, float, int]:
+    """Drop up to SEAM_MAX_OUTLIERS isolated movers via leverage-safe PRESS."""
+    design = np.column_stack([np.ones(len(offs)), xy[:, 0], xy[:, 1]])
+    keep = np.ones(len(offs), dtype=np.bool_)
+    n_drop, rms, grad, grad_t = 0, math.inf, math.inf, math.inf
+    for _ in range(SEAM_MAX_OUTLIERS + 1):
+        xk = design[keep]
+        beta, *_ = np.linalg.lstsq(xk, offs[keep], rcond=None)
+        res = offs[keep] - xk @ beta
+        rms = math.hypot(float(np.std(res[:, 0])), float(np.std(res[:, 1])))
+        grad = float(np.max(np.abs(beta[1:, :])))
+        grad_t = _affine_grad_tstat(xk, res, beta)
+        if (
+            (rms <= limits[0] and not (grad > limits[1] and grad_t >= limits[2]))
+            or n_drop >= SEAM_MAX_OUTLIERS
+            or int(keep.sum()) <= MIN_ANCHORS
+        ):
+            break
+        hat = np.sum((xk @ np.linalg.pinv(xk.T @ xk)) * xk, axis=1)
+        press = np.sum(res**2, axis=1) / np.maximum(1.0 - hat, 1e-6) ** 2
+        keep[np.flatnonzero(keep)[int(np.argmax(press))]] = False
+        n_drop += 1
+    return rms, grad, grad_t, n_drop
+
+
+def _max_halfplane_step(offs: Floats, xy: Floats, min_side: int) -> float:
+    """Measure the largest oriented half-plane median step across SEAM_ANGLES."""
+    n = len(offs)
+    max_step = 0.0
+    for idx in range(SEAM_ANGLES):
+        theta = idx * math.pi / SEAM_ANGLES
+        order = np.argsort(xy[:, 0] * math.cos(theta) + xy[:, 1] * math.sin(theta))
+        for split in range(min_side, n - min_side + 1):
+            a_i, b_i = order[:split], order[split:]
+            step = math.hypot(
+                float(np.median(offs[b_i, 0]) - np.median(offs[a_i, 0])),
+                float(np.median(offs[b_i, 1]) - np.median(offs[a_i, 1])),
+            )
+            max_step = max(max_step, step)
+    return max_step
+
+
+def assess_local_seam(  # noqa: PLR0913 Explicit seam tolerance thresholds.
+    offsets_mas: Floats,
+    xy_arcsec: Floats,
+    *,
+    max_trim_rms_mas: float = SEAM_MAX_TRIM_RMS_MAS,
+    max_trim_grad: float = SEAM_MAX_TRIM_GRAD,
+    min_grad_t: float = SEAM_MIN_GRAD_T,
+    max_step_mas: float = SEAM_MAX_STEP_MAS,
+) -> SeamAssessment:
+    """Distinguish 1-2 isolated moving anchors from a coherent local WCS mosaic seam."""
+    offs = np.asarray(offsets_mas, dtype=np.float64)
+    xy = np.asarray(xy_arcsec, dtype=np.float64)
+    if offs.ndim != PAIR_DIM or offs.shape[1] != PAIR_DIM or xy.shape != offs.shape:
+        msg = f"Expected matching (N, 2) arrays, got {offs.shape} and {xy.shape}."
+        raise ValueError(msg)
+    ok = np.isfinite(offs).all(axis=1) & np.isfinite(xy).all(axis=1)
+    n = int(ok.sum())
+    if n < MIN_ANCHORS:
+        return SeamAssessment(
+            math.inf, math.inf, math.inf, math.inf, 0, n, is_clean=False
+        )
+    rms, grad, grad_t, n_drop = _trim_affine_outliers(
+        offs[ok],
+        xy[ok],
+        limits=(max_trim_rms_mas, max_trim_grad, min_grad_t),
+    )
+    min_side = min(SEAM_MIN_SIDE, max(SEAM_MIN_SIDE_FLOOR, n // SEAM_SIDE_DIVISOR))
+    step = _max_halfplane_step(offs[ok], xy[ok], min_side)
+    shear_ok = (grad <= max_trim_grad) or (grad_t < min_grad_t)
+    return SeamAssessment(
+        rms,
+        grad,
+        grad_t,
+        step,
+        n_drop,
+        n,
+        is_clean=rms <= max_trim_rms_mas and shear_ok and step <= max_step_mas,
+    )
+
+
 def tie_local_anchors(
     offsets_mas: Floats,
     xy_arcsec: Floats | None = None,
@@ -162,6 +305,9 @@ def tie_local_anchors(
             raise ValueError(msg)
         aff_mask = mask & np.isfinite(xy[:, 0]) & np.isfinite(xy[:, 1])
         if int(aff_mask.sum()) >= max(min_anchors, MIN_AFFINE_ANCHORS):
+            aff_mask = _clip_affine_mask(
+                xy, arr, mask=aff_mask, min_keep=max(min_anchors, MIN_AFFINE_ANCHORS)
+            )
             se, sn, re, rn, shear = _fit_affine_plane(xy[aff_mask], arr[aff_mask])
             return AnchorTie(
                 se, sn, re, rn, int(aff_mask.sum()), shear, used_affine=True

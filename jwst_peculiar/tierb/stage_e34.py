@@ -203,6 +203,11 @@ HEX_COH_HIGH = 0.55
 HEX_HARMONIC = 6.0
 HEX_SPOKE_SNR_MIN = 3.0
 HEX_SPOKE_TOT_MIN = 25.0
+HEX_MIN_SPOKES = 4
+HEX_SPOKE_MIN_FRAC = 0.05
+HEX_ALIAS_HARMONICS: tuple[float, ...] = (1.0, 2.0, 4.0)
+MORPH_MIN_SEG_PIX = 9
+VETO_REDDEST_GUARD_UM = 3.5
 U_WHT_STD = 1
 U_VALID_FRAC = 2
 NUM_CORE_STREAMS = 2
@@ -880,13 +885,31 @@ def _mosaic_edge_score(cover: Bools) -> float:
     )
 
 
+def _has_hex_spokes(pos: Floats, theta: Floats, *, z6: complex, tot: float) -> bool:
+    coh = abs(z6) / tot
+    # Reject dipole (off-nuclear SN/arc), quadrupole (elliptical), and 4-fold (quad).
+    if any(
+        abs(complex(np.sum(pos * np.exp(1j * m * theta)))) / tot >= coh
+        for m in HEX_ALIAS_HARMONICS
+    ):
+        return False
+    n_sec = int(HEX_HARMONIC)
+    phi0 = math.atan2(z6.imag, z6.real) / HEX_HARMONIC
+    step = 2.0 * math.pi / HEX_HARMONIC
+    sec = (
+        np.floor(((theta - phi0 + step / 2.0) % (2.0 * math.pi)) / step).astype(np.intp)
+        % n_sec
+    )
+    sec_flux = np.bincount(sec.ravel(), weights=pos.ravel(), minlength=n_sec)
+    return int(np.sum(sec_flux >= HEX_SPOKE_MIN_FRAC * tot)) >= HEX_MIN_SPOKES
+
+
 def _hex_star_score(snr: Floats, resid: Floats, ring: Bools) -> float:
     """Score in [0, 1] 6-fold hexagonal diffraction spokes around bright stars."""
     n = len(snr)
-    c = 0.5 * (n - 1)
+    c = (n - 1) / 2.0
     y, x = np.ogrid[:n, :n]
-    r = _radius_grid(n)
-    core = r <= HEX_CORE_RADIUS_PX
+    core = _radius_grid(n) <= HEX_CORE_RADIUS_PX
     if not np.any(core) or float(np.max(snr[core])) < HEX_CORE_SNR_MIN:
         return 0.0
     pos = np.where(ring & (resid > HEX_SPOKE_SNR_MIN), resid, 0.0)
@@ -894,8 +917,12 @@ def _hex_star_score(snr: Floats, resid: Floats, ring: Bools) -> float:
     if tot < HEX_SPOKE_TOT_MIN:
         return 0.0
     theta = np.arctan2(y - c, x - c)
-    coh = float(np.abs(np.sum(pos * np.exp(1j * HEX_HARMONIC * theta))) / tot)
-    return float(np.clip((coh - HEX_COH_LOW) / (HEX_COH_HIGH - HEX_COH_LOW), 0.0, 1.0))
+    z6 = complex(np.sum(pos * np.exp(1j * HEX_HARMONIC * theta)))
+    if not _has_hex_spokes(pos, theta, z6=z6, tot=tot):
+        return 0.0
+    return float(
+        np.clip((abs(z6) / tot - HEX_COH_LOW) / (HEX_COH_HIGH - HEX_COH_LOW), 0.0, 1.0)
+    )
 
 
 def _empty_core_score(
@@ -1026,6 +1053,8 @@ def _central_segment(img: Floats) -> Bools:
     mid = len(img) // 2
     hit = int(np.max(labels[mid - 1 : mid + 1, mid - 1 : mid + 1]))
     seg = labels == hit if hit > 0 else rad <= MORPH_FALLBACK_RADIUS_PX
+    if int(np.sum(seg)) < MORPH_MIN_SEG_PIX:
+        seg = rad <= MORPH_FALLBACK_RADIUS_PX
     return np.asarray(seg, dtype=np.bool_)
 
 
@@ -1485,6 +1514,11 @@ def _load_backbone_and_readout(
     model = JWSTFoundationBackbone(BACKBONE_PRESETS[preset]).to(dev)
     load_backbone_checkpoint(model, backbone_ckpt, preset=preset)
     model.eval().requires_grad_(requires_grad=False)
+    if dev.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
+        # Native BF16 transformer blocks save ~0.95 GiB VRAM while stem/norm stay FP32.
+        for mod in model.blocks.modules():
+            if isinstance(mod, torch.nn.Linear):
+                mod.to(dtype=torch.bfloat16)
     if e2_ckpt is None:
         return model, None
     if not e2_ckpt.exists():
@@ -3025,6 +3059,58 @@ def _phot_chi2_chunk(
     return np.asarray(np.where(c_hat > 0.0, mat, np.inf), dtype=np.float64)
 
 
+def _phot_chi2_gpu_block(
+    fq_t: torch.Tensor,
+    s0_t: torch.Tensor,
+    bank_t: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    b0, b0_sq, b1_sq = bank_t
+    iv0 = 1.0 / s0_t.clamp(min=1e-24)
+    c_hat = torch.clamp((iv0 * fq_t) @ b0.T / (iv0 @ b0_sq.T).clamp(min=1e-24), min=0.0)
+    diff = fq_t[:, None, :] - c_hat[:, :, None] * b0[None, :, :]
+    var_tot = s0_t[:, None, :] + (c_hat[:, :, None] ** 2) * b1_sq[None, :, :]
+    mat = torch.sum((diff * diff) / var_tot.clamp(min=1e-24), dim=2)
+    return torch.where(c_hat > 0.0, mat, math.inf)
+
+
+def _phot_chi2_knn_gpu(
+    fq: Floats,
+    s0_sq: Floats,
+    bank: tuple[Floats, Floats],
+    *,
+    k_eff: int,
+    self_cols: Ints | None,
+) -> Floats:
+    dev = torch.device("cuda")
+    b0 = torch.as_tensor(bank[0], dtype=torch.float64, device=dev)
+    bank_t = (
+        b0,
+        b0 * b0,
+        torch.as_tensor(bank[1] ** 2, dtype=torch.float64, device=dev),
+    )
+    out = np.full(len(fq), np.nan, dtype=np.float64)
+    for st in range(0, len(fq), PHOT_KNN_CHUNK):
+        ed = min(len(fq), st + PHOT_KNN_CHUNK)
+        mat = _phot_chi2_gpu_block(
+            torch.as_tensor(fq[st:ed], dtype=torch.float64, device=dev),
+            torch.as_tensor(s0_sq[st:ed], dtype=torch.float64, device=dev),
+            bank_t,
+        )
+        if self_cols is not None:
+            sc = self_cols[st:ed]
+            has_self = np.flatnonzero(sc >= 0)
+            if len(has_self):
+                mat[has_self, sc[has_self]] = math.inf
+        top = torch.topk(mat, k_eff, dim=1, largest=False).values
+        out[st:ed] = (
+            torch
+            .where(torch.isfinite(top).all(dim=1), top.mean(dim=1), math.nan)
+            .cpu()
+            .numpy()
+        )
+    return out
+
+
 def _phot_chi2_knn_raw(
     query: tuple[Floats, Floats],
     bank: tuple[Floats, Floats],
@@ -3039,6 +3125,8 @@ def _phot_chi2_knn_raw(
     if len(fq) == 0 or k_eff < 1:
         return chi2_k
     s0_sq = eq**2 + (PHOT_KNN_SYS_FLOOR * np.abs(fq)) ** 2
+    if torch.cuda.is_available() and len(fq) >= 64:  # noqa: PLR2004 GPU fast path.
+        return _phot_chi2_knn_gpu(fq, s0_sq, bank, k_eff=k_eff, self_cols=self_cols)
     for st in range(0, len(fq), PHOT_KNN_CHUNK):
         ed = min(len(fq), st + PHOT_KNN_CHUNK)
         mat = _phot_chi2_chunk(fq[st:ed], s0_sq[st:ed], bank=bank)
@@ -3932,47 +4020,59 @@ class Engine4V7Options:
     provenance: dict[str, Any] | None = None
 
 
+def _veto_cr_band_stats(
+    band_phot: AnyFloats | None, n: int
+) -> tuple[Floats, Floats, Floats]:
+    zeros = np.zeros(n, dtype=np.float64)
+    if band_phot is None:
+        return zeros, zeros.copy(), zeros.copy()
+    n_sed = min(len(SED_BANDS), band_phot.shape[1])
+    bp = np.asarray(band_phot[:, :n_sed, :], dtype=np.float64)
+    ok = np.isfinite(bp[..., 0]) & np.isfinite(bp[..., 1]) & (bp[..., 1] > 0.0)
+    snr = np.where(ok, np.maximum(bp[..., 0] / np.maximum(bp[..., 1], 1e-12), 0.0), 0.0)
+    order = np.argsort(snr, axis=1)
+    snr1 = snr[np.arange(n), order[:, -1]]
+    snr2 = (
+        snr[np.arange(n), order[:, -2]]
+        if n_sed >= 2  # noqa: PLR2004 Need >= 2 bands for 2nd max.
+        else zeros
+    )
+    lam = SED_LAM_UM[:n_sed]
+    # Protect genuine single-band reddest LW/MIRI dropouts from CR flags.
+    is_red = (
+        lam[order[:, -1]] >= np.max(np.where(ok, lam[None, :], 0.0), axis=1) - 0.05
+    ) & (lam[order[:, -1]] >= VETO_REDDEST_GUARD_UM)
+    cr_ok = (np.sum(ok, axis=1) >= 3) & (snr1 > 5.0) & ~is_red  # noqa: PLR2004 >=3 bands, >5s.
+    s_tot = np.sum(snr, axis=1)
+    return (
+        np.sum(ok & (snr >= 3.0), axis=1).astype(np.float64),  # noqa: PLR2004 3-sigma det.
+        np.where(cr_ok & (s_tot > 5.0), snr1 / np.maximum(s_tot, 1e-6), 0.0),  # noqa: PLR2004 >5s.
+        np.where(cr_ok, np.log1p(snr1) - np.log1p(snr2), 0.0),
+    )
+
+
 def build_physical_veto_features(arch: ExtractedArchive) -> Floats:
-    """Build physical-only artefact features (no E3C scores and no embeddings)."""
+    """Build strictly instrumental & brightness-invariant 14-D artefact features."""
     n = len(arch.sample_ids)
     spike = (
         np.asarray(arch.spike, dtype=np.float64)
         if arch.spike is not None
         else np.zeros(n, dtype=np.float64)
     )
-    morph = (
-        np.asarray(arch.achrom_morph, dtype=np.float64)
-        if arch.achrom_morph is not None
-        else np.zeros((n, 6), dtype=np.float64)
-    )
-    if arch.band_phot is not None:
-        bp = np.asarray(arch.band_phot[:, : len(SED_BANDS), :], dtype=np.float64)
-        ok = np.isfinite(bp[..., 0]) & np.isfinite(bp[..., 1]) & (bp[..., 1] > 0.0)
-        snr = np.where(ok, bp[..., 0] / np.maximum(bp[..., 1], 1e-12), 0.0)
-        n_det = np.sum(ok & (snr >= 3.0), axis=1).astype(np.float64)  # noqa: PLR2004 3-sigma detection.
-        max_snr = np.max(np.maximum(snr, 0.0), axis=1)
-    else:
-        n_det = np.zeros(n, dtype=np.float64)
-        max_snr = np.zeros(n, dtype=np.float64)
-    pv = np.where(arch.phot_vec != 0.0, arch.phot_vec.astype(np.float64), np.nan)
-    has_pv = np.any(np.isfinite(pv), axis=1)
-    pv_med = np.zeros(n, dtype=np.float64)
-    pv_iqr = np.zeros(n, dtype=np.float64)
-    if np.any(has_pv):
-        pv_med[has_pv] = np.nanmedian(pv[has_pv], axis=1)
-        pv_iqr[has_pv] = np.nanpercentile(pv[has_pv], 75, axis=1) - np.nanpercentile(
-            pv[has_pv], 25, axis=1
-        )
+    # Zero all 6 astrophysical morphology slots (log_r, conc, asym, gini, m20, ell)
+    # so off-nuclear SNe, quad lenses, and curved arcs cannot shift the veto logit
+    # while keeping the 14-column physical veto schema intact (CACHE_VERSION = 20).
+    n_det, c_1b, r_12 = _veto_cr_band_stats(arch.band_phot, n)
     return np.column_stack([
         spike,
         arch.u_obs[:, U_WHT_STD],
         arch.u_obs[:, U_VALID_FRAC],
-        morph,
+        np.zeros((n, 6), dtype=np.float64),
         (n_det >= 2.0).astype(np.float64),  # noqa: PLR2004 Multi-band indicator.
         np.log1p(np.minimum(n_det, 4.0)),
-        np.log1p(np.maximum(max_snr, 0.0)),
-        pv_med,
-        pv_iqr,
+        c_1b,
+        r_12,
+        np.zeros(n, dtype=np.float64),
     ])
 
 

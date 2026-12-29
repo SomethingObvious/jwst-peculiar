@@ -133,9 +133,10 @@ def load_paired_head(
     """Load a PairedInjectionHead and verify backbone SHA provenance when given."""
     meta = read_safetensors_metadata(path)
     got_sha = meta.get("backbone_sha256", "")
-    if expected_backbone_sha256 and got_sha and got_sha != expected_backbone_sha256:
+    if expected_backbone_sha256 and got_sha != expected_backbone_sha256:
         msg = (
-            f"{path} was trained on backbone {got_sha}, not {expected_backbone_sha256}."
+            f"{path} was trained on backbone {got_sha!r}, "
+            f"not {expected_backbone_sha256!r}."
         )
         raise ValueError(msg)
     cfg = PairedHeadConfig(

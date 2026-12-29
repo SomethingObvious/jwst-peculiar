@@ -14,7 +14,9 @@ from jwst_peculiar.config import written
 from jwst_peculiar.tierb.harmonize import (
     MJY_SR_TO_NJY_ARCSEC2,
     ResampleSpec,
+    drizzle_noise_scale,
     resample_affine_area,
+    shared_pixel_scale,
 )
 from jwst_peculiar.tierb.harvest import load_fits_pair
 
@@ -33,8 +35,12 @@ HST_DLAM_UM = np.array([0.101, 0.231, 0.154], dtype=np.float64)
 HST_FWHM_ARCSEC = np.array([0.105, 0.105, 0.105], dtype=np.float64)
 HST_BEAM_ARCSEC = 0.18
 HST_STAMP_PX = 32
+HST_NATIVE_PIX_ARCSEC = 0.05
 HST_DST_PIX_ARCSEC = 0.04
 JWST_REF_PIX_ARCSEC = 0.03
+_LEGACY_NOISE_INFLATE = drizzle_noise_scale(
+    HST_NATIVE_PIX_ARCSEC, HST_DST_PIX_ARCSEC
+) * shared_pixel_scale(1.0)
 HST_MIN_BEAM_COVER = 0.90
 HST_MIN_SKY_PIX = 32
 _FWHM_TO_SIGMA = 1.0 / 2.354820045
@@ -98,6 +104,10 @@ def _measure_band_column(
             cw.astype(np.float64) / (njy_scale**2),
             fwhm_arcsec=fwhm_a,
         )
+    err *= np.float32(
+        drizzle_noise_scale(HST_NATIVE_PIX_ARCSEC, mos.pix_arcsec)
+        * shared_pixel_scale(HST_DST_PIX_ARCSEC / max(mos.pix_arcsec, 1e-6))
+    )
     return flx, err
 
 
@@ -133,6 +143,7 @@ def extract_hst_sidecar(
             hst_err=hst_err,
             has_hst=has_hst,
             unit_pix_arcsec=np.float32(HST_DST_PIX_ARCSEC),
+            noise_inflated=np.array(1, dtype=np.bool_),
         )
     return out_path
 
@@ -154,8 +165,14 @@ def load_hst_sidecar(
         )
         # Convert nJy/(unit_pix)^2 sidecar values to JWST nJy/(0.03")^2 units once.
         scale = np.float32((JWST_REF_PIX_ARCSEC / max(unit_pix, 1e-6)) ** 2)
+        err_mult = np.float32(
+            1.0
+            if "noise_inflated" in z.files
+            and bool(np.asarray(z["noise_inflated"]).item())
+            else _LEGACY_NOISE_INFLATE
+        )
         src_f = np.asarray(z["hst_flux"], dtype=np.float32) * scale
-        src_e = np.asarray(z["hst_err"], dtype=np.float32) * scale
+        src_e = np.asarray(z["hst_err"], dtype=np.float32) * scale * err_mult
         src_h = np.asarray(z["has_hst"], dtype=np.bool_)
     for i, sid in enumerate(sample_ids):
         j = lut.get(sid)

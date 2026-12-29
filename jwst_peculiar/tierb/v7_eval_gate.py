@@ -52,6 +52,13 @@ EELG_HI_UM = 4.5
 POP3_LO_UM = 1.3
 POP3_HI_UM = 2.3
 MIRI_MIN_UM = 5.0
+SKY_RHO_DEFAULT = 0.48
+SKY_RHO_LO = 0.25
+SKY_RHO_HI = 0.70
+SKY_ANNULUS_MIN_PX = 18.0
+SKY_MIN_PIX = 64
+SKY_MAD_TOL = 1e-12
+SKY_VAR_TOL = 1e-18
 
 V7_ASTRO_CLASSES: tuple[str, ...] = (
     "nuclear_sn_chromatic",
@@ -396,6 +403,58 @@ def _resolve_sed(
     return _class_sed_weights(cls_name, lam_um, gen)
 
 
+def _outer_sky_rho1(plane: Float32s, ok: npt.NDArray[np.bool_]) -> float:
+    gy, gx = np.mgrid[: plane.shape[0], : plane.shape[1]] - (plane.shape[0] - 1) / 2.0
+    sky = ok & (np.hypot(gx, gy) > SKY_ANNULUS_MIN_PX)
+    if int(np.sum(sky)) < SKY_MIN_PIX:
+        return SKY_RHO_DEFAULT
+    vals = np.asarray(plane[sky], dtype=np.float64)
+    med = float(np.median(vals))
+    mad = 1.4826 * float(np.median(np.abs(vals - med)))
+    if mad <= SKY_MAD_TOL:
+        return SKY_RHO_DEFAULT
+    clipped = np.where(sky, np.clip(plane - med, -3.0 * mad, 3.0 * mad), 0.0)
+    h_ok, v_ok = sky[:, :-1] & sky[:, 1:], sky[:-1, :] & sky[1:, :]
+    n_pairs = int(np.sum(h_ok) + np.sum(v_ok))
+    var = float(np.mean(clipped[sky] ** 2))
+    if n_pairs < SKY_MIN_PIX or var <= SKY_VAR_TOL:
+        return SKY_RHO_DEFAULT
+    cov = (
+        float(
+            np.sum(clipped[:, :-1][h_ok] * clipped[:, 1:][h_ok])
+            + np.sum(clipped[:-1, :][v_ok] * clipped[1:, :][v_ok])
+        )
+        / n_pairs
+    )
+    return float(np.clip(cov / var, SKY_RHO_LO, SKY_RHO_HI))
+
+
+def _correlated_sky_plane(
+    plane: Float32s,
+    ok: npt.NDArray[np.bool_],
+    *,
+    sig_px: float,
+    gen: np.random.Generator,
+) -> Float32s:
+    rho1 = _outer_sky_rho1(plane, ok)
+    k = np.arange(-4, 5, dtype=np.float64)
+    lo, hi = 0.2, 3.0
+    for _ in range(15):
+        mid = 0.5 * (lo + hi)
+        g = np.exp(-0.5 * (k / mid) ** 2)
+        if float(np.sum(g[:-1] * g[1:]) / np.sum(g * g)) < rho1:
+            lo = mid
+        else:
+            hi = mid
+    sigma = 0.5 * (lo + hi)
+    g = np.exp(-0.5 * (k / sigma) ** 2)
+    g /= float(np.sum(g))
+    # For separable 2D filter g*g^T on unit white noise, exact SD is sum(g**2).
+    sd_filt = max(float(np.sum(g * g)), 1e-6)
+    noise = gaussian_filter(gen.normal(0.0, 1.0, size=plane.shape), sigma=sigma)
+    return np.where(ok, noise * (sig_px / sd_filt), 0.0).astype(np.float32)
+
+
 def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     plane: Float32s,
     ok: npt.NDArray[np.bool_],
@@ -408,11 +467,7 @@ def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     gen: np.random.Generator,
 ) -> Float32s:
     sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
-    out = (
-        np.where(ok, gen.normal(0.0, sig_px, size=plane.shape), 0.0).astype(np.float32)
-        if use_sky
-        else plane
-    )
+    out = _correlated_sky_plane(plane, ok, sig_px=sig_px, gen=gen) if use_sky else plane
     added = (scale_snr * sig_px / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))) * tpl
     if add_shot_noise:
         # Scale Poisson variance with local depth (sig_px) rather than fixed gain.
@@ -434,6 +489,7 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     rng: np.random.Generator | None = None,
     add_shot_noise: bool = False,
     isolated_sky_host: bool = False,
+    force_sky_host: bool = False,
 ) -> tuple[Float32s, Float32s]:
     """Inject a v7 astrophysical, null, or artefact signal into a host cutout."""
     gen = np.random.default_rng(0) if rng is None else rng
@@ -446,7 +502,8 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     dy, dx = _pick_injection_offset(cls_name, shift_px, gen)
     sed = _resolve_sed(cls_name, out_f, lam_um=lam_um, gen=gen)
     cr_band = int(gen.integers(0, len(lam_um))) if cls_name == "artefact_cr" else -1
-    use_sky = isolated_sky_host and cls_name in V7_ISOLATED_CLASSES
+    use_sky = force_sky_host or (isolated_sky_host and cls_name in V7_ISOLATED_CLASSES)
+    geo_seed = int(gen.integers(0, 2**31 - 1))
     for b_i in range(len(lam_um)):
         ok = out_w[b_i] > 0.0
         if (cr_band >= 0 and b_i != cr_band) or not np.any(ok):
@@ -457,14 +514,14 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
             float(lam_um[b_i]),
             pix_arcsec=pix_b,
             offset=(dy * CORE_REF_PIX / pix_b, dx * CORE_REF_PIX / pix_b),
-            rng=gen,
+            rng=np.random.default_rng(geo_seed),
         )
         out_f[b_i] = _apply_band_injection(
             out_f[b_i],
             ok,
             out_w[b_i],
             tpl=tpl,
-            scale_snr=target_snr * float(sed[b_i]) * area_scale_for_pixel(pix_b),
+            scale_snr=target_snr * float(sed[b_i]),
             use_sky=use_sky,
             add_shot_noise=add_shot_noise,
             gen=gen,

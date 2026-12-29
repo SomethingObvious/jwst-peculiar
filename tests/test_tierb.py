@@ -5256,7 +5256,7 @@ def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
         dlam_um=dlam,
     )
     assert float(bf_jw["lrd"][0]) > 25.0
-    assert float(bf_jw["white_dwarf"][0]) == 0.0
+    assert np.isnan(bf_jw["white_dwarf"][0])
 
     wd_sed = 20.0 * vars(spectral_mod)["_white_dwarf_template"](
         np.concatenate([hst_mod.HST_LAM_UM, lam]), 4000.0
@@ -5432,16 +5432,27 @@ def test_v7_selective_bf16_and_deploy_v2_run_key(tmp_path: Path) -> None:
 
     ens_d = tmp_path / "run_v2"
     ens_d.mkdir()
-    f_ref, f_bl, f_hst = (ens_d / k for k in ("r.json", "b.json", "hst.npz"))
+    f_ref, f_bl, f_hst, f_phys = (
+        ens_d / k for k in ("r.json", "b.json", "hst.npz", "phys.json")
+    )
     f_ref.write_text("{}", encoding="utf-8")
     f_bl.write_text("{}", encoding="utf-8")
     f_hst.write_bytes(b"v1")
-    spec = {"ref": str(f_ref), "blind": str(f_bl), "hst_sidecar_blind": str(f_hst)}
+    f_phys.write_text('{"train":[]}', encoding="utf-8")
+    spec = {
+        "ref": str(f_ref),
+        "blind": str(f_bl),
+        "hst_sidecar_blind": str(f_hst),
+        "phys_null_ref": str(f_phys),
+    }
     (ens_d / "ensemble.json").write_text(json.dumps(spec), encoding="utf-8")
     cfg = deploy_mod.LaptopDeployConfig(work_dir=ens_d, n_objects=4)
     k1 = vars(deploy_mod)["_run_key_payload"](cfg)
     f_hst.write_bytes(b"v2-updated")
-    assert vars(deploy_mod)["_run_key_payload"](cfg) != k1
+    k2 = vars(deploy_mod)["_run_key_payload"](cfg)
+    assert k2 != k1
+    f_phys.write_text('{"train":["a.tar"]}', encoding="utf-8")
+    assert vars(deploy_mod)["_run_key_payload"](cfg) != k2
 
 
 def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
@@ -5689,8 +5700,19 @@ def test_v7_veto_prior_shift_json_and_miri_bypass(tmp_path: Path) -> None:
     bl_a = _blind_archive(24, seed=22)
     bp = np.full((24, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
     bp[0, -1, :] = [50.0, 5.0]
+    bp[2, -1, :] = [50.0, 5.0]
+    bp[3, -1, :] = [50.0, 5.0]
+    bp[3, 0, :] = [50.0, 5.0]
+    bp[3, 1, :] = [50.0, 5.0]
+    u_obs = bl_a.u_obs.copy()
+    u_obs[:, stage_e34.U_VALID_FRAC] = 1.0
+    u_obs[2, stage_e34.U_VALID_FRAC] = 0.70
     bl_a = replace(
-        bl_a, ra_deg=bl_a.ra_deg + 40.0, band_phot=bp, spike=np.zeros(24, np.float32)
+        bl_a,
+        ra_deg=bl_a.ra_deg + 40.0,
+        band_phot=bp,
+        u_obs=u_obs,
+        spike=np.zeros(24, np.float32),
     )
     always = manifold_mod.PhysicalArtifactVeto(tau_quar=0.01)
     always.x_med, always.x_scale = np.zeros(14), np.ones(14)
@@ -5703,6 +5725,8 @@ def test_v7_veto_prior_shift_json_and_miri_bypass(tmp_path: Path) -> None:
     with np.load(tmp_path / "mb" / "blind_scores.npz", allow_pickle=False) as z:
         assert bool(z["quarantine"][0]) is False
         assert bool(z["quarantine"][1]) is True
+        assert bool(z["quarantine"][2]) is True
+        assert bool(z["quarantine"][3]) is True
         assert {"miri_tension", "lobo_ood", "opt_tension"} <= set(z.files)
 
 
@@ -5758,3 +5782,235 @@ def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
     )
     assert t_rows[0]["triage_catalog"] == "dja_v46_spec"
     assert t_rows[0]["triage_is_spec"] is True
+
+
+def test_r4_t01_groupkfold_single_field() -> None:
+    """Verify PhotometricLOBOModel falls back cleanly on single-field groups."""
+    rng = np.random.default_rng(101)
+    lam = np.array([1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
+    f_one = np.exp(rng.normal(2.0, 0.25, size=(60, 1))) * np.linspace(1.0, 2.0, 6)
+    e_one = np.full_like(f_one, 0.2)
+    lobo = manifold_mod.PhotometricLOBOModel().fit(
+        f_one, e_one, lam_um=lam, groups=np.zeros(60, dtype=np.intp)
+    )
+    assert np.all(np.isfinite(lobo.score(f_one[:5], e_one[:5])))
+
+
+def test_r4_t01_miri_signed_clamp_and_field_gate() -> None:
+    """Verify 2-field MIRI clamp/signed scoring and NIRCam-dark y_med immunity."""
+    rng = np.random.default_rng(101)
+    n_ref = 120
+    bp_r = np.full((n_ref, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp_r[:, -2, :] = np.column_stack([rng.uniform(40, 80, n_ref), np.full(n_ref, 2.0)])
+    bp_r[:, -1, :] = np.column_stack([rng.uniform(40, 80, n_ref), np.full(n_ref, 2.0)])
+    f1130_col = stage_e34.PHOT_TIER2_MIRI_COLS[1]
+    bp_r[:, stage_e34.PHOT_TIER2_REF_COL, :] = bp_r[:, -2, :]
+    bp_r[:70, f1130_col, :] = bp_r[:70, -1, :]
+    ref_a = replace(
+        _blind_archive(n_ref, seed=31),
+        field_names=["f_a" if i < 70 else "f_b" for i in range(n_ref)],
+        band_phot=bp_r,
+        achrom_morph=rng.normal(0.0, 1.0, size=(n_ref, 6)).astype(np.float32),
+    )
+    bp_b = np.full((16, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp_b[:, -2, :], bp_b[:, -1, :] = [50.0, 2.0], [50.0, 2.0]
+    bp_b[0, -2, :], bp_b[0, -1, :] = [0.0, 2.0], [400.0, 2.0]
+    bp_b[1, -1, :] = [10.0, 2.0]
+    m_bl = rng.normal(0.0, 1.0, size=(16, 6)).astype(np.float32)
+    m_bl[0] = 50.0
+    bl_a = replace(
+        _blind_archive(16, seed=32),
+        ra_deg=_blind_archive(16, seed=32).ra_deg + 40.0,
+        band_phot=bp_b,
+        achrom_morph=m_bl,
+    )
+    assert np.all(
+        np.isnan(
+            vars(stage_e34)["_miri_pair_tension"](
+                ref_a, bl_a, ref_col=stage_e34.PHOT_TIER2_REF_COL, target_col=f1130_col
+            )
+        )
+    )
+    f770_sc = vars(stage_e34)["_miri_pair_tension"](
+        ref_a, bl_a, ref_col=-2, target_col=-1
+    )
+    assert np.isfinite(f770_sc[0])
+    assert float(f770_sc[0]) > 2.0
+    assert float(f770_sc[1]) < 0.0
+
+
+def test_r4_t01_phys_ref_hst_alignment_guard(tmp_path: Path) -> None:
+    """Verify dual-ref Engine 4 fails fast if hst_sidecar_ref matches 0 phys rows."""
+    bad_hst = tmp_path / "wrong_ids_hst.npz"
+    np.savez(
+        bad_hst,
+        sample_id=np.array(["nonexistent_0"]),
+        hst_bands=np.array(["f435w", "f606w", "f814w"]),
+        hst_flux=np.ones((1, 3), dtype=np.float32),
+        hst_err=np.ones((1, 3), dtype=np.float32),
+        has_hst=np.array([True]),
+    )
+    bl_a = _blind_archive(16, seed=32)
+    bl_a = replace(bl_a, ra_deg=bl_a.ra_deg + 40.0)
+    with pytest.raises(ValueError, match="matched 0/"):
+        stage_e34.run_engine4_v7(
+            _blind_archive(20, seed=33),
+            bl_a,
+            opts=stage_e34.Engine4V7Options(
+                work_dir=tmp_path / "dual_fail",
+                phys_ref_arch=_blind_archive(24, seed=31),
+                hst_sidecar_ref=bad_hst,
+            ),
+        )
+
+
+def test_r4_t02_fisher_exp_neg1_and_quota() -> None:
+    """Verify finite-span p=exp(-1) fusion, empty stratum safety, and quotas."""
+    from jwst_peculiar.triage import PHENOMENON_QUEUE_SHARES, _allocate_subqueue_quotas
+
+    rng = np.random.default_rng(102)
+    n = 400
+    fids = np.zeros(n, dtype=np.intp)
+    mat_nan = rng.normal(size=(4, n))
+    mat_nan[0, 0] = 20.0
+    mat_nan[1:, 0] = np.nan
+    fused_nan = vars(stage_e34)["_fuse_components_by_field"](mat_nan, fids)
+    assert int(np.sum(fused_nan > fused_nan[0])) + 1 <= 5
+
+    mat_empty = np.vstack([rng.normal(size=(1, n)), np.full((1, n), np.nan)])
+    mat_empty[1, :50] = rng.normal(size=50)
+    fids2 = np.where(np.arange(n) < 50, 0, 1)
+    assert np.all(
+        np.isfinite(vars(stage_e34)["_fuse_components_by_field"](mat_empty, fids2))
+    )
+    for tot in (1, 2, 3, 4, 5, 6, 10, 300):
+        qs = _allocate_subqueue_quotas(
+            {k: np.ones(10) for k, _ in PHENOMENON_QUEUE_SHARES},
+            tot,
+            PHENOMENON_QUEUE_SHARES,
+        )
+        assert sum(v for _, v in qs) == tot
+
+
+def test_r4_t02_clean_channels_and_miri_q6() -> None:
+    """Verify clean Q3/Q4/Q5 calibration and MIRI-exempt Q6 retention."""
+    rng = np.random.default_rng(103)
+    sed_lnb = np.full((60, len(spectral_mod.SED_CLASS_KEYS)), -2.0, dtype=np.float32)
+    lrd_c = spectral_mod.SED_CLASS_KEYS.index("lrd")
+    sed_lnb[:15, lrd_c] = np.linspace(2.5, 12.0, 15)
+    sed_lnb[59, lrd_c] = 1e6
+    quar = np.zeros(60, dtype=np.bool_)
+    quar[59] = True
+    payload = {
+        "sample_id": np.array([f"s{i}" for i in range(60)]),
+        "z": rng.normal(size=(2, 7, 60)).astype(np.float32),
+        "e3c_scores": rng.normal(size=(60, 5)).astype(np.float32),
+        "u_unet": rng.uniform(0, 5, size=60).astype(np.float32),
+        "sed_lnb": sed_lnb,
+        "miri_tension": np.where(np.arange(60) == 0, 8.0, -3.0).astype(np.float32),
+        "veto_proba_seeds": np.full((2, 60), 0.70, dtype=np.float32),
+        "rho_art": np.zeros(60, dtype=np.float32),
+    }
+    ch = vars(lw_mod)["_build_v7_channel_scores"](
+        payload,
+        fids=np.zeros(60, dtype=np.intp),
+        strata=np.zeros(60, dtype=np.intp),
+        quar=quar,
+    )
+    assert np.isfinite(ch["Q6_unimagined_ood"][0])
+    assert np.isfinite(ch["Q4_miri_obscured"][0])
+    assert np.isneginf(ch["Q4_miri_obscured"][1])
+    assert np.all(np.isneginf(ch["Q3_lrd_highz"][15:]))
+    assert np.all(np.isneginf(ch["Q5_compact_wdbd"]))
+
+
+def test_r4_t04_wide_snr_and_empty_sha_guard(tmp_path: Path) -> None:
+    """Verify T0-04 wide MIRI SNR parity, correlated sky, and empty SHA reject."""
+    from jwst_peculiar.tierb import paired_head as ph_mod
+    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
+
+    rng = np.random.default_rng(104)
+    base_f = rng.normal(0.0, 1.0, size=(2, 64, 64)).astype(np.float32)
+    base_w = np.ones_like(base_f)
+    inj_f, _ = vg_mod.inject_v7_object(
+        base_f,
+        base_w,
+        lam_um=np.array([1.50, 7.70]),
+        pix_arcsec=np.array([0.03, 0.09]),
+        cls_name="miri_only_obscured",
+        target_snr=14.0,
+        rng=rng,
+        force_sky_host=True,
+    )
+    assert float(np.max(inj_f[1])) > 12.0
+
+    head = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=8, hidden_dim=8, num_heads=2)
+    )
+    hp = ph_mod.save_paired_head(
+        head, tmp_path / "empty_sha.safetensors", backbone_sha256="", preset="p"
+    )
+    with pytest.raises(ValueError, match="was trained on backbone"):
+        ph_mod.load_paired_head(hp, expected_backbone_sha256="abc123")
+
+
+def test_r4_t06_hst_noise_and_nircam_dark_sed(tmp_path: Path) -> None:
+    """Verify HST single noise inflation and NIRCam-dark wide-beam MIRI SED."""
+    from jwst_peculiar.tierb import hst_sidecar as hst_mod
+    from jwst_peculiar.tierb import view_run as vr_mod
+
+    jw_lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
+    wd_sed = 15.0 * vars(spectral_mod)["_white_dwarf_template"](
+        np.concatenate([hst_mod.HST_LAM_UM, jw_lam]), 4000.0
+    )
+    sp = tmp_path / "legacy_hst.npz"
+    np.savez(
+        sp,
+        sample_id=np.array(["w0"]),
+        hst_bands=np.array(hst_mod.HST_BANDS),
+        hst_flux=wd_sed[:3][None, :].astype(np.float32),
+        hst_err=np.full((1, 3), 0.4, dtype=np.float32),
+        has_hst=np.array([True]),
+        unit_pix_arcsec=np.float32(hst_mod.JWST_REF_PIX_ARCSEC),
+    )
+    _, e_leg, _ = hst_mod.load_hst_sidecar(sp, ["w0"])
+    assert float(e_leg[0, 0]) == pytest.approx(0.4 * 1.5, rel=1e-3)
+
+    phot_dark = np.full((len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float64)
+    phot_dark[-1] = [25.0, 2.0]
+    pts_dark, txt_dark = vars(vr_mod)["_sed"](phot_dark)
+    assert len(pts_dark) == 1
+    assert "NIRCam-dark" in txt_dark
+
+
+def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
+    """Verify chromatic offset, cross-compression companion, and sky_cluster_ids."""
+    from jwst_peculiar.tierb import view_run as vr_mod
+
+    gy, gx = np.mgrid[:64, :64] - 31.5
+    psf_sw = np.exp(-0.5 * (gx**2 + gy**2) / 1.0)
+    psf_lw_shift = np.exp(-0.5 * ((gx - 2.7) ** 2 + gy**2) / 2.0)
+    samp_blend = {
+        "flux": torch.from_numpy(
+            np.stack([20.0 * psf_sw, 20.0 * psf_lw_shift]).astype(np.float32)
+        ),
+        "wht": torch.ones((2, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0, 1], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [[math.log(1.5 / 2.0)], [math.log(4.44 / 2.0)]], dtype=torch.float32
+        ),
+    }
+    dr_mas, is_blend = vr_mod.chromatic_offset_mas(samp_blend)
+    assert dr_mas > 50.0
+    assert is_blend is True
+
+    (tmp_path / "tile_f444w_sci.fits").write_bytes(b"")
+    (tmp_path / "tile_f444w_wht.fits.gz").write_bytes(b"")
+    assert vars(harvest_mod)["_match_weight_companion"](
+        tmp_path / "tile_f444w_sci.fits"
+    ) == (tmp_path / "tile_f444w_wht.fits.gz")
+    cl = harmonize_mod.sky_cluster_ids(
+        np.array([150.0, 150.01, 200.0]), np.array([2.0, 2.0, -5.0])
+    )
+    assert cl[0] == cl[1]
+    assert cl[0] != cl[2]

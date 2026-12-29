@@ -60,6 +60,28 @@ STAMP_PIX = 0.03
 HALF = 0.96
 MATCH_ARCSEC = 0.3
 MIN_PEAK_SNR = 10.0
+CHROM_SW_CUT_UM = 2.4
+CHROM_MIN_SNR = 8.0
+CHROM_AP_PX = 5.0
+CHROM_SKY_IN_PX = 12.0
+CHROM_SKY_OUT_PX = 24.0
+CHROM_FLOOR_MAS = 50.0
+CHROM_SIG_MULT = 3.0
+CHROM_SW_FWHM_MAS = 60.0
+CHROM_LW_FWHM_MAS = 140.0
+_FWHM_TO_SIG = 2.354820045
+_TRIAGE_COLS = (
+    "triage_status",
+    "triage_catalog",
+    "triage_match_id",
+    "triage_sep_arcsec",
+    "triage_is_spec",
+    "has_wfss_coverage",
+    "wfss_obs_ids",
+    "hst_span_yr_mast",
+    "chromatic_offset_mas",
+    "chromatic_blend_flag",
+)
 SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
 LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
 SPEC_SLOT_BY_POS = np.array([BAND_SLOT_MAP[s.name] for s in SPECS], dtype=np.int64)
@@ -164,28 +186,119 @@ def _sheet(sample: Sample, side: int) -> U8s:
     return np.asarray(sheet, dtype=np.uint8)[::-1]
 
 
-def _harmonised_miri_points(phot: Floats) -> list[list[float]]:
-    """Anchor wider-beam MIRI photometry onto the 0.18-arcsec F444W flux scale."""
+def _arm_coadd(
+    flux: Floats, wht: Floats, rows: npt.NDArray[np.intp]
+) -> tuple[Floats, Floats, npt.NDArray[np.bool_]] | None:
+    if len(rows) == 0:
+        return None
+    f_sub = np.asarray(flux[rows], dtype=np.float64)
+    w_sub = np.asarray(wht[rows], dtype=np.float64)
+    ok = np.isfinite(f_sub) & np.isfinite(w_sub) & (w_sub > 0.0)
+    den = np.sum(np.where(ok, w_sub, 0.0), axis=0)
+    good = den > 0.0
+    if not np.any(good):
+        return None
+    safe_den = np.maximum(den, 1e-30)
+    num = np.sum(np.where(ok, f_sub * w_sub, 0.0), axis=0)
+    return (
+        np.where(good, num / safe_den, np.nan),
+        np.where(good, 1.0 / safe_den, np.nan),
+        good,
+    )
+
+
+def _arm_centroid_and_snr(
+    flux: Floats, wht: Floats, rows: npt.NDArray[np.intp]
+) -> tuple[float, float, float] | None:
+    coadd = _arm_coadd(flux, wht, rows)
+    if coadd is None:
+        return None
+    img, var, good = coadd
+    gy, gx = np.mgrid[: img.shape[0], : img.shape[1]] - (img.shape[0] - 1) / 2.0
+    rad = np.hypot(gx, gy)
+    sky = good & (rad >= CHROM_SKY_IN_PX) & (rad <= CHROM_SKY_OUT_PX)
+    ap = good & (rad <= CHROM_AP_PX)
+    if not np.any(sky) or not np.any(ap):
+        return None
+    sub = img - float(np.median(img[sky]))
+    snr = float(np.sum(sub[ap])) / math.sqrt(max(float(np.sum(var[ap])), 1e-30))
+    pos = np.where(ap, np.maximum(sub, 0.0), 0.0)
+    if snr < CHROM_MIN_SNR or float(np.sum(pos)) <= 0.0:
+        return None
+    return (
+        float(np.sum(pos * gx) / np.sum(pos)),
+        float(np.sum(pos * gy) / np.sum(pos)),
+        snr,
+    )
+
+
+def chromatic_offset_mas(sample: Sample) -> tuple[float, bool]:
+    """Measure SW-vs-LW core centroid shift (mas) and compact-blend flag."""
+    flux = sample["flux"].numpy()
+    wht = sample["wht"].numpy()
+    stream = sample["stream_id"].numpy()
+    lam = 2.0 * np.exp(sample["m_opt"].numpy()[:, 0].astype(np.float64))
+    core = stream < NUM_CORE_STREAMS
+    sw = _arm_centroid_and_snr(
+        flux, wht, np.flatnonzero(core & (lam < CHROM_SW_CUT_UM))
+    )
+    lw = _arm_centroid_and_snr(
+        flux, wht, np.flatnonzero(core & (lam >= CHROM_SW_CUT_UM))
+    )
+    if sw is None or lw is None:
+        return math.nan, False
+    dr_mas = math.hypot(sw[0] - lw[0], sw[1] - lw[1]) * (STAMP_PIX * 1000.0)
+    sig_dr = math.hypot(
+        CHROM_SW_FWHM_MAS / (_FWHM_TO_SIG * sw[2]),
+        CHROM_LW_FWHM_MAS / (_FWHM_TO_SIG * lw[2]),
+    )
+    flagged = bool(dr_mas > max(CHROM_FLOOR_MAS, CHROM_SIG_MULT * sig_dr))
+    return round(dr_mas, 2), flagged
+
+
+def _harmonised_miri_points(phot: Floats) -> tuple[list[list[float]], bool]:
+    """Anchor MIRI onto 0.18-arcsec F444W, or emit wide-beam MIRI if NIRCam-dark."""
     if phot.shape[0] < len(SED_BANDS) + 2:
-        return []
+        return [], False
     f444_core = float(phot[_F444W_SED_COL, 0])
-    if not (math.isfinite(f444_core) and f444_core > 0.0):
-        return []
+    has_core_444 = math.isfinite(f444_core) and f444_core > 0.0
     pairs: list[tuple[int, int]] = [(-2, -1)]
     if phot.shape[0] >= len(PHOT_BANDS):
         pairs.append((-2, PHOT_F560W_COL))
         pairs.extend((PHOT_TIER2_REF_COL, col) for col in PHOT_TIER2_MIRI_COLS)
     pts: list[list[float]] = []
     for ref_col, miri_col in pairs:
-        f_ref = float(phot[ref_col, 0])
         f_m, e_m = float(phot[miri_col, 0]), float(phot[miri_col, 1])
-        finite_ok = math.isfinite(f_ref) and math.isfinite(f_m) and math.isfinite(e_m)
-        if finite_ok and f_ref > 0.0 and e_m > 0.0:
+        if not (math.isfinite(f_m) and math.isfinite(e_m) and e_m > 0.0):
+            continue
+        if has_core_444:
+            f_ref = float(phot[ref_col, 0])
+            if not (math.isfinite(f_ref) and f_ref > 0.0):
+                continue
             ratio = f444_core / f_ref
-            lam = float(PHOT_LAM_UM[miri_col] if miri_col >= 0 else PHOT_LAM_UM[-1])
-            pts.append([round(lam, 5), round(f_m * ratio, 5), round(e_m * ratio, 5)])
+        else:
+            ratio = 1.0
+        lam = float(PHOT_LAM_UM[miri_col] if miri_col >= 0 else PHOT_LAM_UM[-1])
+        pts.append([round(lam, 5), round(f_m * ratio, 5), round(e_m * ratio, 5)])
     pts.sort(key=lambda row: row[0])
-    return pts
+    return pts, (not has_core_444 and bool(pts))
+
+
+def _sed_with_hst(
+    phot: Floats, hst_row: tuple[Floats, Floats] | None
+) -> tuple[Floats, Floats, Floats]:
+    sed = phot[: len(SED_BANDS)].astype(np.float64)
+    if hst_row is None:
+        return sed, SED_LAM_UM, SED_DLAM_UM
+    h_cols = np.column_stack([
+        np.asarray(hst_row[0], dtype=np.float64),
+        np.asarray(hst_row[1], dtype=np.float64),
+    ])
+    return (
+        np.vstack([h_cols, sed]),
+        np.concatenate([HST_LAM_UM, SED_LAM_UM]),
+        np.concatenate([HST_DLAM_UM, SED_DLAM_UM]),
+    )
 
 
 def _sed(
@@ -194,22 +307,21 @@ def _sed(
     """Return (wavelength, flux, error) points and a sentence on the best class."""
     if phot is None:
         return [], "No matched-beam photometry was saved for this object."
-    sed = phot[: len(SED_BANDS)].astype(np.float64)
-    lam_all = SED_LAM_UM
-    dlam_all = SED_DLAM_UM
-    if hst_row is not None:
-        h_f = np.asarray(hst_row[0], dtype=np.float64)
-        h_e = np.asarray(hst_row[1], dtype=np.float64)
-        sed = np.vstack([np.column_stack([h_f, h_e]), sed])
-        lam_all = np.concatenate([HST_LAM_UM, SED_LAM_UM])
-        dlam_all = np.concatenate([HST_DLAM_UM, SED_DLAM_UM])
+    sed, lam_all, dlam_all = _sed_with_hst(phot, hst_row)
     ok = np.isfinite(sed).all(axis=1) & (sed[:, 1] > 0.0)
     points: list[list[float]] = (
         np.column_stack([lam_all[ok], sed[ok]]).round(5).tolist()
     )
-    points.extend(_harmonised_miri_points(phot.astype(np.float64)))
+    miri_pts, used_wide_miri = _harmonised_miri_points(phot.astype(np.float64))
+    points.extend(miri_pts)
     if int(ok.sum()) < MIN_SED_BANDS:
-        return points, "Too few bands were measured to test its SED."
+        msg = (
+            "Wide-beam MIRI surface brightness (NIRCam-dark; 4x-16x below "
+            '0.18" core scale).'
+            if used_wide_miri
+            else "Too few bands were measured to test its SED."
+        )
+        return points, msg
     bf = analytical_sed_bayes_factors(
         sed[ok][None, :, 0],
         sed[ok][None, :, 1],
@@ -394,7 +506,9 @@ def _ensemble_listing(
             "dec": z["dec_deg"].astype(np.float64),
             "comb": z["combined"].astype(np.float64),
             "ranks": z["rank"].astype(np.int64),
-            "rho": z["rho_art"].astype(np.float64),
+            "rho": (
+                z["veto_proba"] if "veto_proba" in z.files else z["rho_art"]
+            ).astype(np.float64),
             "quar": quar,
             "quar_seeds": (
                 z["quarantine_seeds"].astype(np.bool_)
@@ -408,7 +522,9 @@ def _ensemble_listing(
                 "ax3_gallery": "none",
             },
         }
-    phot = _load_band_phot_map(work_dir / "score_s0" / "blind_scores.npz")
+    phot = _load_band_phot_map(work_dir / "queue_band_phot.npz") or _load_band_phot_map(
+        work_dir / "score_s0" / "blind_scores.npz"
+    )
     items = _ensemble_items(q, ens, subqueues=subqueues)
     hst_map = _load_hst_map(hst_sidecar, [ids[idx] for idx, _ in items])
     return pd.DataFrame([
@@ -454,6 +570,43 @@ def _moved_ids(
     return [k for k, sep in zip(keys, seps, strict=True) if float(sep) > MATCH_ARCSEC]
 
 
+def _verify_loaded_samples(
+    out: dict[str, Sample],
+    got_sky: dict[str, tuple[float, float]],
+    expected: dict[str, tuple[float, float]],
+    *,
+    source_label: Path,
+) -> dict[str, Sample]:
+    missing = set(expected) - set(out)
+    if missing:
+        msg = f"{len(missing)} listed objects are missing from {source_label}."
+        raise SystemExit(msg)
+    moved = _moved_ids(sorted(expected), expected, got_sky)
+    if moved:
+        sample = ", ".join(moved[:5])
+        msg = (
+            f"{len(moved)} listed object(s) ({sample}) do not match the sky positions "
+            f"in {source_label}. Pass the blind manifest that produced this report."
+        )
+        raise SystemExit(msg)
+    return out
+
+
+def _samples_from_tar(
+    tar_path: Path, expected: dict[str, tuple[float, float]]
+) -> dict[str, Sample]:
+    out: dict[str, Sample] = {}
+    got_sky: dict[str, tuple[float, float]] = {}
+    for name, raw in iter_tar_npz(
+        tar_path, keep=lambda n: n.removesuffix(".npz") in expected
+    ):
+        sid = name.removesuffix(".npz")
+        with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
+            got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
+        out[sid] = unpack_sample_dict(raw, d4_k=0)
+    return _verify_loaded_samples(out, got_sky, expected, source_label=tar_path)
+
+
 def _samples(
     manifest: Path, expected: dict[str, tuple[float, float]], fifo: Path
 ) -> dict[str, Sample]:
@@ -475,19 +628,7 @@ def _samples(
                 out[sid] = unpack_sample_dict(raw, d4_k=0)
             if len(out) == len(expected):
                 break
-    missing = set(expected) - set(out)
-    if missing:
-        msg = f"{len(missing)} listed objects are missing from {manifest}."
-        raise SystemExit(msg)
-    moved = _moved_ids(sorted(expected), expected, got_sky)
-    if moved:
-        sample = ", ".join(moved[:5])
-        msg = (
-            f"{len(moved)} listed object(s) ({sample}) do not match the sky positions "
-            f"in {manifest}. Pass the blind manifest that produced this report."
-        )
-        raise SystemExit(msg)
-    return out
+    return _verify_loaded_samples(out, got_sky, expected, source_label=manifest)
 
 
 def _redshifts(t: pd.DataFrame, path: Path) -> npt.NDArray[np.float64]:
@@ -626,20 +767,19 @@ def _merge_triage(t: pd.DataFrame, path: Path) -> pd.DataFrame:
         ]
     lut = {str(r["sample_id"]): r for r in raw_rows if "sample_id" in r}
     out = t.copy()
-    for col in (
-        "triage_status",
-        "triage_catalog",
-        "triage_match_id",
-        "triage_sep_arcsec",
-    ):
-        out[col] = [lut.get(str(sid), {}).get(col, "") for sid in out["id"].tolist()]
+    for col in _TRIAGE_COLS:
+        vals: list[Any] = []
+        for sid in out["id"].tolist():
+            val = lut.get(str(sid), {}).get(col, "")
+            vals.append(",".join(str(x) for x in val) if isinstance(val, list) else val)
+        out[col] = vals
     return out
 
 
 def _parse_view_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m jwst_peculiar.tierb.view_run")
     p.add_argument("--work-dir", type=Path, required=True)
-    p.add_argument("--blind-manifest", type=Path, required=True)
+    p.add_argument("--blind-manifest", type=Path, default=None)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--redshifts", type=Path, help="CSV with ra, dec, and z_phot")
     p.add_argument("--triage", type=Path, help="CSV or JSON from discovery_triage.py")
@@ -656,6 +796,18 @@ def _parse_view_args(argv: list[str] | None) -> argparse.Namespace:
         help="Optional HST sidecar .npz to include scaled optical points on SED plots",
     )
     return p.parse_args(argv)
+
+
+def _load_view_samples(
+    a: argparse.Namespace, expected: dict[str, tuple[float, float]]
+) -> dict[str, Sample]:
+    if a.blind_manifest is not None:
+        return _samples(a.blind_manifest, expected, a.work_dir / "fifo_view")
+    local_tar = a.work_dir / "queue_stamps.tar"
+    if local_tar.is_file():
+        return _samples_from_tar(local_tar, expected)
+    msg = f"Pass --blind-manifest or provide {local_tar}."
+    raise SystemExit(msg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -677,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.triage is not None:
         t = _merge_triage(t, a.triage)
     ids = [str(v) for v in t["id"].tolist()]
-    got = _samples(a.blind_manifest, _sky_map(t), a.work_dir / "fifo_view")
+    got = _load_view_samples(a, _sky_map(t))
     side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
     # Re-check verdicts right before writing outputs so saves made during the shard
     # stream are also checked and preserved across dropped-out reruns.

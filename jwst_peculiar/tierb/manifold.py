@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.stats import hypergeom
 from sklearn.linear_model import LogisticRegression, Ridge
@@ -26,7 +25,16 @@ from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional a
 from typing_extensions import override
 
 from jwst_peculiar.config import written
-from jwst_peculiar.tierb.harmonize import chord_from_arcsec, sky_xyz
+from jwst_peculiar.tierb.harmonize import (
+    SKY_CLUSTER_DEG as _SKY_CLUSTER_DEG,
+)
+from jwst_peculiar.tierb.harmonize import (
+    chord_from_arcsec,
+    sky_xyz,
+)
+from jwst_peculiar.tierb.harmonize import (
+    sky_cluster_ids as _sky_cluster_ids,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -57,7 +65,8 @@ DEFAULT_COV_CHUNK = 4096
 OAS_MIN_ALPHA = 1e-3
 OUTLIER_CHANNEL_MULT = 3.0
 RIDGE_Z_CLIP = 10.0
-SKY_CLUSTER_DEG = 1.0
+SKY_CLUSTER_DEG = _SKY_CLUSTER_DEG
+sky_cluster_ids = _sky_cluster_ids
 LOBO_SAME_LAM_UM = 0.01
 LOBO_MAX_REF_ROWS = 50000
 LOBO_MIN_REF_ROWS = 40
@@ -896,12 +905,14 @@ def _make_oof_splits(
 ) -> list[tuple[Ints, Ints]]:
     if groups is not None:
         grp = np.asarray(groups)
-        n_sp = min(n_splits, len(np.unique(grp)))
-        splitter = GroupKFold(n_splits=n_sp)
-        return [
-            (np.asarray(tr, np.intp), np.asarray(va, np.intp))
-            for tr, va in splitter.split(m_feat, sed2, grp)
-        ]
+        n_groups = len(np.unique(grp))
+        if n_groups >= 2:  # noqa: PLR2004 GroupKFold needs at least 2 groups.
+            n_sp = min(n_splits, n_groups)
+            splitter = GroupKFold(n_splits=n_sp)
+            return [
+                (np.asarray(tr, np.intp), np.asarray(va, np.intp))
+                for tr, va in splitter.split(m_feat, sed2, grp)
+            ]
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
     return [
         (np.asarray(tr, np.intp), np.asarray(va, np.intp))
@@ -942,6 +953,9 @@ class _TensionCalibration:
 
     model: _TensionModel
     cols: Ints
+    x_q01: Floats
+    x_q99: Floats
+    y_med: Floats
     res_med: Floats
     res_scale: Floats
     corr: Floats
@@ -993,7 +1007,12 @@ def complete_sed_subset(sed2: Floats) -> tuple[Ints, Bools]:
 
 
 def _calibrate_tension(
-    model: _TensionModel, diff: Floats, cols: Ints
+    model: _TensionModel,
+    diff: Floats,
+    cols: Ints,
+    *,
+    x_fit: Floats,
+    y_fit: Floats,
 ) -> _TensionCalibration:
     res_med = np.median(diff, axis=0)
     res_scale = np.maximum(
@@ -1007,6 +1026,9 @@ def _calibrate_tension(
     return _TensionCalibration(
         model=model,
         cols=cols,
+        x_q01=np.quantile(x_fit, 0.01, axis=0),
+        x_q99=np.quantile(x_fit, 0.99, axis=0),
+        y_med=np.median(y_fit, axis=0),
         res_med=res_med,
         res_scale=res_scale,
         corr=corr,
@@ -1086,8 +1108,19 @@ class NonCircularTensionMLP:
         if grp is not None and len(np.unique(grp)) < 2:  # noqa: PLR2004 GroupKFold needs at least 2 groups.
             grp = None
         diff = self._oof_residuals(x_fit, y_fit, grp)
-        self._calib = _calibrate_tension(self._fit_model(x_fit, y_fit), diff, cols)
+        self._calib = _calibrate_tension(
+            self._fit_model(x_fit, y_fit), diff, cols, x_fit=x_fit, y_fit=y_fit
+        )
         return self
+
+    @property
+    def target_median(self) -> Floats:
+        """Return training target medians in original units for fitted columns."""
+        cal = self._calib
+        if cal is None:
+            msg = "NonCircularTensionMLP must be fitted before reading target_median."
+            raise RuntimeError(msg)
+        return cal.y_med
 
     def predict(self, m_achromatic: npt.NDArray[np.floating[Any]]) -> Floats:
         """Predict reference SED columns from achromatic morphology."""
@@ -1098,7 +1131,7 @@ class NonCircularTensionMLP:
         ma = np.asarray(m_achromatic, dtype=np.float64)
         if len(ma) == 0:
             return np.zeros((0, len(cal.cols)), dtype=np.float64)
-        return cal.model.predict(ma)
+        return cal.model.predict(np.clip(ma, cal.x_q01, cal.x_q99))
 
     def score(
         self,
@@ -1114,9 +1147,38 @@ class NonCircularTensionMLP:
         sed2 = _column_matrix(sed_measured)
         if len(ma) == 0:
             return np.zeros(0, dtype=np.float64)
-        diff = sed2[:, cal.cols] - cal.model.predict(ma)
+        diff = sed2[:, cal.cols] - cal.model.predict(np.clip(ma, cal.x_q01, cal.x_q99))
         norms = _wh_chi2_z((diff - cal.res_med) / cal.res_scale, corr=cal.corr)
         return np.asarray((norms - cal.norm_med) / cal.norm_mad, dtype=np.float64)
+
+    def score_signed(
+        self,
+        m_achromatic: npt.NDArray[np.floating[Any]],
+        sed_measured: npt.NDArray[np.floating[Any]],
+        *,
+        use_median_mask: npt.NDArray[np.bool_] | None = None,
+    ) -> Floats:
+        """Score single-column signed residuals in reference MAD units."""
+        cal = self._calib
+        if cal is None:
+            msg = "NonCircularTensionMLP must be fitted before calling score_signed()."
+            raise RuntimeError(msg)
+        ma = np.asarray(m_achromatic, dtype=np.float64)
+        sed2 = _column_matrix(sed_measured)
+        if len(ma) == 0 or len(cal.cols) == 0:
+            return np.zeros(len(ma), dtype=np.float64)
+        if len(cal.cols) != 1:
+            msg = f"score_signed requires 1 fitted column, got {len(cal.cols)}."
+            raise ValueError(msg)
+        col = int(cal.cols[0])
+        pred = cal.model.predict(np.clip(ma, cal.x_q01, cal.x_q99))[:, 0]
+        if use_median_mask is not None:
+            pred = np.where(
+                np.asarray(use_median_mask, dtype=np.bool_), cal.y_med[0], pred
+            )
+        val = sed2[:, col]
+        out = ((val - pred) - cal.res_med[0]) / cal.res_scale[0]
+        return np.asarray(np.where(np.isfinite(val), out, np.nan), dtype=np.float64)
 
     def fit_score(
         self,
@@ -1141,19 +1203,6 @@ def artifact_gated_disagreement(
     sd = np.asarray(s_disagree, dtype=np.float64)
     ra = np.asarray(rho_art, dtype=np.float64)
     return np.where(ra < rho_cap, sd, 0.0)
-
-
-def sky_cluster_ids(
-    ra_deg: Floats, dec_deg: Floats, *, radius_deg: float = SKY_CLUSTER_DEG
-) -> Ints:
-    """Group sky positions into connected components within `radius_deg`."""
-    if len(ra_deg) == 0:
-        return np.zeros(0, dtype=np.intp)
-    xyz = sky_xyz(ra_deg, dec_deg)
-    chord = chord_from_arcsec(radius_deg * 3600.0)
-    adj = cKDTree(xyz).sparse_distance_matrix(cKDTree(xyz), max_distance=chord)
-    _, labels = connected_components(adj, directed=False)
-    return np.asarray(labels, dtype=np.intp)
 
 
 class NuisanceRidgeResidualizer:
@@ -1354,11 +1403,21 @@ class PhysicalArtifactVeto:
         pi_tail: float | None = None,
     ) -> tuple[PhysicalArtifactVeto, int]:
         """Refit excluding every label row within `radius_arcsec` of scored survey."""
-        chord = chord_from_arcsec(radius_arcsec)
-        dists, _ = cKDTree(sky_xyz(*survey_sky)).query(sky_xyz(*label_sky), k=1)
-        keep = np.asarray(dists, dtype=np.float64) > chord
+        if len(survey_sky[0]) == 0:
+            keep = np.ones(len(y_art), dtype=np.bool_)
+        else:
+            chord = chord_from_arcsec(radius_arcsec)
+            dists, _ = cKDTree(sky_xyz(*survey_sky)).query(sky_xyz(*label_sky), k=1)
+            keep = np.asarray(dists, dtype=np.float64) > chord
         excluded = int(np.sum(~keep))
-        self.fit(x_phys[keep], y_art[keep], pi_tail=pi_tail)
+        y_keep = np.asarray(y_art[keep], dtype=np.bool_)
+        if int(keep.sum()) < 2 or len(np.unique(y_keep)) < 2:  # noqa: PLR2004 Need both classes.
+            msg = (
+                f"Only {int(keep.sum())} surviving label(s) with "
+                f"{len(np.unique(y_keep))} class(es) after LSO exclusion."
+            )
+            raise ValueError(msg)
+        self.fit(x_phys[keep], y_keep, pi_tail=pi_tail)
         return self, excluded
 
     def predict_proba(self, x_phys: npt.NDArray[np.floating[Any]]) -> Floats:

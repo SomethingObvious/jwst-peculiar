@@ -572,6 +572,28 @@ PHENOMENON_QUEUE_SHARES: tuple[tuple[str, float], ...] = (
 )
 
 
+def _shrink_quotas(
+    quotas: dict[str, int], order: list[str], *, total: int, excess: int
+) -> None:
+    q6_min = max(1, round(total * 0.20))
+    while excess > 0:
+        shrunk = False
+        for target in order:
+            min_q = q6_min if target == "Q6_unimagined_ood" else 1
+            if quotas[target] > min_q:
+                quotas[target] -= 1
+                excess -= 1
+                shrunk = True
+                if excess == 0:
+                    break
+        if not shrunk:
+            for target in reversed(order):
+                if quotas[target] > 0:
+                    quotas[target] -= 1
+                    excess -= 1
+                    break
+
+
 def _allocate_subqueue_quotas(
     channel_scores: Mapping[str, Floats],
     total: int,
@@ -586,31 +608,14 @@ def _allocate_subqueue_quotas(
         return []
     # Lock Q6_unimagined_ood to at least its base share (20%) when active.
     raw_sum = sum(w for _, w in active)
-    quotas: dict[str, int] = {}
-    used = 0
-    for name, w in active:
-        q_n = max(1, round(total * (w / raw_sum)))
-        quotas[name] = q_n
-        used += q_n
-    diff = total - used
-    if diff != 0:
-        order = [name for name, _ in active]
-        idx = 0
-        while diff != 0:
-            target = order[idx % len(order)]
-            if diff > 0:
-                quotas[target] += 1
-                diff -= 1
-            elif quotas[target] > (
-                1 if target != "Q6_unimagined_ood" else max(1, round(total * 0.20))
-            ):
-                quotas[target] -= 1
-                diff += 1
-            else:
-                # Fallback if every queue sits at its minimum.
-                quotas[order[-1]] = max(0, quotas[order[-1]] - 1)
-                diff += 1
-            idx += 1
+    quotas = {name: max(1, round(total * (w / raw_sum))) for name, w in active}
+    diff = total - sum(quotas.values())
+    order = [name for name, _ in active]
+    if diff > 0:
+        for idx in range(diff):
+            quotas[order[idx % len(order)]] += 1
+    elif diff < 0:
+        _shrink_quotas(quotas, order, total=total, excess=-diff)
     return [(name, quotas[name]) for name, _ in active if quotas[name] > 0]
 
 

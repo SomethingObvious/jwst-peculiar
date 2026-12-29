@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import zlib
 
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ TRANSIENT_EPS_VAR = 0.02
 DEDUP_MAX_DIAMETER_ARCSEC = 0.55
 BLIND_LOCKOUT_ARCSEC = 60.0
 TRAIN_VAL_BUFFER_ARCSEC = 10.0
+SKY_CLUSTER_DEG = 1.0
 AUTOCORR_HALF = 4
 MIN_SKY_PIX = 32
 QUARTILE_DEPTH_RATIO = 4.0
@@ -708,6 +710,19 @@ def sky_xyz(ra_deg: Floats, dec_deg: Floats) -> Floats:
 def chord_from_arcsec(arcsec: float) -> float:
     """Convert an angular separation in arcseconds to a unit-sphere chord length."""
     return 2.0 * math.sin(math.radians(arcsec / 3600.0) / 2.0)
+
+
+def sky_cluster_ids(
+    ra_deg: Floats, dec_deg: Floats, *, radius_deg: float = SKY_CLUSTER_DEG
+) -> Ints:
+    """Group sky positions into connected components within `radius_deg`."""
+    if len(ra_deg) == 0:
+        return np.zeros(0, dtype=np.intp)
+    xyz = sky_xyz(ra_deg, dec_deg)
+    chord = chord_from_arcsec(radius_deg * 3600.0)
+    adj = cKDTree(xyz).sparse_distance_matrix(cKDTree(xyz), max_distance=chord)
+    _, labels = connected_components(adj, directed=False)
+    return np.asarray(labels, dtype=np.intp)
 
 
 def _bayesian_phot_log_bf(mag_i: Floats, mag_j: Floats, cfg: DedupConfig) -> float:

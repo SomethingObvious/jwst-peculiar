@@ -842,17 +842,20 @@ def _match_weight_companion(sci: Path) -> Path | None:
         return sci
     if not low.endswith(("_sci.fits", "_sci.fits.gz")):
         return None
+    sci_ext = ".fits.gz" if low.endswith(".fits.gz") else ".fits"
+    alt_ext = ".fits" if sci_ext == ".fits.gz" else ".fits.gz"
     for suffix in ("_wht", "_rms"):
-        cand = sci.with_name(
-            re.sub(
-                r"_sci(\.fits(?:\.gz)?)$",
-                rf"{suffix}\1",
-                sci.name,
-                flags=re.IGNORECASE,
+        for ext in (sci_ext, alt_ext):
+            cand = sci.with_name(
+                re.sub(
+                    r"_sci\.fits(?:\.gz)?$",
+                    f"{suffix}{ext}",
+                    sci.name,
+                    flags=re.IGNORECASE,
+                )
             )
-        )
-        if cand.is_file():
-            return cand
+            if cand.is_file():
+                return cand
     return None
 
 

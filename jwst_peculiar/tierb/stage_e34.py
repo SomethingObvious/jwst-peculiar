@@ -317,6 +317,9 @@ PHOT_KNN_QUERY_SNR = 5.0
 PHOT_KNN_SYS_FLOOR = 0.06
 PHOT_KNN_CHUNK = 256
 TENSION_SPLITS = 3
+TENSION_MAX_REF_ROWS = 50_000
+MIRI_MIN_REF_ROWS = 100
+MIRI_MIN_REF_FIELDS = 2
 TOP_SHORTLIST = 200
 FLAGGED_PREVIEW = 50
 COMPONENT_NAMES = (
@@ -2848,18 +2851,25 @@ def _tension_scores(
     if m_ref is None or m_bl is None:
         return missing, 0.0
     ref_phot, bl_phot = (_lw_colours(a.phot_vec) for a in (ref_arch, blind_arch))
-    _, rows = complete_sed_subset(ref_phot)
-    if int(np.sum(rows)) < TENSION_SPLITS:
+    cols, rows = complete_sed_subset(ref_phot)
+    fit_idx = np.flatnonzero(rows)
+    if len(fit_idx) < TENSION_SPLITS:
         warnings.warn(
             "Skipping optical tension: insufficient F444W-bin reference coverage.",
             stacklevel=2,
         )
         return missing, 0.0
+    if len(fit_idx) > TENSION_MAX_REF_ROWS:
+        fit_idx = np.sort(
+            np.random.default_rng(42).choice(
+                fit_idx, size=TENSION_MAX_REF_ROWS, replace=False
+            )
+        )
     ref_fids = _field_ids(ref_arch.field_names)
     model = NonCircularTensionMLP(n_splits=TENSION_SPLITS, seed=42).fit(
-        m_ref, ref_phot, groups=ref_fids
+        m_ref[fit_idx], ref_phot[fit_idx][:, cols], groups=ref_fids[fit_idx]
     )
-    return model.score(m_bl, bl_phot), model.oof_predict_r2
+    return model.score(m_bl, bl_phot[:, cols]), model.oof_predict_r2
 
 
 def _mask_extended_brown_dwarf(bf_bd: Floats, achrom_morph: AnyFloats | None) -> Floats:
@@ -3251,6 +3261,18 @@ def _miri_colour(  # pyright: ignore[reportUnusedFunction]
     return _miri_pair_colour(arch, -2, -1, allow_f444w_limit=allow_f444w_limit)
 
 
+def _n_nircam_det(arch: ExtractedArchive) -> Ints:
+    n = len(arch.sample_ids)
+    if arch.band_phot is None:
+        return np.zeros(n, dtype=np.intp)
+    n_sed = min(len(SED_BANDS), arch.band_phot.shape[1])
+    bp = np.asarray(arch.band_phot[:, :n_sed, :], dtype=np.float64)
+    ok = np.isfinite(bp[..., 0]) & np.isfinite(bp[..., 1]) & (bp[..., 1] > 0.0)
+    return np.asarray(
+        np.sum(ok & (bp[..., 0] >= MIRI_MIN_SNR * bp[..., 1]), axis=1), dtype=np.intp
+    )
+
+
 def _miri_pair_tension(
     ref_arch: ExtractedArchive,
     blind_arch: ExtractedArchive,
@@ -3261,9 +3283,14 @@ def _miri_pair_tension(
     m_ref, m_bl = ref_arch.achrom_morph, blind_arch.achrom_morph
     c_ref = _miri_pair_colour(ref_arch, ref_col, target_col, allow_f444w_limit=False)
     ok = np.isfinite(c_ref)
-    if m_ref is None or m_bl is None or int(np.sum(ok)) < MIN_STRATUM_ROWS:
-        return np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
     fids = _field_ids(ref_arch.field_names)
+    if (
+        m_ref is None
+        or m_bl is None
+        or int(np.sum(ok)) < MIRI_MIN_REF_ROWS
+        or len(np.unique(fids[ok])) < MIRI_MIN_REF_FIELDS
+    ):
+        return np.full(len(blind_arch.sample_ids), np.nan, dtype=np.float64)
     model = NonCircularTensionMLP(n_splits=TENSION_SPLITS, seed=42).fit(
         m_ref[ok], c_ref[ok], groups=fids[ok]
     )
@@ -3272,10 +3299,12 @@ def _miri_pair_tension(
     )
     c_lim = _miri_pair_colour(blind_arch, ref_col, target_col, allow_f444w_limit=True)
     is_lim = np.isfinite(c_lim) & ~np.isfinite(c_exact)
+    y_med = float(model.target_median[0])
     if np.any(is_lim):
-        pred = model.predict(m_bl)[:, 0]
-        c_lim = np.where(is_lim & (c_lim <= pred), np.nan, c_lim)
-    return model.score(m_bl, c_lim)
+        # Compare NIRCam-dark limits against the training median, not noisy MLP output.
+        c_lim = np.where(is_lim & (c_lim <= y_med), np.nan, c_lim)
+    dark_nircam = _n_nircam_det(blind_arch) < 2  # noqa: PLR2004 NIRCam-dark threshold.
+    return model.score_signed(m_bl, c_lim, use_median_mask=is_lim | dark_nircam)
 
 
 def _miri_tension(ref_arch: ExtractedArchive, blind_arch: ExtractedArchive) -> Floats:
@@ -3345,6 +3374,21 @@ def _stratified_groups(fids: Ints, strata: Ints | None) -> Ints:
     return groups
 
 
+def _stratum_pvals(live: Floats, live_fin: Bools, rows: Ints) -> Floats:
+    sub_fin = live_fin[:, rows]
+    if bool(sub_fin.all()):
+        return np.asarray(
+            rankdata(-live[:, rows], axis=1) / (len(rows) + 1.0), dtype=np.float64
+        )
+    # Missing axes contribute -2 ln(exp(-1)) = 2.0 = E[chi2_2], keeping dof fixed.
+    p_val = np.full((len(live), len(rows)), math.exp(-1.0), dtype=np.float64)
+    for k in range(len(live)):
+        ok_k = sub_fin[k]
+        if np.any(ok_k):
+            p_val[k, ok_k] = rankdata(-live[k, rows[ok_k]]) / (int(ok_k.sum()) + 1.0)
+    return p_val
+
+
 def _fuse_components_by_field(
     components: Floats,
     fids: Ints,
@@ -3355,8 +3399,13 @@ def _fuse_components_by_field(
     """Fuse (K, N) scores into weighted Fisher -log10 p within field/coverage strata."""
     # The components are correlated, so the result orders objects but is not a
     # calibrated p-value.
-    mask = np.ptp(components, axis=1) > 0.0
-    live = components[mask]
+    if components.shape[1] == 0:
+        return np.zeros(0, dtype=np.float64)
+    fin = np.isfinite(components)
+    hi = np.where(fin, components, -np.inf).max(axis=1)
+    lo = np.where(fin, components, np.inf).min(axis=1)
+    mask = np.any(fin, axis=1) & (hi > lo)
+    live, live_fin = components[mask], fin[mask]
     stat = np.zeros(components.shape[1], dtype=np.float64)
     if len(live) == 0:
         return stat
@@ -3368,8 +3417,7 @@ def _fuse_components_by_field(
     groups = _stratified_groups(fids, strata)
     for grp in np.unique(groups):
         rows = np.flatnonzero(groups == grp)
-        p_val = rankdata(-live[:, rows], axis=1) / (len(rows) + 1.0)
-        stat[rows] = -2.0 * (w @ np.log(p_val))
+        stat[rows] = -2.0 * (w @ np.log(_stratum_pvals(live, live_fin, rows)))
     return np.asarray(
         -chi2.logsf(stat, 2.0 * float(np.sum(w))) / math.log(10.0), np.float64
     )
@@ -3880,6 +3928,7 @@ class Engine4V7Options:
     hst_sidecar_blind: Path | None = None
     veto_model: PhysicalArtifactVeto | None = None
     band_match_ref: bool = False
+    phys_ref_arch: ExtractedArchive | None = None
     provenance: dict[str, Any] | None = None
 
 
@@ -4106,18 +4155,19 @@ def _v7_e1_axes(
     return cohort, mahal, patch, u_dist, cohort_nan
 
 
-def _score_v7_components(
+def _score_v7_components(  # noqa: PLR0913 Separate E1 and physics references.
     ref_use: ExtractedArchive,
     blind_arch: ExtractedArchive,
     *,
+    phys_use: ExtractedArchive,
     opts: Engine4V7Options,
     hst_r: tuple[Float32s, Float32s] | None,
     hst_b: tuple[Float32s, Float32s] | None,
 ) -> tuple[Floats, dict[str, Any]]:
     e1 = _v7_e1_axes(ref_use, blind_arch, unit_norm=opts.mahal_unit_norm)
-    t_parts = _learned_tension_parts(ref_use, blind_arch)
+    t_parts = _learned_tension_parts(phys_use, blind_arch)
     lobo_ood = _lobo_ood_v7(
-        ref_use, blind_arch, hst_ref=hst_r, hst_blind=hst_b, seed=opts.seed
+        phys_use, blind_arch, hst_ref=hst_r, hst_blind=hst_b, seed=opts.seed
     )
     sed_surp, sed_lnb = _sed_bayes_table(
         blind_arch.band_phot,
@@ -4151,16 +4201,24 @@ def _score_v7_components(
 
 
 def _miri_detected_clean_mask(blind_arch: ExtractedArchive, spike: Floats) -> Bools:
-    """Exempt MIRI-detected (F770W >= 5 sigma) clean sources from quarantine."""
+    """Exempt NIRCam-dark MIRI-detected (>= 5 sigma) clean sources from quarantine."""
     n = len(blind_arch.sample_ids)
-    if blind_arch.band_phot is None or blind_arch.band_phot.shape[1] < 2:  # noqa: PLR2004 Needs F770W column.
+    if blind_arch.band_phot is None or blind_arch.band_phot.shape[1] < 2:  # noqa: PLR2004 Needs MIRI column.
         return np.zeros(n, dtype=np.bool_)
-    f770 = blind_arch.band_phot[:, -1, 0].astype(np.float64)
-    e770 = blind_arch.band_phot[:, -1, 1].astype(np.float64)
-    has_f770 = (
-        np.isfinite(f770) & np.isfinite(e770) & (e770 > 0.0) & (f770 >= 5.0 * e770)
+    miri_cols = [-1]
+    if blind_arch.band_phot.shape[1] == len(PHOT_BANDS):
+        miri_cols.extend([PHOT_F560W_COL, *PHOT_TIER2_MIRI_COLS])
+    bp = blind_arch.band_phot[:, miri_cols, :].astype(np.float64)
+    f_m, e_m = bp[..., 0], bp[..., 1]
+    has_miri = np.any(
+        np.isfinite(f_m) & np.isfinite(e_m) & (e_m > 0.0) & (f_m >= 5.0 * e_m),
+        axis=1,
     )
-    return np.asarray(has_f770 & (spike < SPIKE_FLAG_MIN), dtype=np.bool_)
+    dark_nircam = _n_nircam_det(blind_arch) < 2  # noqa: PLR2004 NIRCam-dark threshold.
+    valid_ok = blind_arch.u_obs[:, U_VALID_FRAC] >= ART_VALID_FRAC_MAX
+    return np.asarray(
+        has_miri & dark_nircam & valid_ok & (spike < SPIKE_FLAG_MIN), dtype=np.bool_
+    )
 
 
 def _assemble_v7_scores(
@@ -4191,10 +4249,10 @@ def _assemble_v7_scores(
     else:
         veto_p = spike
         quar = spike >= SPIKE_FLAG_MIN
+    quar = quar & ~_miri_detected_clean_mask(blind_arch, spike)
     quar = _spatial_burst_quarantine(
         blind_arch, fids=fids, combined=combined, rho_art=veto_p, quarantine=quar
     )
-    quar = quar & ~_miri_detected_clean_mask(blind_arch, spike)
     return _BlindScores(
         ax1=np.maximum(evt_surprise(components[0]), components[1]),
         ax2=components[3],
@@ -4220,6 +4278,21 @@ def _assemble_v7_scores(
     )
 
 
+def _load_ref_hst_checked(
+    path: Path | None, sample_ids: list[str]
+) -> tuple[Float32s, Float32s] | None:
+    if path is None:
+        return None
+    hr_f, hr_e, hr_has = load_hst_sidecar(path, sample_ids)
+    if int(hr_has.sum()) == 0:
+        msg = (
+            f"HST reference sidecar {path} matched 0/{len(sample_ids)} rows "
+            "in the physics reference archive."
+        )
+        raise ValueError(msg)
+    return hr_f, hr_e
+
+
 def run_engine4_v7(
     ref_arch: ExtractedArchive,
     blind_arch: ExtractedArchive,
@@ -4233,16 +4306,20 @@ def run_engine4_v7(
     min_sep = _verify_sky_disjoint(
         ref_arch, blind_arch, allow_overlap=opts.allow_overlap
     )
+    phys_base = opts.phys_ref_arch or ref_arch
+    if opts.phys_ref_arch is not None:
+        _verify_sky_disjoint(phys_base, blind_arch, allow_overlap=opts.allow_overlap)
     ref_use = (
         _mask_ref_to_blind_bands(ref_arch, blind_arch)
         if opts.band_match_ref
         else ref_arch
     )
-    hst_r = (
-        load_hst_sidecar(opts.hst_sidecar_ref, ref_use.sample_ids)[:2]
-        if opts.hst_sidecar_ref is not None
-        else None
+    phys_use = (
+        _mask_ref_to_blind_bands(phys_base, blind_arch)
+        if opts.band_match_ref
+        else phys_base
     )
+    hst_r = _load_ref_hst_checked(opts.hst_sidecar_ref, phys_use.sample_ids)
     hst_b_all = (
         load_hst_sidecar(opts.hst_sidecar_blind, blind_arch.sample_ids)
         if opts.hst_sidecar_blind is not None
@@ -4251,6 +4328,7 @@ def run_engine4_v7(
     components, diag = _score_v7_components(
         ref_use,
         blind_arch,
+        phys_use=phys_use,
         opts=opts,
         hst_r=hst_r,
         hst_b=None if hst_b_all is None else (hst_b_all[0], hst_b_all[1]),
@@ -4266,6 +4344,7 @@ def run_engine4_v7(
         "engine4_version": "v7",
         "seed": opts.seed,
         "n_ref": len(ref_use.sample_ids),
+        "n_phys_ref": len(phys_use.sample_ids),
         "field_counts": {
             "ref": dict(sorted(Counter(ref_use.field_names).items())),
             "blind": dict(sorted(Counter(blind_arch.field_names).items())),

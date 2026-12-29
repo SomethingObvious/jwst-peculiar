@@ -138,6 +138,7 @@ _V2_FILE_KEYS = (
     "hst_sidecar_ref",
     "hst_sidecar_blind",
     "holdout_null_ref",
+    "phys_null_ref",
 )
 
 

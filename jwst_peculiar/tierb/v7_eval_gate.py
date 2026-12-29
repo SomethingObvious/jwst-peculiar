@@ -41,6 +41,7 @@ STAMP_PX = 64
 CLEAN_CORE_MIN_SNR = 5.0
 CLEAN_CORE_MASK_PX = 2.5
 CLEAN_CORE_SNR_PX = 6.0
+CLEAN_CORE_MIN_VALID_FRAC = 0.85
 SHIFT_EPS_PX = 1e-6
 ARCSEC_PER_RAD = 206264.80624709636
 LYA_REST_UM = 0.1216
@@ -89,12 +90,6 @@ V7_ISOLATED_CLASSES: frozenset[str] = frozenset({
     "cool_white_dwarf",
     "miri_only_obscured",
 })
-V7_CONTROL_CLASSES: tuple[str, ...] = (
-    "null_ordinary",
-    "artefact_cr",
-    "artefact_spike",
-    "artefact_edge",
-)
 
 
 @dataclass(frozen=True)
@@ -144,16 +139,24 @@ def _jwst_pupil_mask() -> Floats:
     return pupil.astype(np.float64)
 
 
+@lru_cache(maxsize=1)
+def _jwst_pupil_psf() -> Floats:
+    """Return cached read-only 512x512 FFT intensity PSF of the 18-hex JWST pupil."""
+    psf = (
+        np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(_jwst_pupil_mask())))) ** 2
+    )
+    psf = np.asarray(psf / max(float(np.sum(psf)), 1e-30), dtype=np.float64)
+    psf.setflags(write=False)
+    return psf
+
+
 @lru_cache(maxsize=64)
 def jwst_hex_psf_kernel(
     lam_um: float, *, pix_arcsec: float = CORE_REF_PIX, size: int = 33
 ) -> Floats:
     """Compute a unit-sum 18-hex JWST FFT PSF with 0.015-arcsec WFE/drizzle blur."""
     dtheta_as = (max(float(lam_um), 0.3) * 1e-6 / PUPIL_U_SPAN_M) * ARCSEC_PER_RAD
-    psf_nat = (
-        np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(_jwst_pupil_mask())))) ** 2
-    )
-    psf_nat /= max(float(np.sum(psf_nat)), 1e-30)
+    psf_nat = _jwst_pupil_psf()
 
     half = size // 2
     g = np.arange(-half, half + 1, dtype=np.float64) * (pix_arcsec / dtheta_as)
@@ -164,7 +167,9 @@ def jwst_hex_psf_kernel(
     wfe_px = WFE_DRIZZLE_SIGMA_ARCSEC / max(pix_arcsec, 1e-4)
     if wfe_px > 0.0:
         kernel = np.asarray(gaussian_filter(kernel, sigma=wfe_px), dtype=np.float64)
-    return np.asarray(kernel / max(float(np.sum(kernel)), 1e-30), dtype=np.float64)
+    out = np.asarray(kernel / max(float(np.sum(kernel)), 1e-30), dtype=np.float64)
+    out.setflags(write=False)
+    return out
 
 
 def psf_fwhm_arcsec(kernel: Floats, *, pix_arcsec: float = CORE_REF_PIX) -> float:
@@ -195,6 +200,8 @@ def clean_isolated_core(flux: Floats, wht: Floats) -> bool:
     gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
     rad = np.hypot(gx, gy)
     valid = (wht > 0.0) & np.isfinite(flux)
+    if float(np.mean(valid)) < CLEAN_CORE_MIN_VALID_FRAC:
+        return False
     if not bool(np.all(np.any(valid, axis=0)[rad <= CLEAN_CORE_MASK_PX])):
         return False
     snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), 0.0)
@@ -282,7 +289,7 @@ def _convolve_psf(img: Floats, lam_um: float, *, pix_arcsec: float) -> Floats:
 
 
 def _elliptical_coords(q: float, pa_rad: float) -> tuple[Floats, Floats, Floats]:
-    gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX - 1) / 2.0
+    gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX / 2.0)
     ca, sa = math.cos(pa_rad), math.sin(pa_rad)
     xr = gx * ca + gy * sa
     yr = (-gx * sa + gy * ca) / max(q, 0.3)
@@ -477,6 +484,26 @@ def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     return (out + added.astype(np.float32)).astype(np.float32)
 
 
+def _inject_artefact_edge(
+    out_f: Float32s,
+    out_w: Float32s,
+    *,
+    force_sky_host: bool,
+    gen: np.random.Generator,
+) -> tuple[Float32s, Float32s]:
+    if force_sky_host:
+        for b_i in range(len(out_f)):
+            ok = out_w[b_i] > 0.0
+            if np.any(ok):
+                sig_px = 1.0 / math.sqrt(max(float(np.median(out_w[b_i][ok])), 1e-12))
+                out_f[b_i] = _correlated_sky_plane(
+                    out_f[b_i], ok, sig_px=sig_px, gen=gen
+                )
+    out_w[:, :, :16] = 0.0
+    out_f[:, :, :16] = 0.0
+    return out_f, out_w
+
+
 def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection inputs.
     flux: Float32s,
     wht: Float32s,
@@ -496,9 +523,9 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     out_f = np.asarray(flux, dtype=np.float32).copy()
     out_w = np.asarray(wht, dtype=np.float32).copy()
     if cls_name == "artefact_edge":
-        out_w[:, :, :16] = 0.0
-        out_f[:, :, :16] = 0.0
-        return out_f, out_w
+        return _inject_artefact_edge(
+            out_f, out_w, force_sky_host=force_sky_host, gen=gen
+        )
     dy, dx = _pick_injection_offset(cls_name, shift_px, gen)
     sed = _resolve_sed(cls_name, out_f, lam_um=lam_um, gen=gen)
     cr_band = int(gen.integers(0, len(lam_um))) if cls_name == "artefact_cr" else -1
@@ -562,18 +589,22 @@ def field_bootstrap_ci(  # noqa: PLR0913 Explicit scores, groups, and bootstrap 
     seed: int = 42,
 ) -> tuple[float, float, float]:
     """Compute field-grouped cluster bootstrap (point, 2.5%, 97.5%) Recall@FPR."""
-    point = clean_bg_recall_at_fpr(pos_scores, clean_bg_scores, fpr=fpr)
-    if len(pos_scores) == 0 or len(clean_bg_scores) == 0:
-        return point, point, point
-    f_arr = np.array(pos_fields)
-    by_f = [np.flatnonzero(f_arr == u) for u in sorted(set(pos_fields))]
-    thr = float(np.quantile(clean_bg_scores[np.isfinite(clean_bg_scores)], 1.0 - fpr))
+    bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
+    keep = ~np.isnan(pos_scores)
+    if len(bg) == 0 or not bool(np.any(keep)):
+        return 0.0, 0.0, 0.0
+    thr = float(np.quantile(bg, 1.0 - fpr))
+    pos_k = pos_scores[keep]
+    point = float(np.mean(pos_k >= thr))
+    f_arr = np.asarray(pos_fields)[keep]
+    by_f = [np.flatnonzero(f_arr == u) for u in sorted(set(f_arr.tolist()))]
     rng = np.random.default_rng(seed)
     draws = np.empty(n_boot, dtype=np.float64)
     for b in range(n_boot):
-        pick = rng.integers(0, len(by_f), size=len(by_f))
-        idx = np.concatenate([by_f[int(p)] for p in pick])
-        draws[b] = float(np.mean(pos_scores[idx] >= thr))
+        idx = np.concatenate([
+            by_f[int(p)] for p in rng.integers(0, len(by_f), size=len(by_f))
+        ])
+        draws[b] = float(np.mean(pos_k[idx] >= thr))
     lo, hi = (float(v) for v in np.percentile(draws, [2.5, 97.5]).tolist())
     return point, lo, hi
 
@@ -593,16 +624,20 @@ def evaluate_class_gate(  # noqa: PLR0913 Explicit evaluation arrays and class m
     rec, lo, hi = field_bootstrap_ci(
         eff_pos, pos_fields, clean_bg_scores, fpr=fpr, n_boot=n_boot
     )
-    y_true = np.concatenate([
-        np.ones(len(eff_pos), dtype=np.int8),
-        np.zeros(len(clean_bg_scores), dtype=np.int8),
-    ])
-    y_score = np.concatenate([
-        np.nan_to_num(eff_pos, nan=-1e9, neginf=-1e9),
-        np.nan_to_num(clean_bg_scores, nan=-1e9, neginf=-1e9),
-    ])
-    raw_auc: Any = roc_auc_score(y_true, y_score) if len(eff_pos) > 0 else 0.5
-    auroc = float(raw_auc)
+    bg_fin = clean_bg_scores[np.isfinite(clean_bg_scores)]
+    pos_keep = eff_pos[~np.isnan(eff_pos)]
+    if len(pos_keep) > 0 and len(bg_fin) > 0:
+        y_true = np.concatenate([
+            np.ones(len(pos_keep), dtype=np.int8),
+            np.zeros(len(bg_fin), dtype=np.int8),
+        ])
+        y_score = np.concatenate([
+            np.nan_to_num(pos_keep, nan=-1e9, neginf=-1e9),
+            bg_fin,
+        ])
+        auroc = float(roc_auc_score(y_true, y_score))
+    else:
+        auroc = 0.5
     return GateMetric(
         class_name=class_name,
         n_pos=len(eff_pos),

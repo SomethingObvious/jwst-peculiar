@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.ndimage import maximum_filter
+from scipy.special import ndtri
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 F is the PyTorch functional alias.
 from typing_extensions import override
 
+from jwst_peculiar.tierb.backbone import NUM_CORE_STREAMS
 from jwst_peculiar.tierb.harmonize import (
     CANONICAL_F0,
     DEFAULT_ALPHA_SYS,
@@ -63,7 +65,9 @@ MIN_PT_COVERAGE = 0.5
 NDIM_3D = 3
 _ARC_MC_SAMPLES = 8192
 _TWO_RINGS = 2
+_MIN_COINC_BANDS = 2
 _CR_Z_THRESH = 2.5
+_CR_PEAK_Z_THRESH = 3.5
 _CR_MIN_CHI2_PIX = 3.0
 _CR_SUPPORT_SIZE = 3
 _CR_SUPPORT_FRAC = 0.12
@@ -79,6 +83,7 @@ class LocalizationContext:
     var_epi: npt.NDArray[np.floating[Any]] | None = None
     lam_um: npt.NDArray[np.floating[Any]] | None = None
     curved_arcs: bool = False
+    support_fwhm_px: npt.NDArray[np.floating[Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,11 @@ class ResidualUNetConfig:
     cbpa_scales: tuple[int, ...] = ()
     fused_rmsnorm: bool = False
     random_grid_offset: bool = False
+
+    @property
+    def is_v7(self) -> bool:
+        """Return whether this preset uses the v7 5+-channel validity input."""
+        return self.in_ch >= 5  # noqa: PLR2004 v7 adds a pixel-validity channel.
 
 
 RESIDUAL_PRESETS: dict[str, ResidualUNetConfig] = {
@@ -156,6 +166,8 @@ class _BandFilterCache:
     bank_norm: Floats
     arc_mean: float
     arc_std: float
+    curved_mean: float
+    curved_std: float
 
 
 @lru_cache(maxsize=16)
@@ -249,19 +261,6 @@ def azimuthal_host_subtract(
     return model.reshape(c, h, w)
 
 
-def _dilate_mask(mask: npt.NDArray[np.bool_], guard: int) -> npt.NDArray[np.bool_]:
-    h, w = mask.shape
-    out = mask.copy()
-    for dy in range(-guard, guard + 1):
-        for dx in range(-guard, guard + 1):
-            if dy == 0 and dx == 0:
-                continue
-            y0, y1 = max(0, -dy), min(h, h - dy)
-            x0, x1 = max(0, -dx), min(w, w - dx)
-            out[y0 + dy : y1 + dy, x0 + dx : x1 + dx] |= mask[y0:y1, x0:x1]
-    return out
-
-
 def make_guarded_checkerboard_masks(  # noqa: PLR0913 Grid offset options are keyword-only.
     height: int = 64,
     width: int = 64,
@@ -277,11 +276,82 @@ def make_guarded_checkerboard_masks(  # noqa: PLR0913 Grid offset options are ke
     gy, gx = np.mgrid[:height, :width]
     by = (gy + (offset_y % core)) // core
     bx = (gx + (offset_x % core)) // core
+    size = 2 * guard + 1
     for phase in range(4):
         s_mask = ((by % 2) == (phase // 2)) & ((bx % 2) == (phase % 2))
         score[phase] = s_mask
-        ctx[phase] = _dilate_mask(s_mask, guard)
+        ctx[phase] = maximum_filter(s_mask, size=size, mode="constant", cval=False)
     return score, ctx
+
+
+def unet_aleatoric_variance(
+    flux: torch.Tensor,
+    wht: torch.Tensor,
+    *,
+    cfg: ResidualUNetConfig,
+    mu_hat: torch.Tensor | None = None,
+    blend_weight: float = 0.0,
+) -> torch.Tensor:
+    """Return canonical asinh-space aleatoric variance for v6 or v7 U-Nets."""
+    if cfg.is_v7:
+        return asinh_aleatoric_variance(
+            flux, wht, mu_hat=mu_hat, blend_weight=blend_weight
+        )
+    return 1.0 / (wht.clamp(min=1e-6) * (CANONICAL_F0**2 + flux.square()))
+
+
+def _attach_v7_unet_inputs(
+    base: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    cfg: ResidualUNetConfig,
+    raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ctx_opts: tuple[tuple[torch.Tensor, torch.Tensor] | None, float],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    vis, meta, c_m = base
+    valid = ((raw[1] > 0.0) & torch.isfinite(raw[0])).to(dtype=vis.dtype).unsqueeze(1)
+    vis = torch.cat([vis, valid * c_m], dim=1)
+    if cfg.mode == "ctx_stem":
+        cross, has_c = (
+            build_cross_arm_context(
+                raw[0],
+                raw[1],
+                m_opt=meta,
+                batch_idx=raw[2],
+                stream_id=raw[3],
+                max_shift_px=ctx_opts[1],
+            )
+            if ctx_opts[0] is None
+            else ctx_opts[0]
+        )
+        return (
+            torch.cat([vis, cross.to(dtype=vis.dtype)], dim=1),
+            torch.cat([meta, has_c.to(dtype=meta.dtype)], dim=1),
+        )
+    if cfg.mode == "xband_cbpa":
+        zeros = torch.zeros((len(raw[0]), 2), device=meta.device, dtype=meta.dtype)
+        return vis, torch.cat([meta, zeros], dim=1)
+    return vis, meta
+
+
+def prepare_unet_inputs(
+    x4_meta: tuple[torch.Tensor, torch.Tensor],
+    ctx_mask: torch.Tensor,
+    cfg: ResidualUNetConfig,
+    *,
+    raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ctx_opts: tuple[tuple[torch.Tensor, torch.Tensor] | None, float] = (None, 0.0),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble masked U-Net spatial and metadata inputs for training and inference."""
+    x4, meta = x4_meta
+    c_m = (~ctx_mask).to(dtype=x4.dtype)
+    vis = x4 * c_m
+    if cfg.is_v7 and raw is not None:
+        vis, meta = _attach_v7_unet_inputs(
+            (vis, meta, c_m), cfg=cfg, raw=raw, ctx_opts=ctx_opts
+        )
+    if x4.device.type == "cuda":
+        vis = vis.contiguous(memory_format=torch.channels_last)
+    return vis, meta
 
 
 def asinh_aleatoric_variance(
@@ -351,7 +421,7 @@ def build_cross_arm_context(  # noqa: PLR0913 Context builder inputs are explici
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build 3-channel opposite-arm context (asinh flux, log wht, eff log lam)."""
     n = flux.shape[0]
-    if n > 0 and int(stream_id.max().item()) >= _TWO_RINGS:
+    if n > 0 and int(stream_id.max().item()) >= NUM_CORE_STREAMS:
         msg = "Cross-arm context requires core bands only (stream_id < 2)."
         raise ValueError(msg)
     n_slots = (int(batch_idx.max().item()) + 1) * 2 if n > 0 else 0
@@ -423,21 +493,23 @@ class _CrossBandPixelAttention(nn.Module):
 
     def _pack_by_object(
         self, feat: torch.Tensor, batch_idx: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz = int(batch_idx.max().item()) + 1
         counts = torch.bincount(batch_idx, minlength=bsz)
         k_max = max(int(counts.max().item()), 1)
-        pos = torch.zeros_like(batch_idx)
-        for obj_i in range(bsz):
-            idx = torch.nonzero(batch_idx == obj_i, as_tuple=False).squeeze(-1)
-            pos[idx] = torch.arange(idx.numel(), device=batch_idx.device)
-        n, c, h, w = feat.shape
-        del n
+        order = torch.argsort(batch_idx, stable=True)
+        offsets = torch.cumsum(counts, dim=0) - counts
+        pos = torch.empty_like(batch_idx)
+        pos[order] = (
+            torch.arange(batch_idx.shape[0], device=batch_idx.device)
+            - offsets[batch_idx[order]]
+        )
+        _, c, h, w = feat.shape
         packed = feat.new_zeros((bsz, k_max, c, h, w))
         packed[batch_idx, pos] = feat
         valid = torch.zeros((bsz, k_max), device=feat.device, dtype=torch.bool)
         valid[batch_idx, pos] = True
-        return packed, valid, pos, counts
+        return packed, valid, pos
 
     def _attend_fp32(
         self, packed: torch.Tensor, valid: torch.Tensor, dtype: torch.dtype
@@ -479,10 +551,10 @@ class _CrossBandPixelAttention(nn.Module):
     ) -> torch.Tensor:
         if batch_idx is None or x.shape[0] <= 1:
             return x
-        if stream_id is not None and int(stream_id.max().item()) >= _TWO_RINGS:
+        if stream_id is not None and int(stream_id.max().item()) >= NUM_CORE_STREAMS:
             msg = "Cross-band attention requires core bands only (stream_id < 2)."
             raise ValueError(msg)
-        packed, valid, pos, _ = self._pack_by_object(self.qkv(self.norm(x)), batch_idx)
+        packed, valid, pos = self._pack_by_object(self.qkv(self.norm(x)), batch_idx)
         out_p = self._attend_fp32(packed, valid, x.dtype)
         return cast("torch.Tensor", x + self.ls * self.proj(out_p[batch_idx, pos]))
 
@@ -783,61 +855,32 @@ def _calibrate_arc_family(
     )
 
 
-def _calibrate_arc_bank(psd: Floats, r_mat: Floats) -> tuple[Floats, float, float]:
-    return _calibrate_arc_family(_arc_ridge_kernels(), psd, r_mat)
-
-
-@dataclass(frozen=True)
-class _CurvedArcCache:
-    curved_norm: Floats
-    curved_mean: float
-    curved_std: float
-
-
-@lru_cache(maxsize=512)
-def _cached_curved_bank(rk_bytes: bytes, rk_shape: tuple[int, int]) -> _CurvedArcCache:
-    rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
-    rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
-    psd = _psd_from_autocorr(rk_psd)
-    r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)
-    norm, mean, std = _calibrate_arc_family(_curved_arc_ridge_kernels(), psd, r_mat)
-    return _CurvedArcCache(curved_norm=norm, curved_mean=mean, curved_std=std)
-
-
-@lru_cache(maxsize=512)
-def _cached_curved_fft(
-    rk_bytes: bytes, rk_shape: tuple[int, int], fft_shape: tuple[int, int]
-) -> npt.NDArray[np.complex128]:
-    cb = _cached_curved_bank(rk_bytes, rk_shape)
-    return np.asarray(
-        rfft2(cb.curved_norm[:, ::-1, ::-1], s=fft_shape, axes=(-2, -1)),
-        dtype=np.complex128,
-    )
-
-
 @lru_cache(maxsize=512)
 def _cached_band_filters(
     rk_bytes: bytes, rk_shape: tuple[int, int], fwhm_q: float
 ) -> _BandFilterCache:
     rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
     # Taper only for PSD design. Raw rk gives the true correlated variance.
-    rk_psd = floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw))
-    psd = _psd_from_autocorr(rk_psd)
+    psd = _psd_from_autocorr(floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw)))
     r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)
     pk = _gaussian_psf_kernel(fwhm_q)
     w_pt = _prewhiten_kernel(pk, psd)
     sig_pt = _quad_sigma(w_pt.ravel(), r_mat)
-    arc_norm, arc_mean, arc_std = _calibrate_arc_bank(psd, r_mat)
-    bank_norm = np.concatenate([(w_pt / sig_pt)[None, :, :], arc_norm], axis=0)
+    arc = _calibrate_arc_family(_arc_ridge_kernels(), psd, r_mat)
+    curved = _calibrate_arc_family(_curved_arc_ridge_kernels(), psd, r_mat)
     return _BandFilterCache(
         pk=pk,
         w_pt=w_pt,
         sig_pt=sig_pt,
         border_sig_pt=_border_sigma_table(w_pt, r_mat),
         r_mat=r_mat,
-        bank_norm=bank_norm,
-        arc_mean=arc_mean,
-        arc_std=arc_std,
+        bank_norm=np.concatenate(
+            [(w_pt / sig_pt)[None, :, :], arc[0], curved[0]], axis=0
+        ),
+        arc_mean=arc[1],
+        arc_std=arc[2],
+        curved_mean=curved[1],
+        curved_std=curved[2],
     )
 
 
@@ -845,32 +888,35 @@ def _cached_band_filters(
 def _cached_bank_fft(
     rk_key: tuple[bytes, tuple[int, int], float],
     fft_shape: tuple[int, int],
-) -> npt.NDArray[np.complex128]:
+    *,
+    curved_arcs: bool = False,
+) -> npt.NDArray[np.complex64]:
     filt = _cached_band_filters(*rk_key)
+    bank = filt.bank_norm if curved_arcs else filt.bank_norm[: 1 + ARC_ANGLES]
     return np.asarray(
-        rfft2(filt.bank_norm[:, ::-1, ::-1], s=fft_shape, axes=(-2, -1)),
-        dtype=np.complex128,
+        rfft2(bank[:, ::-1, ::-1].astype(np.float32), s=fft_shape, axes=(-2, -1)),
+        dtype=np.complex64,
     )
 
 
 @lru_cache(maxsize=512)
 def _cached_pk_fft(
     fwhm_q: float, fft_shape: tuple[int, int]
-) -> npt.NDArray[np.complex128]:
-    pk = _gaussian_psf_kernel(fwhm_q)
-    return np.asarray(rfft2(pk[::-1, ::-1], s=fft_shape), dtype=np.complex128)
+) -> npt.NDArray[np.complex64]:
+    pk = _gaussian_psf_kernel(fwhm_q).astype(np.float32)
+    return np.asarray(rfft2(pk[::-1, ::-1], s=fft_shape), dtype=np.complex64)
 
 
 def _correlate_with_fft(
     image: Floats,
-    k_fft: npt.NDArray[np.complex128],
+    k_fft: npt.NDArray[np.complex64],
     *,
     k_size: int,
     fft_shape: tuple[int, int],
 ) -> Floats:
     h, w = image.shape
     half = k_size // 2
-    img_fft = rfft2(image, s=fft_shape)
+    img_fft = rfft2(image.astype(np.float32), s=fft_shape)
     prod = img_fft[None, :, :] * k_fft if k_fft.ndim == NDIM_3D else img_fft * k_fft
     out = irfft2(prod, s=fft_shape, axes=(-2, -1))
     if k_fft.ndim == NDIM_3D:
@@ -1016,6 +1062,37 @@ def _pt_coverage_mask(
     return np.asarray(valid_band & (cov >= MIN_PT_COVERAGE), dtype=bool)
 
 
+@lru_cache(maxsize=64)
+def _cached_box_area(h: int, w: int, size: int) -> Floats:
+    area = _box_sum_sat(np.ones((h, w), dtype=np.float64), size)
+    area.setflags(write=False)
+    return area
+
+
+@lru_cache(maxsize=256)
+def _cached_all_valid_masks(
+    h: int, w: int, fwhm_q: float
+) -> tuple[
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.bool_],
+]:
+    ones_b = np.ones((h, w), dtype=bool)
+    ones_f = np.ones((h, w), dtype=np.float64)
+    pk_size = _gaussian_psf_kernel(fwhm_q).shape[0]
+    pt_ok = _pt_coverage_mask(ones_b, ones_f, fwhm_q=fwhm_q, pk_size=pk_size)
+    box_area = _cached_box_area(h, w, PREWHITEN_KERNEL_SIZE)
+    kw_area = float(PREWHITEN_KERNEL_SIZE * PREWHITEN_KERNEL_SIZE)
+    small = h < PREWHITEN_KERNEL_SIZE or w < PREWHITEN_KERNEL_SIZE
+    border_only = np.asarray(pt_ok & (not small) & (box_area < kw_area - 0.5), bool)
+    hole_mask = np.asarray(pt_ok & small, bool)
+    full_ok = np.asarray(pt_ok & ~border_only & ~hole_mask, bool)
+    for arr in (pt_ok, border_only, hole_mask, full_ok):
+        arr.setflags(write=False)
+    return pt_ok, border_only, hole_mask, full_ok
+
+
 def _apply_pt_variance_mask(
     pt_raw: Floats,
     valid_band: npt.NDArray[np.bool_],
@@ -1024,12 +1101,23 @@ def _apply_pt_variance_mask(
     fwhm_q: float,
 ) -> tuple[Floats, npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
     h, w = pt_raw.shape
+    if bool(valid_band.all()):
+        pt_ok, border_only, hole_mask, full_ok = _cached_all_valid_masks(h, w, fwhm_q)
+        pt_map = _rescale_border_pixels(pt_raw.copy(), border_only, filt)
+        if bool(hole_mask.any()):
+            pt_map = _rescale_hole_pixels(
+                pt_map,
+                np.ones((h, w), dtype=np.float64),
+                hole_mask=hole_mask,
+                filt=filt,
+            )
+        return np.where(pt_ok, pt_map, 0.0), pt_ok, full_ok
     valid_f = valid_band.astype(np.float64)
     pt_ok = _pt_coverage_mask(
         valid_band, valid_f, fwhm_q=fwhm_q, pk_size=filt.pk.shape[0]
     )
     cnt_kw = _box_sum_sat(valid_f, PREWHITEN_KERNEL_SIZE)
-    box_area = _box_sum_sat(np.ones((h, w), dtype=np.float64), PREWHITEN_KERNEL_SIZE)
+    box_area = _cached_box_area(h, w, PREWHITEN_KERNEL_SIZE)
     kw_area = float(PREWHITEN_KERNEL_SIZE * PREWHITEN_KERNEL_SIZE)
     small_stamp = h < PREWHITEN_KERNEL_SIZE or w < PREWHITEN_KERNEL_SIZE
     border_only = (
@@ -1045,32 +1133,36 @@ def _apply_pt_variance_mask(
     return np.where(pt_ok, pt_map, 0.0), pt_ok, full_ok
 
 
-def _merge_curved_arc(
-    arc_pair: tuple[Floats, Floats],
-    z_clean: Floats,
-    *,
+def _arc_maps_from_resp(
+    resp: Floats,
     full_ok: npt.NDArray[np.bool_],
-    rk_key: tuple[bytes, tuple[int, int], float],
-    fft_shape: tuple[int, int],
+    filt: _BandFilterCache,
+    *,
+    curved_arcs: bool,
 ) -> tuple[Floats, Floats]:
-    s_arc, s_arc_iso = arc_pair
-    cb = _cached_curved_bank(rk_key[0], rk_key[1])
-    c_resp = _correlate_with_fft(
-        z_clean,
-        _cached_curved_fft(rk_key[0], rk_key[1], fft_shape),
-        k_size=PREWHITEN_KERNEL_SIZE,
-        fft_shape=fft_shape,
+    s_end = 1 + ARC_ANGLES
+    s_arc = np.where(
+        full_ok, (np.max(resp[1:s_end], axis=0) - filt.arc_mean) / filt.arc_std, 0.0
     )
+    s_arc_iso = np.where(
+        full_ok,
+        np.maximum((np.min(resp[1:s_end], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
+        0.0,
+    )
+    if not curved_arcs:
+        return s_arc, s_arc_iso
+    c_resp = resp[s_end:]
     c_arc = np.where(
-        full_ok, (np.max(c_resp, axis=0) - cb.curved_mean) / cb.curved_std, 0.0
+        full_ok,
+        (np.max(c_resp, axis=0) - filt.curved_mean) / filt.curved_std,
+        0.0,
     )
     c_iso = np.where(
         full_ok,
-        np.maximum((np.min(c_resp, axis=0) - cb.curved_mean) / cb.curved_std, 0.0),
+        np.maximum((np.min(c_resp, axis=0) - filt.curved_mean) / filt.curved_std, 0.0),
         0.0,
     )
-    use_c = c_arc > s_arc
-    return np.where(use_c, c_arc, s_arc), np.maximum(s_arc_iso, c_iso)
+    return np.maximum(s_arc, c_arc), np.maximum(s_arc_iso, c_iso)
 
 
 def _band_whitened_maps(
@@ -1091,30 +1183,15 @@ def _band_whitened_maps(
     z_clean = np.where(valid_band, z_band, 0.0)
     resp = _correlate_with_fft(
         z_clean,
-        _cached_bank_fft(rk_key, fft_shape),
+        _cached_bank_fft(rk_key, fft_shape, curved_arcs=curved_arcs),
         k_size=PREWHITEN_KERNEL_SIZE,
         fft_shape=fft_shape,
     )
     s_pt, _, full_ok = _apply_pt_variance_mask(
         resp[0], valid_band, filt, fwhm_q=rk_key[2]
     )
+    s_arc, s_arc_iso = _arc_maps_from_resp(resp, full_ok, filt, curved_arcs=curved_arcs)
     pad = (PREWHITEN_KERNEL_SIZE - filt.pk.shape[0]) // 2
-    s_arc = np.where(
-        full_ok, (np.max(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0
-    )
-    s_arc_iso = np.where(
-        full_ok,
-        np.maximum((np.min(resp[1:], axis=0) - filt.arc_mean) / filt.arc_std, 0.0),
-        0.0,
-    )
-    if curved_arcs:
-        s_arc, s_arc_iso = _merge_curved_arc(
-            (s_arc, s_arc_iso),
-            z_clean,
-            full_ok=full_ok,
-            rk_key=rk_key,
-            fft_shape=fft_shape,
-        )
     return (
         s_pt,
         s_arc,
@@ -1157,6 +1234,25 @@ def _peak_chromatic_excess(s_pt: Floats, gain: Floats, fwhm_arr: Floats) -> Floa
     )
 
 
+def _masked_peak_chrom(
+    s_pt: Floats, gain: Floats, *, z_res: Floats, ctx: LocalizationContext
+) -> Float32s:
+    fwhm_sup = (
+        np.asarray(ctx.support_fwhm_px, dtype=np.float64)
+        if ctx.support_fwhm_px is not None
+        else np.asarray(ctx.fwhm_px, dtype=np.float64)
+    )
+    psf_ok = _psf_support_mask(z_res, fwhm_px=fwhm_sup)
+    axis = (
+        np.asarray(ctx.lam_um, dtype=np.float64)
+        if ctx.lam_um is not None
+        else np.asarray(ctx.fwhm_px, dtype=np.float64)
+    )
+    return _peak_chromatic_excess(
+        np.where(psf_ok, s_pt, 0.0), np.where(psf_ok, gain, 0.0), axis
+    )
+
+
 def whitened_localization_maps(
     flux: npt.NDArray[np.floating[Any]],
     flux_hat: npt.NDArray[np.floating[Any]],
@@ -1184,14 +1280,12 @@ def whitened_localization_maps(
         )
         # Skip border and hole-adjacent pixels whose clipped PSF would fake a trough.
         gain[b] = np.where(full_ok, unit / sig[b], 0.0)
-    if ctx.lam_um is not None:
-        fwhm_arr = np.asarray(ctx.lam_um, dtype=np.float64)
     return {
         "s_pt": s_pt.astype(np.float32),
         "s_arc": s_arc.astype(np.float32),
         "s_arc_iso": s_arc_iso.astype(np.float32),
         "z_chi2": z_chi2.astype(np.float32),
-        "s_chrom": _peak_chromatic_excess(s_pt, gain, fwhm_arr),
+        "s_chrom": _masked_peak_chrom(s_pt, gain, z_res=z_res, ctx=ctx),
         "z_res": z_res.astype(np.float32),
     }
 
@@ -1203,15 +1297,22 @@ def _ev_deflate(score: float, n_trials: float) -> float:
 
 
 def _psf_support_mask(
-    z_res: Floats, *, frac: float = _CR_SUPPORT_FRAC
+    z_res: Floats,
+    *,
+    frac: float = _CR_SUPPORT_FRAC,
+    fwhm_px: npt.NDArray[np.floating[Any]] | None = None,
 ) -> npt.NDArray[np.bool_]:
     """Reject 1-pixel single-band CR halos lacking same-sign 3x3 PSF support."""
     abs_z = np.abs(z_res)
     peak = maximum_filter(abs_z, size=(1, PATCH_CHI2_SIZE, PATCH_CHI2_SIZE))
-    thr = np.maximum(frac * peak, _CR_Z_THRESH)
+    frac_b: float | Floats = frac
+    if fwhm_px is not None:
+        fw = np.minimum(np.atleast_1d(np.asarray(fwhm_px, dtype=np.float64)), 1.0)
+        frac_b = np.clip(frac * fw * fw, 0.055, frac)[:, None, None]
+    thr = np.maximum(frac_b * peak, _CR_Z_THRESH)
     # Require a same-sign 3x3 neighbor so sharp F070W/F090W PSFs pass while
     # random 7x7 noise cannot rescue a 1-pixel cosmic ray. Also exempt pixels
-    # independently exceeding _CR_Z_THRESH in >= 2 bands (40 mas SW stars).
+    # independently exceeding Bonferroni coinc_z in >= 2 bands.
     pos_s = np.stack([
         _box_sum_sat((z_res[b] >= thr[b]).astype(np.float64), _CR_SUPPORT_SIZE)
         for b in range(z_res.shape[0])
@@ -1223,17 +1324,18 @@ def _psf_support_mask(
     supp = np.where(z_res >= 0.0, pos_s, neg_s)
     # Require same-sign >= 2-band coincidence so a 1-pixel CR whose cross-arm
     # context produces an opposite-sign echo in another arm never self-exempts.
+    coinc_z = max(_CR_PEAK_Z_THRESH, float(-ndtri(0.005 / max(z_res.shape[0] - 1, 1))))
     same_sign_multi = (
         (z_res >= 0.0)
-        & (np.sum(z_res > _CR_Z_THRESH, axis=0)[None, :, :] >= _TWO_RINGS)
+        & (np.sum(z_res > coinc_z, axis=0)[None, :, :] >= _MIN_COINC_BANDS)
     ) | (
         (z_res < 0.0)
-        & (np.sum(z_res < -_CR_Z_THRESH, axis=0)[None, :, :] >= _TWO_RINGS)
+        & (np.sum(z_res < -coinc_z, axis=0)[None, :, :] >= _MIN_COINC_BANDS)
     )
     cr_peak = (
-        (abs_z > _CR_Z_THRESH)
+        (abs_z > _CR_PEAK_Z_THRESH)
         & (abs_z == peak)
-        & (supp < _TWO_RINGS)
+        & (supp < _MIN_COINC_BANDS)
         & ~same_sign_multi
     )
     cr_halo = (
@@ -1243,6 +1345,16 @@ def _psf_support_mask(
         > 0
     )
     return np.asarray(~cr_halo, dtype=bool)
+
+
+def psf_support_mask(
+    z_res: Floats,
+    *,
+    frac: float = _CR_SUPPORT_FRAC,
+    fwhm_px: npt.NDArray[np.floating[Any]] | None = None,
+) -> npt.NDArray[np.bool_]:
+    """Return boolean mask of pixels passing 3x3 PSF support (CR-clean)."""
+    return _psf_support_mask(z_res, frac=frac, fwhm_px=fwhm_px)
 
 
 def _satterthwaite_m_eff(s_pt: Floats, mask_2d: npt.NDArray[np.bool_]) -> float:
@@ -1267,18 +1379,25 @@ def _xband_coinc_score(
     s_pt: Floats, near_mask: npt.NDArray[np.bool_], m_eff: float
 ) -> float:
     k = s_pt.shape[0]
-    if k < _TWO_RINGS:
+    if k < _MIN_COINC_BANDS:
         return 0.0
     # Drop the strongest band at each pixel (1-band CRs -> 0) and require same-sign
     # coincidence so opposite-sign noise cannot double the false-positive rate.
     near = s_pt[:, near_mask]
+    if near.shape[1] == 0:
+        return 0.0
     coinc = np.maximum(
         np.sort(np.maximum(near, 0.0), axis=0)[-2],
         np.sort(np.maximum(-near, 0.0), axis=0)[-2],
     )
+    n_act = int(np.sum(np.std(near, axis=1) > _SATTERTHWAITE_MIN_STD))
+    if n_act < _MIN_COINC_BANDS:
+        return 0.0
     # Convert the 2nd-strongest band into an equivalent 1-band bivariate Gaussian
     # sigma without 1/(k-1) sparsity collapse as v7 scales to 24 bands.
-    rho_eff = min(max((float(k) / max(m_eff, 1.0) - 1.0) / max(k - 1, 1), 0.0), 1.0)
+    rho_eff = math.sqrt(
+        min(max((float(n_act) / max(m_eff, 1.0) - 1.0) / max(n_act - 1, 1), 0.0), 1.0)
+    )
     raw = float(np.max(coinc)) * math.sqrt(2.0 / (1.0 + rho_eff))
     n_pairs = max(m_eff * (m_eff - 1.0) / 2.0, 1.0)
     return _ev_deflate(raw, n_pairs)
@@ -1303,7 +1422,8 @@ def _cr_proof_arc_and_chi2(
         0.0,
     )
     arc_clean = np.where(
-        psf_ok | (np.sum(arc_gated > _CR_Z_THRESH, axis=0) >= _TWO_RINGS)[None, :, :],
+        psf_ok
+        | (np.sum(arc_gated > _CR_Z_THRESH, axis=0) >= _MIN_COINC_BANDS)[None, :, :],
         arc_gated,
         0.0,
     )
@@ -1315,7 +1435,7 @@ def _cr_proof_arc_and_chi2(
     ])
     chi2_ok = psf_ok & (
         (chi2_pix >= _CR_MIN_CHI2_PIX)
-        | (np.sum(z_chi2_psf > _CR_Z_THRESH, axis=0) >= _TWO_RINGS)[None, :, :]
+        | (np.sum(z_chi2_psf > _CR_Z_THRESH, axis=0) >= _MIN_COINC_BANDS)[None, :, :]
     )
     return (
         _ev_deflate(
@@ -1337,27 +1457,33 @@ def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundl
     arc_pt_mask_size: int = 21,
     has_core: bool = True,
     beam_chrom: float = 0.0,
+    fwhm_px: npt.NDArray[np.floating[Any]] | None = None,
 ) -> Float32s:
     """Compute the 5-D CR-proof E3C summary vector matching `E3C_COLS`."""
     s_pt = np.asarray(maps["s_pt"], dtype=np.float64)
     k = s_pt.shape[0]
     if k == 0:
         return np.zeros(E3C_NUM_COLS, dtype=np.float32)
-    psf_ok = _psf_support_mask(np.asarray(maps["z_res"], dtype=np.float64))
-    m_eff = _satterthwaite_m_eff(s_pt, near_mask)
-    s_pt_xband = _xband_coinc_score(s_pt, near_mask, m_eff)
-    s_pt_intra = _ev_deflate(
-        float(np.max(np.where(psf_ok, np.abs(s_pt), 0.0)[:, near_mask])), float(k)
+    psf_ok = _psf_support_mask(
+        np.asarray(maps["z_res"], dtype=np.float64), fwhm_px=fwhm_px
     )
+    s_pt_clean = np.where(psf_ok, s_pt, 0.0)
+    m_eff = _satterthwaite_m_eff(s_pt_clean, near_mask)
+    s_pt_xband = _xband_coinc_score(s_pt_clean, near_mask, m_eff)
+    s_pt_intra = _ev_deflate(float(np.max(np.abs(s_pt_clean)[:, near_mask])), float(k))
     s_arc_best, z_chi2_best = _cr_proof_arc_and_chi2(
         maps,
         psf_ok,
         near_mask=near_mask,
         arc_opts=(arc_iso_ratio, arc_pt_mask_size, has_core),
     )
-    s_chrom = np.asarray(maps["s_chrom"], dtype=np.float64)
-    chrom_ok = np.all(psf_ok, axis=0) & near_mask & chrom_inner_mask
-    off_chrom = float(np.max(np.where(chrom_ok, np.abs(s_chrom), 0.0)))
+    chrom_ok = (
+        np.take_along_axis(psf_ok, np.argmax(np.abs(s_pt), axis=0)[None], axis=0)[0]
+        & (np.sum(psf_ok, axis=0) >= min(k, MIN_CHROM_BANDS))
+        & near_mask
+        & chrom_inner_mask
+    )
+    off_chrom = float(np.max(np.where(chrom_ok, np.abs(maps["s_chrom"]), 0.0)))
     return np.array(
         [s_pt_xband, s_pt_intra, s_arc_best, z_chi2_best, max(off_chrom, beam_chrom)],
         dtype=np.float32,

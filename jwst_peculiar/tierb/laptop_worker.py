@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 import gc
 import hashlib
@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import TYPE_CHECKING, Any, cast
 import zipfile
 import zlib
@@ -45,7 +46,7 @@ from jwst_peculiar.tierb.deploy_laptop import (
     WDDM_VRAM_FRACTION,
     configure_wddm_runtime,
 )
-from jwst_peculiar.tierb.harmonize import CANONICAL_F0
+from jwst_peculiar.tierb.harmonize import CANONICAL_F0, radius_grid
 from jwst_peculiar.tierb.manifold import (
     PhysicalArtifactVeto,
     artifact_gated_disagreement,
@@ -57,9 +58,10 @@ from jwst_peculiar.tierb.residuals import (
     E3C_NUM_COLS,
     RESIDUAL_PRESETS,
     HeteroscedasticResidualUNet,
-    asinh_aleatoric_variance,
     build_cross_arm_context,
     make_guarded_checkerboard_masks,
+    prepare_unet_inputs,
+    unet_aleatoric_variance,
 )
 from jwst_peculiar.tierb.spectral import SED_CLASS_KEYS
 from jwst_peculiar.triage import (
@@ -87,16 +89,10 @@ MAX_INFER_BANDS = 96  # Caps 18-band MINERVA U-Net pass <= 3.2 GiB VRAM on lapto
 DEFAULT_E3C_WORKERS = 4
 MU_CLAMP = 25.0
 V7_QUEUE_TOTAL = 300
-V7_VETO_OOD_CAP = 0.50
 SED_Q_MIN_LNB = 2.0
 SED_Q_MIN_ROWS = 10
 STEP_BACKBONE, STEP_RESIDUALS, STEP_TRIAGE = PASS_NAMES
-_SEED_SCORE_KEYS = (
-    "components",
-    "rho_art",
-    "quarantine",
-    "veto_proba",
-    "has_hst",
+_V7_SCALAR_KEYS = (
     "sed_lnb",
     "miri_tension",
     "lobo_ood",
@@ -104,6 +100,14 @@ _SEED_SCORE_KEYS = (
     "phot_ood",
     "u_cohort_dist",
     "compact_ratio",
+)
+_SEED_SCORE_KEYS = (
+    "components",
+    "rho_art",
+    "quarantine",
+    "veto_proba",
+    "has_hst",
+    *_V7_SCALAR_KEYS,
 )
 
 
@@ -128,28 +132,32 @@ def _is_v7_spec(spec: dict[str, Any]) -> bool:
     if bool(spec.get("engine4_v7", False)) or bool(spec.get("e3c_v7", False)):
         return True
     unet_p = str(spec.get("unet_preset", "het_35m"))
-    return unet_p in RESIDUAL_PRESETS and RESIDUAL_PRESETS[unet_p].in_ch >= 5  # noqa: PLR2004 v7 U-Net.
+    return unet_p in RESIDUAL_PRESETS and RESIDUAL_PRESETS[unet_p].is_v7
 
 
-def _load_matching_paired_heads(
-    spec: dict[str, Any], *, bb_sha: str, dev: torch.device
-) -> tuple[tuple[Any, ...], str]:
-    raw = list(spec.get("paired_heads", []))
-    if spec.get("paired_head") and spec["paired_head"] not in raw:
-        raw.append(spec["paired_head"])
-    heads: list[Any] = []
+def _spec_paired_head_paths(spec: dict[str, Any]) -> list[str]:
+    paths = [str(p) for p in spec.get("paired_heads", [])]
+    single = spec.get("paired_head")
+    if single and str(single) not in paths:
+        paths.append(str(single))
+    return paths
+
+
+def _matching_paired_head_paths(
+    spec: dict[str, Any], *, bb_sha: str
+) -> tuple[list[Path], str]:
+    matched: list[Path] = []
     shas: list[str] = []
-    for p_str in raw:
+    for p_str in _spec_paired_head_paths(spec):
         p = Path(p_str)
         meta_sha = str(read_safetensors_metadata(p).get("backbone_sha256", ""))
         if not meta_sha or meta_sha != bb_sha:
             continue
-        heads.append(load_paired_head(p, expected_backbone_sha256=bb_sha).to(dev))
+        matched.append(p)
         shas.append(file_sha256(p))
-    if not heads:
-        return (), ""
-    digest = hashlib.sha256("|".join(shas).encode()).hexdigest()[:16]
-    return tuple(heads), digest
+    if not matched:
+        return [], ""
+    return matched, hashlib.sha256("|".join(shas).encode()).hexdigest()[:16]
 
 
 def _archives(
@@ -157,10 +165,25 @@ def _archives(
 ) -> tuple[e34.ExtractedArchive, e34.ExtractedArchive]:
     bb_path = Path(ctx.spec["backbones"][seed])
     bb_sha = file_sha256(bb_path)
-    model, _ = e34._load_backbone_and_readout(
-        _spec_presets(ctx.spec)[seed], bb_path, e2_ckpt=None, dev=ctx.dev
-    )
-    p_heads, ph_sha = _load_matching_paired_heads(ctx.spec, bb_sha=bb_sha, dev=ctx.dev)
+    preset = _spec_presets(ctx.spec)[seed]
+    matched_ph, ph_sha = _matching_paired_head_paths(ctx.spec, bb_sha=bb_sha)
+    loaded: dict[str, Any] = {}
+
+    def _lazy_models() -> tuple[Any, tuple[Any, ...]]:
+        if "model" not in loaded:
+            bb, _ = e34._load_backbone_and_readout(
+                preset, bb_path, e2_ckpt=None, dev=ctx.dev
+            )
+            heads = tuple(
+                load_paired_head(p, expected_backbone_sha256=bb_sha).to(ctx.dev)
+                for p in matched_ph
+            )
+            if len({h.cfg.num_outputs for h in heads}) > 1:
+                msg = "Matching paired_heads must share identical num_outputs."
+                raise ValueError(msg)
+            loaded["model"] = (bb, heads)
+        return cast("tuple[Any, tuple[Any, ...]]", loaded["model"])
+
     common: dict[str, Any] = {
         "work_dir": ctx.work,
         "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
@@ -169,82 +192,38 @@ def _archives(
             Path(ctx.spec["phys_cache_dir"]) if ctx.spec.get("phys_cache_dir") else None
         ),
         "backbone_sha256": bb_sha,
-        "paired_heads": p_heads,
         "paired_head_sha256": ph_sha,
+        "embed_dim": BACKBONE_PRESETS[preset].embed_dim,
+        "num_band_tokens": BACKBONE_PRESETS[preset].num_band_tokens,
+        "model_loader": _lazy_models,
     }
     ref_manifest = Path(ctx.spec.get("holdout_null_ref") or ctx.spec["ref"])
+    ref_cache = Path(r) if (r := ctx.spec.get("ref_cache_dir")) else None
     ref = e34.extract_archive_features(
         ref_manifest,
-        model,
         None,
-        opts=e34.ExtractOptions(max_objects=int(ctx.spec.get("max_ref", 0)), **common),
+        None,
+        opts=e34.ExtractOptions(
+            max_objects=int(ctx.spec.get("max_ref", 0)), cache_dir=ref_cache, **common
+        ),
     )
     blind = e34.extract_archive_features(
         Path(ctx.spec["blind"]),
-        model,
+        None,
         None,
         opts=e34.ExtractOptions(max_objects=0, **common),
     )
     return ref, blind
 
 
-def _prepare_unet_phase_input(  # noqa: PLR0913 Phase input with optional hoisted cross-arm context.
-    x4: torch.Tensor,
-    meta: torch.Tensor,
-    *,
-    ctx_mask: torch.Tensor,
-    net: HeteroscedasticResidualUNet,
-    raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
-    cached_ctx: tuple[torch.Tensor, torch.Tensor] | None = None,
-    cross_arm_mode: str = "unmasked",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    c_m = (~ctx_mask).to(dtype=x4.dtype)
-    vis = x4 * c_m
-    if net.cfg.in_ch >= 5 and raw is not None:  # noqa: PLR2004 v7 validity channel.
-        flux, wht, b_idx, s_id = raw
-        valid = ((wht > 0.0) & torch.isfinite(flux)).to(dtype=x4.dtype).unsqueeze(1)
-        vis = torch.cat([vis, valid * c_m], dim=1)
-        if net.cfg.mode == "ctx_stem":
-            if cross_arm_mode == "blind":
-                cross = torch.zeros(
-                    (len(flux), 3, *flux.shape[1:]), device=vis.device, dtype=vis.dtype
-                )
-                has_c = torch.zeros(
-                    (len(flux), 2), device=meta.device, dtype=meta.dtype
-                )
-            else:
-                if cached_ctx is None:
-                    cross, has_c = build_cross_arm_context(
-                        flux,
-                        wht,
-                        m_opt=meta,
-                        batch_idx=b_idx,
-                        stream_id=s_id,
-                        max_shift_px=0.0,
-                    )
-                else:
-                    cross, has_c = cached_ctx
-                cross = cross.to(dtype=vis.dtype)
-                has_c = has_c.to(dtype=meta.dtype)
-            vis = torch.cat([vis, cross], dim=1)
-            meta = torch.cat([meta, has_c], dim=1)
-        elif net.cfg.mode == "xband_cbpa":
-            zeros = torch.zeros((len(flux), 2), device=meta.device, dtype=meta.dtype)
-            meta = torch.cat([meta, zeros], dim=1)
-    if x4.device.type == "cuda":
-        vis = vis.contiguous(memory_format=torch.channels_last)
-    return vis, meta
-
-
 @torch.no_grad()
-def _unet_moments(  # noqa: PLR0913 Explicit U-Net ensemble inference inputs.
+def _unet_moments(
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     *,
     x4: torch.Tensor,
     meta: torch.Tensor,
     raw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    cross_arm_mode: str = "unmasked",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Models-outer / phases-inner keeps peak activation VRAM minimal on laptops.
     mu = torch.zeros(
@@ -255,10 +234,8 @@ def _unet_moments(  # noqa: PLR0913 Explicit U-Net ensemble inference inputs.
     s_id = None if raw is None else raw[3]
     # Hoist cross-arm context once per chunk instead of recomputing 3 models x 4 phases.
     cached_ctx: tuple[torch.Tensor, torch.Tensor] | None = None
-    if (
-        raw is not None
-        and cross_arm_mode != "blind"
-        and any(net.cfg.mode == "ctx_stem" and net.cfg.in_ch >= 5 for net in nets)  # noqa: PLR2004 v7 ctx_stem.
+    if raw is not None and any(
+        net.cfg.mode == "ctx_stem" and net.cfg.is_v7 for net in nets
     ):
         cached_ctx = build_cross_arm_context(
             raw[0],
@@ -271,14 +248,12 @@ def _unet_moments(  # noqa: PLR0913 Explicit U-Net ensemble inference inputs.
     for m, net in enumerate(nets):
         is_cbpa = net.cfg.mode == "xband_cbpa"
         for score, ctx in zip(*masks, strict=True):
-            x_in, m_in = _prepare_unet_phase_input(
-                x4,
-                meta,
-                ctx_mask=ctx,
-                net=net,
+            x_in, m_in = prepare_unet_inputs(
+                (x4, meta),
+                ctx,
+                net.cfg,
                 raw=raw,
-                cached_ctx=cached_ctx,
-                cross_arm_mode=cross_arm_mode,
+                ctx_opts=(cached_ctx, 0.0),
             )
             with bf16_autocast(x4.device):
                 a, s = net(
@@ -293,14 +268,12 @@ def _unet_moments(  # noqa: PLR0913 Explicit U-Net ensemble inference inputs.
 
 
 @torch.no_grad()
-def _unet_host(  # noqa: PLR0913 Explicit U-Net host reconstruction options.
+def _unet_host(
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
     tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     *,
     batch_stream: tuple[torch.Tensor, torch.Tensor] | None = None,
-    cross_arm_mode: str = "unmasked",
-    decouple_epistemic: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     flux, wht, meta = tensors
     mu, lv = _unet_moments(
@@ -309,13 +282,14 @@ def _unet_host(  # noqa: PLR0913 Explicit U-Net host reconstruction options.
         x4=derive_four_channel_inputs(flux, wht),
         meta=meta,
         raw=None if batch_stream is None else (flux, wht, *batch_stream),
-        cross_arm_mode=cross_arm_mode,
     )
     f0_sq = CANONICAL_F0**2
     mu_mean = mu.mean(dim=0)
     var_a = (
-        asinh_aleatoric_variance(flux, wht, mu_hat=mu_mean, blend_weight=1.0)
-        if nets and nets[0].cfg.in_ch >= 5  # noqa: PLR2004 v7 exact variance parity.
+        unet_aleatoric_variance(
+            flux, wht, cfg=nets[0].cfg, mu_hat=mu_mean, blend_weight=1.0
+        )
+        if nets
         else 1.0 / (wht.clamp(min=1e-6) * (f0_sq + flux.square()))
     )
     v_m = lv.exp()
@@ -324,11 +298,7 @@ def _unet_host(  # noqa: PLR0913 Explicit U-Net host reconstruction options.
     host = CANONICAL_F0 * torch.sinh(mu_mean.clamp(-MU_CLAMP, MU_CLAMP))
     # Keep aleatoric host variance v_m intact while keeping inter-seed epistemic
     # disagreement strictly in MI so OOD anomalies do not self-suppress z_res.
-    return (
-        host,
-        (f0_sq + host.square()) * (v_m.mean(dim=0) if decouple_epistemic else epi),
-        mi,
-    )
+    return host, (f0_sq + host.square()) * v_m.mean(dim=0), mi
 
 
 def _score_e3c_cpu_batch(
@@ -338,16 +308,16 @@ def _score_e3c_cpu_batch(
     *,
     e3c_v7: bool,
 ) -> tuple[list[list[float]], list[float]]:
-    scorer = e34._quick_e3c_v7_scores if e3c_v7 else e34._quick_e3c_max_scores
     e3c_out: list[list[float]] = []
     mi_out: list[float] = []
     for s, rk_pair, h, v, u in zip(samples, kernels, *parts, strict=True):
         e3c_out.append(
-            scorer(
+            e34._quick_e3c_max_scores(
                 s,
                 rk_pair[0] if isinstance(rk_pair, tuple) else rk_pair,
                 host=(h.numpy(), v.numpy()),
                 sky_alpha=rk_pair[1] if isinstance(rk_pair, tuple) else None,
+                e3c_v7=e3c_v7,
             ).tolist()
         )
         mi_out.append(max((float(val) for val in u.tolist()), default=0.0))
@@ -361,7 +331,7 @@ def _unet_chunk_gpu(  # noqa: PLR0913 Explicit U-Net chunk execution arguments.
     *,
     dev: torch.device,
     e3c_v7: bool,
-    cross_arm_mode: str = "unmasked",
+    near_grid: torch.Tensor | None = None,
 ) -> list[tuple[torch.Tensor, ...]] | None:
     max_b = E3C_MAX_BANDS_V7 if e3c_v7 else e34.E3C_MAX_BANDS
     sel = [torch.from_numpy(e34._rank_core_bands(s, max_bands=max_b)) for s in samples]
@@ -383,28 +353,15 @@ def _unet_chunk_gpu(  # noqa: PLR0913 Explicit U-Net chunk execution arguments.
         masks,
         (tensors[0], tensors[1], tensors[2]),
         batch_stream=(b_idx, s_id),
-        cross_arm_mode=cross_arm_mode,
     )
-    near = torch.from_numpy(
-        e34._radius_grid(e34.STAMP_PX) <= e34.E3C_TARGET_RADIUS_PX
-    ).to(dev) & (tensors[1] > 0.0)
+    base_near = (
+        torch.from_numpy(radius_grid(e34.STAMP_PX) <= e34.E3C_TARGET_RADIUS_PX).to(dev)
+        if near_grid is None
+        else near_grid
+    )
+    near = base_near & (tensors[1] > 0.0)
     mi_band = (mi * near).sum((1, 2)) / near.sum((1, 2)).clamp(min=1)
     return [torch.split(t.cpu(), sizes) for t in (host, var, mi_band)]
-
-
-def _unet_rows(  # pyright: ignore[reportUnusedFunction]
-    nets: list[HeteroscedasticResidualUNet],
-    masks: tuple[torch.Tensor, torch.Tensor],
-    samples: list[Sample],
-    *,
-    kernels: list[Floats],
-    dev: torch.device,
-) -> list[list[float]]:
-    parts = _unet_chunk_gpu(nets, masks, samples, dev=dev, e3c_v7=False)
-    if parts is None:
-        return [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in samples]
-    e3c_list, mi_list = _score_e3c_cpu_batch(samples, kernels, parts, e3c_v7=False)
-    return [[*e3c, mi_v] for e3c, mi_v in zip(e3c_list, mi_list, strict=True)]
 
 
 def _cast_selective_bf16(net: HeteroscedasticResidualUNet) -> None:
@@ -420,15 +377,16 @@ def _load_unets(
     paths: list[str], dev: torch.device, *, preset: str = "het_35m"
 ) -> list[HeteroscedasticResidualUNet]:
     nets: list[HeteroscedasticResidualUNet] = []
-    use_bf16 = dev.type == "cuda" and RESIDUAL_PRESETS[preset].in_ch >= 5  # noqa: PLR2004 v7 selective BF16.
+    cfg = RESIDUAL_PRESETS[preset]
+    use_bf16 = dev.type == "cuda" and cfg.is_v7
     for path in paths:
-        net = HeteroscedasticResidualUNet(RESIDUAL_PRESETS[preset])
+        net = HeteroscedasticResidualUNet(cfg)
         net.load_state_dict(load_file(str(path), device="cpu"), strict=True)
+        if use_bf16:
+            _cast_selective_bf16(net)
         net = net.to(dev)
         if dev.type == "cuda":
             net = net.to(memory_format=torch.channels_last)
-        if use_bf16:
-            _cast_selective_bf16(net)
         nets.append(net.eval())
     return nets
 
@@ -515,6 +473,65 @@ def _save_unet_shard(
         np.savez(fh, ids=np.array(ids, dtype=np.str_), rows=rows_arr)
 
 
+def _submit_e3c_bounded(
+    pool: ThreadPoolExecutor,
+    sem: threading.BoundedSemaphore,
+    args: tuple[
+        list[Sample],
+        Sequence[Floats | tuple[Floats, Floats]],
+        list[tuple[torch.Tensor, ...]],
+    ],
+    *,
+    e3c_v7: bool,
+) -> Future[tuple[list[list[float]], list[float]]]:
+    sem.acquire()
+
+    def _run() -> tuple[list[list[float]], list[float]]:
+        try:
+            return _score_e3c_cpu_batch(args[0], args[1], args[2], e3c_v7=e3c_v7)
+        finally:
+            sem.release()
+
+    try:
+        return pool.submit(_run)
+    except BaseException:
+        sem.release()
+        raise
+
+
+def _score_unet_chunks(
+    samples: list[Sample],
+    kern: list[Floats | tuple[Floats, Floats]],
+    *,
+    nets: list[HeteroscedasticResidualUNet],
+    masks: tuple[torch.Tensor, torch.Tensor],
+    opts: tuple[
+        bool, ThreadPoolExecutor, threading.BoundedSemaphore, torch.Tensor | None
+    ],
+) -> tuple[Float32s, Float32s]:
+    e3c_v7, pool, sem, near_grid = opts
+    dim = E3C_NUM_COLS if e3c_v7 else 4
+    pending: list[Future[tuple[list[list[float]], list[float]]] | tuple[int, int]] = []
+    for cut in _band_budget_chunks(samples, e3c_v7=e3c_v7):
+        sub_s = samples[cut]
+        parts = _unet_chunk_gpu(
+            nets,
+            masks,
+            sub_s,
+            dev=masks[0].device,
+            e3c_v7=e3c_v7,
+            near_grid=near_grid,
+        )
+        pending.append(
+            (len(sub_s), dim)
+            if parts is None
+            else _submit_e3c_bounded(
+                pool, sem, (sub_s, kern[cut], parts), e3c_v7=e3c_v7
+            )
+        )
+    return _collect_unet_futures(pending, dim=dim)
+
+
 def _run_unet_shard(  # noqa: PLR0913 Explicit shard runtime inputs.
     tar: Path,
     dst: Path,
@@ -524,48 +541,45 @@ def _run_unet_shard(  # noqa: PLR0913 Explicit shard runtime inputs.
     rk: Mapping[str, Floats | tuple[Floats, Floats]],
     e3c_v7: bool = False,
     e3c_workers: int = DEFAULT_E3C_WORKERS,
-    cross_arm_mode: str = "unmasked",
+    pool: ThreadPoolExecutor | None = None,
+    sem: threading.BoundedSemaphore | None = None,
+    near_grid: torch.Tensor | None = None,
 ) -> None:
     records = e34._read_tar_records(tar)
     ids = [r[0] for r in records]
-    samples = [r[3] for r in records]
-    kern = [_field_kernel(rk, sid) for sid in ids]
-    dim = E3C_NUM_COLS if e3c_v7 else 4
-    pending: list[Future[tuple[list[list[float]], list[float]]] | tuple[int, int]] = []
-    with ThreadPoolExecutor(
-        max_workers=max(1, min(e3c_workers, os.cpu_count() or 1))
-    ) as pool:
-        for cut in _band_budget_chunks(samples, e3c_v7=e3c_v7):
-            sub_s, sub_k = samples[cut], kern[cut]
-            parts = _unet_chunk_gpu(
-                nets,
-                masks,
-                sub_s,
-                dev=masks[0].device,
-                e3c_v7=e3c_v7,
-                cross_arm_mode=cross_arm_mode,
-            )
-            pending.append(
-                (len(sub_s), dim)
-                if parts is None
-                else pool.submit(
-                    _score_e3c_cpu_batch, sub_s, sub_k, parts, e3c_v7=e3c_v7
-                )
-            )
-    e3c_arr, mi_arr = _collect_unet_futures(pending, dim=dim)
+    n_w = max(1, min(e3c_workers, os.cpu_count() or 1))
+    active_sem = threading.BoundedSemaphore(n_w * 2) if sem is None else sem
+    with ExitStack() as stack:
+        active_pool = (
+            stack.enter_context(ThreadPoolExecutor(max_workers=n_w))
+            if pool is None
+            else pool
+        )
+        e3c_arr, mi_arr = _score_unet_chunks(
+            [r[3] for r in records],
+            [_field_kernel(rk, sid) for sid in ids],
+            nets=nets,
+            masks=masks,
+            opts=(e3c_v7, active_pool, active_sem, near_grid),
+        )
     _save_unet_shard(dst, ids, e3c_arr, mi_arr=mi_arr, e3c_v7=e3c_v7)
 
 
 def _unet_pass(ctx: _RunCtx) -> None:
     e3c_v7 = _is_v7_spec(ctx.spec)
-    grid_off = int(ctx.spec.get("grid_offset_px", 0))
     nets = _load_unets(
         list(ctx.spec["unets"]),
         ctx.dev,
         preset=str(ctx.spec.get("unet_preset", "het_35m")),
     )
-    raw = make_guarded_checkerboard_masks(offset_y=grid_off, offset_x=grid_off)
+    raw = make_guarded_checkerboard_masks(
+        offset_y=int(ctx.spec.get("grid_offset_px", 0)),
+        offset_x=int(ctx.spec.get("grid_offset_px", 0)),
+    )
     masks = (torch.from_numpy(raw[0]).to(ctx.dev), torch.from_numpy(raw[1]).to(ctx.dev))
+    near_grid = torch.from_numpy(
+        radius_grid(e34.STAMP_PX) <= e34.E3C_TARGET_RADIUS_PX
+    ).to(ctx.dev)
     blind_path = Path(ctx.spec["blind"])
     urls: list[str] = list(json.loads(blind_path.read_bytes())["train"])
     rk = e34._measure_manifest_autocorr(
@@ -575,8 +589,21 @@ def _unet_pass(ctx: _RunCtx) -> None:
         shard_digests=e34._read_shard_digests(blind_path),
     )
     ctx.out.mkdir(parents=True, exist_ok=True)
-    jobs = [(ctx.out / f"{i:05d}.npz", u) for i, u in enumerate(urls)]
-    jobs = [(dst, u) for dst, u in jobs if not dst.exists()]
+    jobs = [
+        (dst, u)
+        for i, u in enumerate(urls)
+        if not (dst := ctx.out / f"{i:05d}.npz").exists()
+    ]
+    if not jobs:
+        return
+    n_w = max(
+        1,
+        min(
+            int(ctx.spec.get("e3c_workers", DEFAULT_E3C_WORKERS)),
+            os.cpu_count() or 1,
+        ),
+    )
+    sem = threading.BoundedSemaphore(n_w * 2)
     stream = cast(
         "Generator[Path, None, None]",
         stream_shards_fifo(
@@ -585,7 +612,7 @@ def _unet_pass(ctx: _RunCtx) -> None:
             max_slots=2,
         ),
     )
-    with closing(stream):
+    with ThreadPoolExecutor(max_workers=n_w) as pool, closing(stream):
         for (dst, _), tar in zip(jobs, stream, strict=True):
             _run_unet_shard(
                 tar,
@@ -594,7 +621,10 @@ def _unet_pass(ctx: _RunCtx) -> None:
                 masks=masks,
                 rk=rk,
                 e3c_v7=e3c_v7,
-                e3c_workers=int(ctx.spec.get("e3c_workers", DEFAULT_E3C_WORKERS)),
+                e3c_workers=n_w,
+                pool=pool,
+                sem=sem,
+                near_grid=near_grid,
             )
 
 
@@ -616,7 +646,6 @@ def ensemble(  # noqa: PLR0913 Explicit ensemble arrays and v7 gating flags.
     fids: Ints,
     strata: Ints,
     v7: bool = False,
-    veto_proba: AnyFloats | None = None,
     quarantine: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[Floats, Floats, Floats]:
     """Fuse (M, K, N) components into the consensus score, seed OOD, and z."""
@@ -644,16 +673,8 @@ def ensemble(  # noqa: PLR0913 Explicit ensemble arrays and v7 gating flags.
     if v7 and quarantine is not None:
         ood_out = np.where(np.asarray(quarantine, dtype=np.bool_), 0.0, ood)
     else:
-        use_veto = v7 and veto_proba is not None
-        gate_arr = (
-            np.asarray(veto_proba, dtype=np.float64).max(axis=0)
-            if use_veto
-            else rho_raw.max(axis=0)
-        )
         ood_out = artifact_gated_disagreement(
-            ood,
-            gate_arr,
-            rho_cap=V7_VETO_OOD_CAP if use_veto else e34.SPIKE_FLAG_MIN,
+            ood, rho_raw.max(axis=0), rho_cap=e34.SPIKE_FLAG_MIN
         )
     return combined, ood_out, z
 
@@ -682,13 +703,6 @@ def _load_unet_named_shards(out: Path, n: int) -> tuple[list[str], Float32s, Flo
         msg = f"The manifest holds {len(ids)} objects, not {n}."
         raise ValueError(msg)
     return ids, np.concatenate(e3c_parts, axis=0), np.concatenate(mi_parts, axis=0)
-
-
-def _load_unet_shards(  # pyright: ignore[reportUnusedFunction]
-    out: Path, n: int
-) -> tuple[list[str], npt.NDArray[np.float32]]:
-    ids, e3c_arr, mi_arr = _load_unet_named_shards(out, n)
-    return ids, np.column_stack([e3c_arr, mi_arr]).astype(np.float32)
 
 
 def _load_seed_score_dict(npz_path: Path) -> dict[str, np.ndarray[Any, Any]]:
@@ -727,36 +741,54 @@ def _opt_file_sha(spec: dict[str, Any], key: str) -> str:
     return file_sha256(Path(raw)) if raw else ""
 
 
-def _build_seed_prov(
-    spec: dict[str, Any], seed: int, *, dropped: int, phys_dropped: int = 0
-) -> dict[str, Any]:
+def _common_provenance(spec: dict[str, Any]) -> dict[str, Any]:
     hst_b = spec.get("hst_sidecar_blind") or spec.get("hst_sidecar")
-    hst_r = spec.get("hst_sidecar_ref")
-    veto_p = spec.get("veto_model")
     return {
         "git_sha": git_sha(),
+        "engine4_v7": _is_v7_spec(spec),
+        "e3c_v7": bool(spec.get("e3c_v7", False)),
+        "unet_preset": str(spec.get("unet_preset", "het_35m")),
+        "grid_offset_px": int(spec.get("grid_offset_px", 0)),
         "tta_views": int(spec.get("tta_views", e34.NUM_D4_VIEWS)),
-        "backbone_sha256": file_sha256(Path(spec["backbones"][seed])),
         "unet_sha256s": [file_sha256(Path(p)) for p in spec["unets"]],
         "ref_manifest_sha256": file_sha256(Path(spec["ref"])),
         "blind_manifest_sha256": file_sha256(Path(spec["blind"])),
         "holdout_null_ref_sha256": _opt_file_sha(spec, "holdout_null_ref"),
         "phys_null_ref_sha256": _opt_file_sha(spec, "phys_null_ref"),
-        "max_phys_ref": int(spec.get("max_phys_ref", 0)),
-        "phys_ref_overlap_dropped": phys_dropped,
-        "hst_sidecar_ref_sha256": file_sha256(Path(hst_r)) if hst_r else "",
+        "max_phys_ref": int(spec.get("max_phys_ref") or 0),
+        "hst_sidecar_ref_sha256": _opt_file_sha(spec, "hst_sidecar_ref"),
         "hst_sidecar_blind_sha256": file_sha256(Path(hst_b)) if hst_b else "",
-        "veto_model_sha256": file_sha256(Path(veto_p)) if veto_p else "",
+        "veto_model_sha256": _opt_file_sha(spec, "veto_model"),
         "band_match_ref": bool(spec.get("band_match_ref", False)),
         "mahal_unit_norm": bool(spec.get("mahal_unit_norm", False)),
         "veto_pi_tail": spec.get("veto_pi_tail"),
         "strict_blind": bool(spec.get("strict_blind", False)),
-        "max_ref": int(spec.get("max_ref", 0)),
+        "max_ref": int(spec.get("max_ref") or 0),
+    }
+
+
+def _build_seed_prov(
+    spec: dict[str, Any],
+    seed: int,
+    *,
+    dropped: int,
+    phys_dropped: int = 0,
+    phys_digest: str = "",
+) -> dict[str, Any]:
+    bb_sha = file_sha256(Path(spec["backbones"][seed]))
+    matched_ph, _ = _matching_paired_head_paths(spec, bb_sha=bb_sha)
+    return {
+        **_common_provenance(spec),
+        "preset": _spec_presets(spec)[seed],
+        "backbone_sha256": bb_sha,
+        "paired_head_sha256s": sorted(file_sha256(p) for p in matched_ph),
+        "phys_ref_overlap_dropped": phys_dropped,
+        "phys_ref_loaded_digest": phys_digest,
         "ref_overlap_dropped": dropped,
     }
 
 
-def _load_phys_null_ref_raw(ctx: _RunCtx) -> e34.ExtractedArchive | None:
+def _phys_ref_shard_paths(ctx: _RunCtx) -> tuple[list[Path], int, Path] | None:
     raw_man = ctx.spec.get("phys_null_ref")
     if not raw_man:
         return None
@@ -783,23 +815,37 @@ def _load_phys_null_ref_raw(ctx: _RunCtx) -> e34.ExtractedArchive | None:
         ac_digest="none",
         shard_digests=digests,
     )
+    return paths, max_phys, phys_man
+
+
+def _load_phys_null_ref_raw(
+    ctx: _RunCtx,
+) -> tuple[e34.ExtractedArchive, str] | None:
+    spec_paths = _phys_ref_shard_paths(ctx)
+    if spec_paths is None:
+        return None
+    paths, max_phys, phys_man = spec_paths
     parts: list[e34.ExtractedArchive] = []
+    loaded_names: list[str] = []
     n_rows = 0
     for p in paths:
         if not p.is_file():
-            continue
+            msg = (
+                f"Missing cached Pass-0 physics shard {p} for phys_null_ref="
+                f"{phys_man} (loaded {n_rows} rows; max_phys_ref={max_phys})."
+            )
+            raise FileNotFoundError(msg)
         part = e34._load_archive(p)
         parts.append(part)
+        loaded_names.append(f"{p.name}:{len(part.sample_ids)}")
         n_rows += len(part.sample_ids)
         if 0 < max_phys <= n_rows:
             break
     if not parts:
-        msg = (
-            f"Found 0 cached Pass-0 physics shards for phys_null_ref={phys_man} "
-            f"in {cache_raw}."
-        )
+        msg = f"Found 0 cached Pass-0 physics shards for phys_null_ref={phys_man}."
         raise FileNotFoundError(msg)
-    return e34._concat_archives(parts, embed_dim=0, limit=max_phys)
+    digest = hashlib.sha256("|".join(loaded_names).encode()).hexdigest()[:16]
+    return e34._concat_archives(parts, embed_dim=0, limit=max_phys), digest
 
 
 def _load_checked_veto(spec: dict[str, Any]) -> PhysicalArtifactVeto | None:
@@ -824,32 +870,41 @@ def _standardize_paired_logit(
 ) -> Float32s | None:
     if blind.paired_logit is None or ref.paired_logit is None:
         return None
-    ref_ph = np.asarray(ref.paired_logit, dtype=np.float64)
-    ref_fin = ref_ph[np.isfinite(ref_ph)]
-    if len(ref_fin) < 8:  # noqa: PLR2004 Need >= 8 val rows for standardisation.
+    r_raw = np.asarray(ref.paired_logit, dtype=np.float64)
+    b_raw = np.asarray(blind.paired_logit, dtype=np.float64)
+    if (
+        r_raw.ndim not in (1, 2)
+        or r_raw.ndim != b_raw.ndim
+        or r_raw.shape[1:] != b_raw.shape[1:]
+    ):
+        msg = f"paired_logit shape mismatch: ref={r_raw.shape}, blind={b_raw.shape}."
+        raise ValueError(msg)
+    r2 = r_raw[:, None] if r_raw.ndim == 1 else r_raw
+    b2 = b_raw[:, None] if b_raw.ndim == 1 else b_raw
+    out = np.full_like(b2, np.nan)
+    mn = e34.MIN_UNIT_NORM
+    for col in range(r2.shape[1]):
+        fin = r2[:, col][np.isfinite(r2[:, col])]
+        if len(fin) < 8:  # noqa: PLR2004 Need >= 8 val rows per column.
+            continue
+        med = float(np.median(fin))
+        mad = 1.4826 * float(np.median(np.abs(fin - med)))
+        scale = mad if mad > mn else max(float(np.std(fin)), mn)
+        out[:, col] = (b2[:, col] - med) / scale
+    if not np.any(np.isfinite(out)):
         return None
-    med = float(np.median(ref_fin))
-    mad = 1.4826 * float(np.median(np.abs(ref_fin - med)))
-    scale = (
-        mad
-        if mad > e34.MIN_UNIT_NORM
-        else max(float(np.std(ref_fin)), e34.MIN_UNIT_NORM)
-    )
-    return ((np.asarray(blind.paired_logit, dtype=np.float64) - med) / scale).astype(
-        np.float32
-    )
+    return (out[:, 0] if r_raw.ndim == 1 else out).astype(np.float32)
 
 
 def _filter_phys_ref(
     ctx: _RunCtx,
-    phys_ref_raw: e34.ExtractedArchive | None,
+    phys_ref_raw: tuple[e34.ExtractedArchive, str] | None,
     blind: e34.ExtractedArchive,
-) -> tuple[e34.ExtractedArchive | None, int]:
-    phys_base = (
-        phys_ref_raw if phys_ref_raw is not None else _load_phys_null_ref_raw(ctx)
-    )
-    if phys_base is None:
-        return None, 0
+) -> tuple[e34.ExtractedArchive | None, int, str]:
+    loaded = phys_ref_raw if phys_ref_raw is not None else _load_phys_null_ref_raw(ctx)
+    if loaded is None:
+        return None, 0, ""
+    phys_base, digest = loaded
     phys_ref, phys_dropped = e34._filter_ref_overlap(
         phys_base, blind, strict_blind=bool(ctx.spec.get("strict_blind", False))
     )
@@ -859,16 +914,73 @@ def _filter_phys_ref(
             f"(need >= {e34.MIN_SURVIVING_REF_ROWS})."
         )
         raise RuntimeError(msg)
-    return phys_ref, phys_dropped
+    return phys_ref, phys_dropped, digest
 
 
-def _score_one_seed(
+def _run_seed_engine4(  # noqa: PLR0913 Explicit seed Engine 4 execution inputs.
+    ctx: _RunCtx,
+    seed: int,
+    *,
+    ref: e34.ExtractedArchive,
+    blind: e34.ExtractedArchive,
+    phys_ref: e34.ExtractedArchive | None,
+    dst: Path,
+    seed_prov: dict[str, Any],
+    phys_cache: dict[str, e34.V7PhysBundle] | None,
+) -> dict[str, np.ndarray[Any, Any]]:
+    if not _is_v7_spec(ctx.spec):
+        e34.run_engine4_and_blind(
+            ref,
+            blind,
+            nirspec_gallery_path=None,
+            work_dir=dst,
+            seed=42 + seed,
+            provenance=seed_prov,
+        )
+        return _load_seed_score_dict(dst / "blind_scores.npz")
+    hst_b = ctx.spec.get("hst_sidecar_blind") or ctx.spec.get("hst_sidecar")
+    opts = e34.Engine4V7Options(
+        work_dir=dst,
+        seed=42 + seed,
+        mahal_unit_norm=bool(ctx.spec.get("mahal_unit_norm", False)),
+        hst_sidecar_ref=(
+            Path(ctx.spec["hst_sidecar_ref"])
+            if ctx.spec.get("hst_sidecar_ref")
+            else None
+        ),
+        hst_sidecar_blind=Path(hst_b) if hst_b else None,
+        veto_model=_load_checked_veto(ctx.spec),
+        band_match_ref=bool(ctx.spec.get("band_match_ref", False)),
+        phys_ref_arch=phys_ref,
+        provenance=seed_prov,
+        phys_bundle=None if phys_cache is None else phys_cache.get("bundle"),
+    )
+    if phys_cache is not None and "bundle" not in phys_cache:
+        phys_base = phys_ref or ref
+        if phys_ref is not None:
+            e34._verify_sky_disjoint(phys_base, blind, allow_overlap=opts.allow_overlap)
+        phys_use = (
+            e34._mask_ref_to_blind_bands(phys_base, blind)
+            if opts.band_match_ref
+            else phys_base
+        )
+        bundle = e34.compute_v7_phys_bundle(
+            phys_use, blind, opts=opts, fit_mask=~e34._pre_quarantine(blind, opts)[2]
+        )
+        phys_cache["bundle"] = bundle
+        opts = replace(opts, phys_bundle=bundle)
+    e34.run_engine4_v7(ref, blind, opts=opts)
+    return _load_seed_score_dict(dst / "blind_scores.npz")
+
+
+def _score_one_seed(  # noqa: PLR0913 Explicit per-seed scoring state and caches.
     ctx: _RunCtx,
     seed: int,
     *,
     unet_e3c: npt.NDArray[np.float32],
     ids: list[str],
-    phys_ref_raw: e34.ExtractedArchive | None = None,
+    phys_ref_raw: tuple[e34.ExtractedArchive, str] | None = None,
+    phys_cache: dict[str, e34.V7PhysBundle] | None = None,
 ) -> ScoredSeed:
     ref, blind = _archives(ctx, seed)
     if blind.sample_ids != ids:
@@ -877,53 +989,27 @@ def _score_one_seed(
     ref, dropped = e34._filter_ref_overlap(
         ref, blind, strict_blind=bool(ctx.spec.get("strict_blind", False))
     )
-    phys_ref, phys_dropped = _filter_phys_ref(ctx, phys_ref_raw, blind)
+    phys_ref, phys_dropped, phys_digest = _filter_phys_ref(ctx, phys_ref_raw, blind)
     dst = ctx.work / f"score_s{seed}"
     seed_prov = _build_seed_prov(
-        ctx.spec, seed, dropped=dropped, phys_dropped=phys_dropped
+        ctx.spec,
+        seed,
+        dropped=dropped,
+        phys_dropped=phys_dropped,
+        phys_digest=phys_digest,
     )
     saved = _try_resume_seed_scores(dst, want_prov=seed_prov, ids=ids)
     if saved is None:
-        blind = replace(blind, e3c_scores=unet_e3c)
-        if _is_v7_spec(ctx.spec):
-            e34.run_engine4_v7(
-                ref,
-                blind,
-                opts=e34.Engine4V7Options(
-                    work_dir=dst,
-                    seed=42 + seed,
-                    mahal_unit_norm=bool(ctx.spec.get("mahal_unit_norm", False)),
-                    hst_sidecar_ref=(
-                        Path(ctx.spec["hst_sidecar_ref"])
-                        if ctx.spec.get("hst_sidecar_ref")
-                        else None
-                    ),
-                    hst_sidecar_blind=(
-                        Path(
-                            ctx.spec.get("hst_sidecar_blind") or ctx.spec["hst_sidecar"]
-                        )
-                        if (
-                            ctx.spec.get("hst_sidecar_blind")
-                            or ctx.spec.get("hst_sidecar")
-                        )
-                        else None
-                    ),
-                    veto_model=_load_checked_veto(ctx.spec),
-                    band_match_ref=bool(ctx.spec.get("band_match_ref", False)),
-                    phys_ref_arch=phys_ref,
-                    provenance=seed_prov,
-                ),
-            )
-        else:
-            e34.run_engine4_and_blind(
-                ref,
-                blind,
-                nirspec_gallery_path=None,
-                work_dir=dst,
-                seed=42 + seed,
-                provenance=seed_prov,
-            )
-        saved = _load_seed_score_dict(dst / "blind_scores.npz")
+        saved = _run_seed_engine4(
+            ctx,
+            seed,
+            ref=ref,
+            blind=replace(blind, e3c_scores=unet_e3c),
+            phys_ref=phys_ref,
+            dst=dst,
+            seed_prov=seed_prov,
+            phys_cache=phys_cache,
+        )
     ph_z = _standardize_paired_logit(ref, blind)
     if ph_z is not None:
         saved["paired_z"] = ph_z
@@ -938,6 +1024,10 @@ def _score_one_seed(
         spike=None,
         band_phot=None,
     )
+    del ref, blind
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return slim_blind, saved, dropped, phys_dropped
 
 
@@ -984,10 +1074,13 @@ def _calibrated_sed_lane(
     sed_arr: Floats, cols: tuple[int, ...], *, clean: npt.NDArray[np.bool_]
 ) -> Floats:
     best = np.full(len(sed_arr), -np.inf, dtype=np.float64)
+    line_cols = {i for i, k in enumerate(SED_CLASS_KEYS) if k in ("oiii", "pop3_heii")}
     for col in cols:
-        col_clean = np.where(clean, sed_arr[:, col], np.nan)
+        raw = sed_arr[:, col]
+        ok_c = clean & (raw != 0.0) if col in line_cols else clean
+        col_clean = np.where(ok_c, raw, np.nan)
         qual = np.isfinite(col_clean) & (col_clean >= SED_Q_MIN_LNB)
-        if int(np.sum(qual)) < SED_Q_MIN_ROWS:
+        if not np.any(qual) or int(np.sum(np.isfinite(col_clean))) < SED_Q_MIN_ROWS:
             continue
         # Fit EVT on all finite clean rows first, then apply the ln B >= 2.0 floor.
         surp = evt_surprise(col_clean)
@@ -1014,6 +1107,26 @@ def _build_sed_q_scores(
     )
 
 
+def _merge_paired_z_channels(
+    raw_qs: tuple[Floats, Floats, Floats, Floats],
+    paired_z: AnyFloats,
+    clean: npt.NDArray[np.bool_],
+) -> tuple[Floats, Floats, Floats, Floats]:
+    q1, q2, q3, q5 = raw_qs
+    pz = np.asarray(paired_z, dtype=np.float64)
+    if pz.ndim == 2 and pz.shape[1] == 4:  # noqa: PLR2004 4-family routed head.
+        return (
+            np.maximum(q1, _clean_evt(pz[:, 0], clean)),
+            np.maximum(q2, _clean_evt(pz[:, 1], clean)),
+            np.maximum(q3, _clean_evt(pz[:, 2], clean)),
+            np.maximum(q5, _clean_evt(pz[:, 3], clean)),
+        )
+    if pz.ndim == 1:
+        return np.maximum(q1, _clean_evt(pz, clean)), q2, q3, q5
+    msg = f"Unsupported paired_z shape {pz.shape}; expected (N,) or (N, 4)."
+    raise ValueError(msg)
+
+
 def _build_v7_channel_scores(
     payload: dict[str, Any],
     *,
@@ -1026,35 +1139,34 @@ def _build_v7_channel_scores(
     z_mean = np.asarray(payload["z"], dtype=np.float64).mean(axis=0)
     e3c = np.asarray(payload["e3c_scores"], dtype=np.float64)
     if e3c.shape[1] >= E3C_NUM_COLS:
-        q1_raw = np.maximum(_clean_evt(e3c[:, 2], clean), _clean_evt(e3c[:, 3], clean))
-        q2_raw = np.max(
-            [
-                _clean_evt(e3c[:, 0], clean),
-                _clean_evt(e3c[:, 1], clean),
-                _clean_evt(e3c[:, 4], clean),
-            ],
-            axis=0,
+        q1_raw: Floats = np.asarray(
+            np.maximum(_clean_evt(e3c[:, 2], clean), _clean_evt(e3c[:, 3], clean)),
+            dtype=np.float64,
+        )
+        q2_raw: Floats = np.asarray(
+            np.max(
+                [
+                    _clean_evt(e3c[:, 0], clean),
+                    _clean_evt(e3c[:, 1], clean),
+                    _clean_evt(e3c[:, 4], clean),
+                ],
+                axis=0,
+            ),
+            dtype=np.float64,
         )
     else:
-        q1_raw, q2_raw = z_mean[3], z_mean[3]
+        q1_raw = np.asarray(z_mean[3], dtype=np.float64)
+        q2_raw = np.asarray(z_mean[3], dtype=np.float64)
+    q3_raw, q5_raw = _build_sed_q_scores(payload, n, clean=clean)
     # PairedInjectionHead enters strictly known-phenomenon lanes, never Q6.
     if "paired_z" in payload:
-        pz = np.asarray(payload["paired_z"], dtype=np.float64)
-        if pz.ndim == 2 and pz.shape[1] >= 4:  # noqa: PLR2004 4-family routed head.
-            q1_raw = np.maximum(q1_raw, _clean_evt(pz[:, 0], clean))
-            q2_raw = np.maximum(q2_raw, _clean_evt(pz[:, 1], clean))
-        else:
-            q1_raw = np.maximum(q1_raw, _clean_evt(pz, clean))
-    q3_raw, q5_raw = _build_sed_q_scores(payload, n, clean=clean)
-    if "paired_z" in payload:
-        pz = np.asarray(payload["paired_z"], dtype=np.float64)
-        if pz.ndim == 2 and pz.shape[1] >= 4:  # noqa: PLR2004 4-family routed head.
-            q3_raw = np.maximum(q3_raw, _clean_evt(pz[:, 2], clean))
-            q5_raw = np.maximum(q5_raw, _clean_evt(pz[:, 3], clean))
+        q1_raw, q2_raw, q3_raw, q5_raw = _merge_paired_z_channels(
+            (q1_raw, q2_raw, q3_raw, q5_raw), payload["paired_z"], clean
+        )
     miri_raw = np.asarray(
         payload.get("miri_tension", np.full(n, np.nan)), dtype=np.float64
     )
-    miri_surp = evt_surprise(np.where(clean, miri_raw, np.nan))
+    miri_surp = _clean_evt(miri_raw, clean)
     q4_miri = np.where(
         clean & np.isfinite(miri_raw) & (miri_raw > 0.0), miri_surp, -np.inf
     )
@@ -1141,22 +1253,13 @@ def _backbone_train_manifest_sha256(path: Path) -> str:
 def _ensemble_provenance(
     ctx: _RunCtx, total_dropped: int, *, phys_dropped: int = 0
 ) -> str:
-    hst_b = ctx.spec.get("hst_sidecar_blind") or ctx.spec.get("hst_sidecar")
     return json.dumps(
         {
-            "git_sha": git_sha(),
+            **_common_provenance(ctx.spec),
             "cache_version": e34.CACHE_VERSION,
-            "engine4_v7": _is_v7_spec(ctx.spec),
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
-            "unet_preset": str(ctx.spec.get("unet_preset", "het_35m")),
-            "tta_views": int(ctx.spec.get("tta_views", e34.NUM_D4_VIEWS)),
-            "max_ref": int(ctx.spec.get("max_ref") or 0),
-            "max_phys_ref": int(ctx.spec.get("max_phys_ref") or 0),
+            "presets": _spec_presets(ctx.spec),
             "phys_ref_overlap_dropped": phys_dropped,
-            "strict_blind": bool(ctx.spec.get("strict_blind", False)),
-            "band_match_ref": bool(ctx.spec.get("band_match_ref", False)),
-            "mahal_unit_norm": bool(ctx.spec.get("mahal_unit_norm", False)),
-            "veto_pi_tail": ctx.spec.get("veto_pi_tail"),
             "ref_disjoint_status": (
                 "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
             ),
@@ -1164,17 +1267,9 @@ def _ensemble_provenance(
             "backbone_train_manifest_sha256s": [
                 _backbone_train_manifest_sha256(Path(p)) for p in ctx.spec["backbones"]
             ],
-            "unet_sha256s": [file_sha256(Path(p)) for p in ctx.spec["unets"]],
             "paired_head_sha256s": [
-                file_sha256(Path(p)) for p in ctx.spec.get("paired_heads", [])
+                file_sha256(Path(p)) for p in _spec_paired_head_paths(ctx.spec)
             ],
-            "ref_manifest_sha256": file_sha256(Path(ctx.spec["ref"])),
-            "blind_manifest_sha256": file_sha256(Path(ctx.spec["blind"])),
-            "holdout_null_ref_sha256": _opt_file_sha(ctx.spec, "holdout_null_ref"),
-            "phys_null_ref_sha256": _opt_file_sha(ctx.spec, "phys_null_ref"),
-            "hst_sidecar_ref_sha256": _opt_file_sha(ctx.spec, "hst_sidecar_ref"),
-            "hst_sidecar_blind_sha256": file_sha256(Path(hst_b)) if hst_b else "",
-            "veto_model_sha256": _opt_file_sha(ctx.spec, "veto_model"),
         },
         sort_keys=True,
     )
@@ -1192,15 +1287,7 @@ def _attach_v7_ensemble_fields(
         payload["veto_proba_seeds"] = veto_seeds.astype(np.float32)
     if has_hst is not None:
         payload["has_hst"] = has_hst
-    for opt_k in (
-        "sed_lnb",
-        "miri_tension",
-        "lobo_ood",
-        "opt_tension",
-        "phot_ood",
-        "u_cohort_dist",
-        "compact_ratio",
-    ):
+    for opt_k in _V7_SCALAR_KEYS:
         if opt_k in scored[0][1]:
             payload[opt_k] = np.asarray(scored[0][1][opt_k], dtype=np.float32)
     ph_parts = [
@@ -1209,9 +1296,16 @@ def _attach_v7_ensemble_fields(
         if "paired_z" in s[1]
     ]
     if ph_parts:
-        payload["paired_z"] = np.mean(np.stack(ph_parts, axis=0), axis=0).astype(
-            np.float32
-        )
+        if len({p.shape for p in ph_parts}) > 1:
+            msg = f"Inconsistent paired_z shapes: {[p.shape for p in ph_parts]}"
+            raise ValueError(msg)
+        stacked = np.stack(ph_parts, axis=0)
+        fin = np.isfinite(stacked)
+        cnt = np.sum(fin, axis=0)
+        total = np.sum(np.where(fin, stacked, 0.0), axis=0)
+        payload["paired_z"] = np.where(
+            cnt > 0, total / np.maximum(cnt, 1), np.nan
+        ).astype(np.float32)
 
 
 def _assemble_ensemble_payload(
@@ -1245,7 +1339,6 @@ def _assemble_ensemble_payload(
         fids=fids,
         strata=strata,
         v7=_is_v7_spec(ctx.spec),
-        veto_proba=veto_seeds,
         quarantine=quar,
     )
     payload: dict[str, Any] = {
@@ -1280,12 +1373,23 @@ def _assemble_ensemble_payload(
 def _score_pass(ctx: _RunCtx, n: int) -> None:
     ids, unet_e3c, u_unet_mi = _load_unet_named_shards(ctx.out, n)
     phys_ref_raw = _load_phys_null_ref_raw(ctx)
-    scored = [
-        _score_one_seed(
-            ctx, seed, unet_e3c=unet_e3c, ids=ids, phys_ref_raw=phys_ref_raw
-        )
-        for seed in range(len(ctx.spec["backbones"]))
-    ]
+    phys_cache: dict[str, e34.V7PhysBundle] = {}
+    try:
+        scored = [
+            _score_one_seed(
+                ctx,
+                seed,
+                unet_e3c=unet_e3c,
+                ids=ids,
+                phys_ref_raw=phys_ref_raw,
+                phys_cache=phys_cache,
+            )
+            for seed in range(len(ctx.spec["backbones"]))
+        ]
+    finally:
+        phys_cache.clear()
+        del phys_ref_raw
+        gc.collect()
     payload, fids, strata = _assemble_ensemble_payload(
         ctx, scored, ids=ids, unet_e3c=unet_e3c, u_unet_mi=u_unet_mi
     )
@@ -1378,6 +1482,28 @@ def _validate_runtime_options(spec: dict[str, Any]) -> None:
         raise ValueError(msg)
 
 
+def _validate_paired_and_aux(spec: dict[str, Any], bb_shas: set[str]) -> None:
+    if spec.get("phys_null_ref") and not spec.get("phys_cache_dir"):
+        msg = "phys_null_ref requires a non-empty phys_cache_dir in ensemble.json."
+        raise ValueError(msg)
+    _load_checked_veto(spec)
+    outputs_by_bb: dict[str, set[int]] = {}
+    for p_str in _spec_paired_head_paths(spec):
+        meta = read_safetensors_metadata(Path(p_str))
+        meta_sha = str(meta.get("backbone_sha256", "")).strip()
+        if not meta_sha or meta_sha not in bb_shas:
+            msg = (
+                f"paired_head {p_str} targets backbone_sha256={meta_sha!r}, "
+                "which matches none of ensemble.json backbones."
+            )
+            raise ValueError(msg)
+        outputs_by_bb.setdefault(meta_sha, set()).add(int(meta.get("num_outputs", "1")))
+    for sha, outs in outputs_by_bb.items():
+        if len(outs) > 1:
+            msg = f"paired_heads for backbone {sha[:12]} have mixed num_outputs {outs}."
+            raise ValueError(msg)
+
+
 def _validate_spec(spec: dict[str, Any]) -> None:
     for key in ("ref", "blind"):
         if not spec.get(key):
@@ -1387,7 +1513,8 @@ def _validate_spec(spec: dict[str, Any]) -> None:
     if len(backbones) < MIN_BACKBONES:
         msg = f"ensemble.json requires at least {MIN_BACKBONES} backbone checkpoints."
         raise ValueError(msg)
-    if len({file_sha256(Path(p)) for p in backbones}) != len(backbones):
+    bb_shas = {file_sha256(Path(p)) for p in backbones}
+    if len(bb_shas) != len(backbones):
         msg = (
             "ensemble.json backbones must have at least two distinct "
             "checkpoint weights."
@@ -1406,6 +1533,7 @@ def _validate_spec(spec: dict[str, Any]) -> None:
         msg = "ensemble.json unets must not repeat identical checkpoint weights."
         raise ValueError(msg)
     _check_distinct_seeds(unets, kind="unets")
+    _validate_paired_and_aux(spec, bb_shas)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

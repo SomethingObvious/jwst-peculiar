@@ -91,14 +91,23 @@ def paired_ranking_loss(
     s_host: torch.Tensor,
     *,
     s_art: torch.Tensor | None = None,
+    family_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute paired margin loss cancelling host and renderer shortcuts."""
-    pair_margin = F.softplus(s_null.float() - s_inj.float()).mean()
-    bce_inj = F.binary_cross_entropy_with_logits(
-        s_inj.float(), torch.ones_like(s_inj, dtype=torch.float32)
-    )
+    inj_f = s_inj.float()
+    null_f = s_null.float()
+    if inj_f.ndim == 2 and family_idx is not None:  # noqa: PLR2004 Multi-family (B, K).
+        fam = family_idx.to(device=inj_f.device, dtype=torch.long)
+        pos_inj = inj_f.gather(1, fam[:, None]).squeeze(1)
+        pos_null = null_f.gather(1, fam[:, None]).squeeze(1)
+        pair_margin = F.softplus(pos_null - pos_inj).mean()
+        y_inj = F.one_hot(fam, num_classes=inj_f.shape[1]).to(dtype=torch.float32)
+    else:
+        pair_margin = F.softplus(null_f - inj_f).mean()
+        y_inj = torch.ones_like(inj_f, dtype=torch.float32)
+    bce_inj = F.binary_cross_entropy_with_logits(inj_f, y_inj)
     bce_null = F.binary_cross_entropy_with_logits(
-        s_null.float(), torch.zeros_like(s_null, dtype=torch.float32)
+        null_f, torch.zeros_like(null_f, dtype=torch.float32)
     )
     bce_host = F.binary_cross_entropy_with_logits(
         s_host.float(), torch.zeros_like(s_host, dtype=torch.float32)

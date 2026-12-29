@@ -15,11 +15,12 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from jwst_peculiar.config import written
-from jwst_peculiar.tierb.harmonize import chord_from_arcsec, sky_xyz
+from jwst_peculiar.tierb.harmonize import arcsec_from_chord, chord_from_arcsec, sky_xyz
 from jwst_peculiar.tierb.multi_epoch import (
     DEFAULT_EPOCH_FLOOR_MAS,
     MIN_AFFINE_ANCHORS,
     MotionSeries,
+    assess_local_seam,
     fit_proper_motion,
     tie_local_anchors,
 )
@@ -38,7 +39,6 @@ GAIA_MATCH_ARCSEC = 0.35
 GAIA_REF_EPOCH = 2016.0
 ISOLATION_RADIUS_ARCSEC = 1.0
 NO_MATCH_LABEL = "no match found"
-PM_MAX_CANDIDATES = 100
 PM_MAX_COADD_SPAN_YR = 3.0
 PM_BLINK_MAX_SNR = 3.0
 PM_MIN_SNR = 5.0
@@ -100,10 +100,17 @@ def propagate_gaia_epoch(  # noqa: PLR0913 Explicit sky, PM, and epoch args.
 def _match_one_catalog(
     q_xyz: Floats, cat: CatalogSpec, *, obs_epoch: float
 ) -> tuple[Floats, npt.NDArray[np.intp]]:
+    if len(cat.labels) != len(cat.ra_deg) or len(cat.dec_deg) != len(cat.ra_deg):
+        msg = f"Catalog {cat.name!r} ra_deg/dec_deg/labels lengths do not match."
+        raise ValueError(msg)
     if len(cat.ra_deg) == 0:
         n = len(q_xyz)
         return np.full(n, np.inf, dtype=np.float64), np.full(n, -1, dtype=np.intp)
-    ra, dec = cat.ra_deg, cat.dec_deg
+    ra = np.asarray(cat.ra_deg, dtype=np.float64)
+    dec = np.asarray(cat.dec_deg, dtype=np.float64)
+    if not (np.all(np.isfinite(ra)) and np.all(np.isfinite(dec))):
+        msg = f"Catalog {cat.name!r} contains non-finite sky coordinates."
+        raise ValueError(msg)
     if cat.pm_ra_mas_yr is not None and cat.pm_dec_mas_yr is not None:
         ra, dec = propagate_gaia_epoch(
             ra,
@@ -114,9 +121,28 @@ def _match_one_catalog(
             ref_epoch=cat.ref_epoch,
         )
     chord, idx = cKDTree(sky_xyz(ra, dec)).query(q_xyz, k=1)
-    half = np.minimum(np.asarray(chord, dtype=np.float64) / 2.0, 1.0)
-    seps = np.degrees(2.0 * np.arcsin(half)) * 3600.0
-    return np.asarray(seps, dtype=np.float64), np.asarray(idx, dtype=np.intp)
+    seps = arcsec_from_chord(np.asarray(chord, dtype=np.float64))
+    return seps, np.asarray(idx, dtype=np.intp)
+
+
+def _candidate_sky_and_isolation(
+    ra_deg: Floats, dec_deg: Floats, n: int
+) -> tuple[Floats, list[bool]]:
+    if len(ra_deg) != n or len(dec_deg) != n:
+        msg = "sample_ids, ra_deg, and dec_deg must share length."
+        raise ValueError(msg)
+    ra_arr = np.asarray(ra_deg, dtype=np.float64)
+    dec_arr = np.asarray(dec_deg, dtype=np.float64)
+    if not (np.all(np.isfinite(ra_arr)) and np.all(np.isfinite(dec_arr))):
+        msg = "Candidate ra_deg and dec_deg must be finite."
+        raise ValueError(msg)
+    q_xyz = sky_xyz(ra_arr, dec_arr)
+    iso_chord = chord_from_arcsec(ISOLATION_RADIUS_ARCSEC)
+    counts = np.asarray(
+        cKDTree(q_xyz).query_ball_point(q_xyz, r=iso_chord, return_length=True),
+        dtype=np.intp,
+    )
+    return q_xyz, [bool(c <= 1) for c in counts.tolist()]
 
 
 def triage_candidates(
@@ -130,13 +156,11 @@ def triage_candidates(
     """Cross-match candidates against pinned JWST/external/Gaia catalogues."""
     n = len(sample_ids)
     if n == 0:
+        if len(ra_deg) != 0 or len(dec_deg) != 0:
+            msg = "sample_ids, ra_deg, and dec_deg must share length."
+            raise ValueError(msg)
         return []
-    q_xyz = sky_xyz(ra_deg, dec_deg)
-    iso_chord = chord_from_arcsec(ISOLATION_RADIUS_ARCSEC)
-    q_tree = cKDTree(q_xyz)
-    isolated = [
-        len(q_tree.query_ball_point(q_xyz[i], r=iso_chord)) <= 1 for i in range(n)
-    ]
+    q_xyz, isolated = _candidate_sky_and_isolation(ra_deg, dec_deg, n)
     best_sep = np.full(n, np.inf, dtype=np.float64)
     best_spec = [False] * n
     best_cat = [""] * n
@@ -204,19 +228,54 @@ def write_triage_outputs(
     return csv_p, json_p
 
 
-def evaluate_targeted_pm(cand: TargetedPMInput) -> dict[str, Any]:
-    """Vet one compact candidate for >=5-sigma HST-JWST proper motion."""
+def _pm_preflight_reasons(cand: TargetedPMInput) -> list[str]:
     reasons: list[str] = []
     if not cand.compact_both_epochs:
         reasons.append("not_compact_both_epochs")
-    if cand.opposite_epoch_snr >= PM_BLINK_MAX_SNR:
+    if (
+        not math.isfinite(cand.opposite_epoch_snr)
+        or cand.opposite_epoch_snr >= PM_BLINK_MAX_SNR
+    ):
         reasons.append("dirty_opposite_epoch_blink")
-    if cand.hst_coadd_span_yr > PM_MAX_COADD_SPAN_YR:
+    if (
+        not math.isfinite(cand.hst_coadd_span_yr)
+        or cand.hst_coadd_span_yr > PM_MAX_COADD_SPAN_YR
+    ):
         reasons.append("hst_coadd_span_exceeds_3yr")
-    if len(cand.anchor_offsets_mas) < MIN_AFFINE_ANCHORS:
+    scalars = (
+        cand.hst_epoch_yr,
+        cand.jwst_epoch_yr,
+        cand.raw_offset_mas[0],
+        cand.raw_offset_mas[1],
+        cand.stat_sig_mas[0],
+        cand.stat_sig_mas[1],
+    )
+    if not all(math.isfinite(v) for v in scalars):
+        reasons.append("non_finite_pm_inputs")
+    offs = np.asarray(cand.anchor_offsets_mas, dtype=np.float64)
+    xy = np.asarray(cand.anchor_xy_arcsec, dtype=np.float64)
+    n_fin = (
+        int(np.sum(np.isfinite(offs).all(axis=1) & np.isfinite(xy).all(axis=1)))
+        if offs.ndim == 2 and offs.shape[1] == 2 and xy.shape == offs.shape  # noqa: PLR2004 (N, 2) pairs.
+        else 0
+    )
+    if n_fin < MIN_AFFINE_ANCHORS:
         reasons.append("fewer_than_12_anchors")
+    return reasons
+
+
+def evaluate_targeted_pm(cand: TargetedPMInput) -> dict[str, Any]:
+    """Vet one compact candidate for >=5-sigma HST-JWST proper motion."""
+    reasons = _pm_preflight_reasons(cand)
     if reasons:
         return {"sample_id": cand.sample_id, "passed": False, "reasons": reasons}
+    seam = assess_local_seam(cand.anchor_offsets_mas, cand.anchor_xy_arcsec)
+    if not seam.is_clean:
+        return {
+            "sample_id": cand.sample_id,
+            "passed": False,
+            "reasons": ["local_wcs_seam"],
+        }
     tie = tie_local_anchors(
         cand.anchor_offsets_mas,
         cand.anchor_xy_arcsec,

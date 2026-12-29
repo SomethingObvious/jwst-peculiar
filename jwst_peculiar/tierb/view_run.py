@@ -8,6 +8,8 @@ import io
 import json
 import math
 from pathlib import Path
+import shutil
+import tarfile
 from typing import TYPE_CHECKING, Any, cast
 
 from astropy.coordinates import SkyCoord
@@ -18,6 +20,7 @@ from PIL import Image, ImageDraw
 from jwst_peculiar.compact import write_compact_outputs
 from jwst_peculiar.config import written
 from jwst_peculiar.cut import asinh_to_uint8
+from jwst_peculiar.tierb.backbone import NUM_CORE_STREAMS
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
 from jwst_peculiar.tierb.harvest import (
@@ -26,19 +29,15 @@ from jwst_peculiar.tierb.harvest import (
     unpack_sample_dict,
 )
 from jwst_peculiar.tierb.hst_sidecar import (
-    HST_DLAM_UM,
-    HST_LAM_UM,
     load_hst_sidecar,
+    merge_hst_with_jwst_sed,
 )
 from jwst_peculiar.tierb.spectral import MIN_SED_BANDS, analytical_sed_bayes_factors
 from jwst_peculiar.tierb.stage_e34 import (
     FLAGGED_PREVIEW,
-    NUM_CORE_STREAMS,
     PHOT_BANDS,
-    PHOT_F560W_COL,
     PHOT_LAM_UM,
-    PHOT_TIER2_MIRI_COLS,
-    PHOT_TIER2_REF_COL,
+    PHOT_MIRI_REF_PAIRS,
     SED_BANDS,
     SED_DLAM_UM,
     SED_LAM_UM,
@@ -256,48 +255,75 @@ def chromatic_offset_mas(sample: Sample) -> tuple[float, bool]:
     return round(dr_mas, 2), flagged
 
 
+def _is_det3(flux: float, err: float) -> bool:
+    return (
+        math.isfinite(flux) and math.isfinite(err) and err > 0.0 and flux >= 3.0 * err
+    )
+
+
 def _harmonised_miri_points(phot: Floats) -> tuple[list[list[float]], bool]:
     """Anchor MIRI onto 0.18-arcsec F444W, or emit wide-beam MIRI if NIRCam-dark."""
     if phot.shape[0] < len(SED_BANDS) + 2:
         return [], False
     f444_core = float(phot[_F444W_SED_COL, 0])
-    has_core_444 = math.isfinite(f444_core) and f444_core > 0.0
-    pairs: list[tuple[int, int]] = [(-2, -1)]
-    if phot.shape[0] >= len(PHOT_BANDS):
-        pairs.append((-2, PHOT_F560W_COL))
-        pairs.extend((PHOT_TIER2_REF_COL, col) for col in PHOT_TIER2_MIRI_COLS)
+    has_core_444 = _is_det3(f444_core, float(phot[_F444W_SED_COL, 1]))
+    pairs = (
+        PHOT_MIRI_REF_PAIRS
+        if phot.shape[0] >= len(PHOT_BANDS)
+        else (PHOT_MIRI_REF_PAIRS[0],)
+    )
     pts: list[list[float]] = []
+    used_wide = False
     for ref_col, miri_col in pairs:
         f_m, e_m = float(phot[miri_col, 0]), float(phot[miri_col, 1])
         if not (math.isfinite(f_m) and math.isfinite(e_m) and e_m > 0.0):
             continue
         if has_core_444:
-            f_ref = float(phot[ref_col, 0])
-            if not (math.isfinite(f_ref) and f_ref > 0.0):
+            f_ref, e_ref = float(phot[ref_col, 0]), float(phot[ref_col, 1])
+            if not _is_det3(f_ref, e_ref):
                 continue
             ratio = f444_core / f_ref
         else:
-            ratio = 1.0
+            ratio, used_wide = 1.0, True
         lam = float(PHOT_LAM_UM[miri_col] if miri_col >= 0 else PHOT_LAM_UM[-1])
         pts.append([round(lam, 5), round(f_m * ratio, 5), round(e_m * ratio, 5)])
     pts.sort(key=lambda row: row[0])
-    return pts, (not has_core_444 and bool(pts))
+    return pts, used_wide
 
 
-def _sed_with_hst(
-    phot: Floats, hst_row: tuple[Floats, Floats] | None
-) -> tuple[Floats, Floats, Floats]:
-    sed = phot[: len(SED_BANDS)].astype(np.float64)
-    if hst_row is None:
-        return sed, SED_LAM_UM, SED_DLAM_UM
-    h_cols = np.column_stack([
-        np.asarray(hst_row[0], dtype=np.float64),
-        np.asarray(hst_row[1], dtype=np.float64),
-    ])
+def _sed_summary_text(
+    sed_ok: Floats,
+    lam_ok: Floats,
+    dlam_ok: Floats,
+    *,
+    used_wide_miri: bool,
+) -> str:
+    bf = analytical_sed_bayes_factors(
+        sed_ok[None, :, 0],
+        sed_ok[None, :, 1],
+        lam_um=lam_ok,
+        dlam_um=dlam_ok,
+    )
+    balm_pos = max(float(np.nan_to_num(bf["balmer_break"][0], nan=0.0)), 0.0)
+    ln_b = {
+        k: float(np.nan_to_num(bf[k][0], nan=-np.inf))
+        - (balm_pos if k in ("oiii", "pop3_heii") else 0.0)
+        for k in SED_NAMES
+    }
+    best = max(ln_b, key=lambda k: ln_b[k])
+    wide_note = (
+        " MIRI point(s) are unscaled wide-beam surface brightness."
+        if used_wide_miri
+        else ""
+    )
+    if ln_b[best] <= 0.0:
+        return (
+            "A smooth continuum fits its SED better than any class these bands "
+            f"can test.{wide_note}"
+        )
     return (
-        np.vstack([h_cols, sed]),
-        np.concatenate([HST_LAM_UM, SED_LAM_UM]),
-        np.concatenate([HST_DLAM_UM, SED_DLAM_UM]),
+        f"Of the rare SED classes, {SED_NAMES[best]} fits best, with ln B "
+        f"{ln_b[best]:.1f} against a smooth continuum.{wide_note}"
     )
 
 
@@ -307,7 +333,19 @@ def _sed(
     """Return (wavelength, flux, error) points and a sentence on the best class."""
     if phot is None:
         return [], "No matched-beam photometry was saved for this object."
-    sed, lam_all, dlam_all = _sed_with_hst(phot, hst_row)
+    f_all, e_all, lam_all, dlam_all = merge_hst_with_jwst_sed(
+        phot[: len(SED_BANDS), 0].astype(np.float64)[None, :],
+        phot[: len(SED_BANDS), 1].astype(np.float64)[None, :],
+        jwst_lam=SED_LAM_UM,
+        jwst_dlam=SED_DLAM_UM,
+        hst_flux=None
+        if hst_row is None
+        else np.asarray(hst_row[0], dtype=np.float64)[None, :],
+        hst_err=None
+        if hst_row is None
+        else np.asarray(hst_row[1], dtype=np.float64)[None, :],
+    )
+    sed = np.column_stack([f_all[0], e_all[0]])
     ok = np.isfinite(sed).all(axis=1) & (sed[:, 1] > 0.0)
     points: list[list[float]] = (
         np.column_stack([lam_all[ok], sed[ok]]).round(5).tolist()
@@ -322,27 +360,8 @@ def _sed(
             else "Too few bands were measured to test its SED."
         )
         return points, msg
-    bf = analytical_sed_bayes_factors(
-        sed[ok][None, :, 0],
-        sed[ok][None, :, 1],
-        lam_um=lam_all[ok],
-        dlam_um=dlam_all[ok],
-    )
-    balm_pos = max(float(np.nan_to_num(bf["balmer_break"][0], nan=0.0)), 0.0)
-    ln_b = {
-        k: float(np.nan_to_num(bf[k][0], nan=-np.inf))
-        - (balm_pos if k in ("oiii", "pop3_heii") else 0.0)
-        for k in SED_NAMES
-    }
-    best = max(ln_b, key=lambda k: ln_b[k])
-    if ln_b[best] <= 0.0:
-        return points, (
-            "A smooth continuum fits its SED better than any class these bands "
-            "can test."
-        )
-    return points, (
-        f"Of the rare SED classes, {SED_NAMES[best]} fits best, with ln B "
-        f"{ln_b[best]:.1f} against a smooth continuum."
+    return points, _sed_summary_text(
+        sed[ok], lam_all[ok], dlam_all[ok], used_wide_miri=used_wide_miri
     )
 
 
@@ -410,7 +429,12 @@ def _load_band_phot_map(npz_path: Path) -> dict[str, Floats]:
 def _load_hst_map(
     hst_path: Path | None, sample_ids: list[str]
 ) -> dict[str, tuple[Floats, Floats]]:
-    if hst_path is None or not hst_path.is_file() or not sample_ids:
+    if hst_path is None:
+        return {}
+    if not hst_path.is_file():
+        msg = f"HST sidecar file not found: {hst_path}"
+        raise SystemExit(msg)
+    if not sample_ids:
         return {}
     flx, err, has = load_hst_sidecar(hst_path, sample_ids)
     return {sid: (flx[i], err[i]) for i, sid in enumerate(sample_ids) if bool(has[i])}
@@ -592,11 +616,13 @@ def _verify_loaded_samples(
     return out
 
 
-def _samples_from_tar(
-    tar_path: Path, expected: dict[str, tuple[float, float]]
-) -> dict[str, Sample]:
-    out: dict[str, Sample] = {}
-    got_sky: dict[str, tuple[float, float]] = {}
+def _collect_tar_samples(
+    tar_path: Path,
+    expected: dict[str, tuple[float, float]],
+    *,
+    out: dict[str, Sample],
+    got_sky: dict[str, tuple[float, float]],
+) -> None:
     for name, raw in iter_tar_npz(
         tar_path, keep=lambda n: n.removesuffix(".npz") in expected
     ):
@@ -604,6 +630,14 @@ def _samples_from_tar(
         with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
             got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
         out[sid] = unpack_sample_dict(raw, d4_k=0)
+
+
+def _samples_from_tar(
+    tar_path: Path, expected: dict[str, tuple[float, float]]
+) -> dict[str, Sample]:
+    out: dict[str, Sample] = {}
+    got_sky: dict[str, tuple[float, float]] = {}
+    _collect_tar_samples(tar_path, expected, out=out, got_sky=got_sky)
     return _verify_loaded_samples(out, got_sky, expected, source_label=tar_path)
 
 
@@ -619,16 +653,89 @@ def _samples(
     )
     with closing(stream):
         for tar_path in stream:
-            for name, raw in iter_tar_npz(
-                tar_path, keep=lambda n: n.removesuffix(".npz") in expected
-            ):
-                sid = name.removesuffix(".npz")
-                with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
-                    got_sky[sid] = (float(npz["ra_deg"]), float(npz["dec_deg"]))
-                out[sid] = unpack_sample_dict(raw, d4_k=0)
+            _collect_tar_samples(tar_path, expected, out=out, got_sky=got_sky)
             if len(out) == len(expected):
                 break
     return _verify_loaded_samples(out, got_sky, expected, source_label=manifest)
+
+
+def _export_queue_band_phot(
+    score_s0_npz: Path, keep_sids: set[str], out_dir: Path
+) -> None:
+    if not score_s0_npz.is_file():
+        return
+    with np.load(score_s0_npz, allow_pickle=False) as z:
+        if "band_phot" not in z.files:
+            return
+        sids = [str(v) for v in z["sample_id"].tolist()]
+        keep_idx = np.array(
+            [i for i, s in enumerate(sids) if s in keep_sids], dtype=np.intp
+        )
+        if len(keep_idx) == 0:
+            return
+        with (
+            written(out_dir / "queue_band_phot.npz") as tmp_phot,
+            tmp_phot.open("wb") as fh,
+        ):
+            np.savez_compressed(
+                fh,
+                sample_id=np.array([sids[i] for i in keep_idx.tolist()], dtype=np.str_),
+                band_phot=np.asarray(z["band_phot"][keep_idx], dtype=np.float32),
+            )
+
+
+def export_queue_viewer_bundle(
+    manifest_path: Path,
+    score_s0_npz: Path,
+    *,
+    keep_sids: set[str],
+    out_dir: Path,
+) -> dict[str, tuple[float, bool]]:
+    """Export atomic `queue_stamps.tar` and `queue_band_phot.npz` for viewer replay."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    chrom: dict[str, tuple[float, bool]] = {}
+    written_sids: set[str] = set()
+    urls: list[str] = list(json.loads(manifest_path.read_bytes()).get("train", []))
+    fifo_dir = out_dir / "fifo_qexp"
+    stream = cast(
+        "Generator[Path, None, None]",
+        stream_shards_fifo(
+            [(f"qexp_{i:04d}.tar", u) for i, u in enumerate(urls)],
+            fifo_dir=fifo_dir,
+            max_slots=2,
+        ),
+    )
+    try:
+        with (
+            written(out_dir / "queue_stamps.tar") as tmp_tar,
+            tarfile.open(tmp_tar, "w") as tf_out,
+            closing(stream),
+        ):
+            for tar_p in stream:
+                for name, raw in iter_tar_npz(
+                    tar_p,
+                    keep=lambda n: (
+                        (s := n.removesuffix(".npz")) in keep_sids
+                        and s not in written_sids
+                    ),
+                ):
+                    sid = name.removesuffix(".npz")
+                    info = tarfile.TarInfo(name=f"{sid}.npz")
+                    info.size = len(raw)
+                    tf_out.addfile(info, io.BytesIO(raw))
+                    written_sids.add(sid)
+                    try:
+                        chrom[sid] = chromatic_offset_mas(
+                            unpack_sample_dict(raw, d4_k=0)
+                        )
+                    except (KeyError, ValueError, RuntimeError):
+                        chrom[sid] = (math.nan, False)
+                if len(written_sids) >= len(keep_sids):
+                    break
+    finally:
+        shutil.rmtree(fifo_dir, ignore_errors=True)
+    _export_queue_band_phot(score_s0_npz, keep_sids, out_dir)
+    return chrom
 
 
 def _redshifts(t: pd.DataFrame, path: Path) -> npt.NDArray[np.float64]:

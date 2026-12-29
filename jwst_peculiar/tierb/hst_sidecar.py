@@ -5,7 +5,6 @@ HST bands never enter BAND_REGISTRY, Engine 1, Engine 3, or training shards.
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -14,6 +13,7 @@ from jwst_peculiar.config import written
 from jwst_peculiar.tierb.harmonize import (
     MJY_SR_TO_NJY_ARCSEC2,
     ResampleSpec,
+    beam_matched_flux,
     drizzle_noise_scale,
     resample_affine_area,
     shared_pixel_scale,
@@ -41,34 +41,7 @@ JWST_REF_PIX_ARCSEC = 0.03
 _LEGACY_NOISE_INFLATE = drizzle_noise_scale(
     HST_NATIVE_PIX_ARCSEC, HST_DST_PIX_ARCSEC
 ) * shared_pixel_scale(1.0)
-HST_MIN_BEAM_COVER = 0.90
-HST_MIN_SKY_PIX = 32
-_FWHM_TO_SIGMA = 1.0 / 2.354820045
 _SKY_RADIUS_PX = 11.0
-
-
-def _hst_beam_flux(
-    flux_njy: Floats, wht_njy: Floats, *, fwhm_arcsec: float
-) -> tuple[float, float]:
-    n = flux_njy.shape[0]
-    gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
-    rad = np.hypot(gx, gy)
-    ok = (wht_njy > 0.0) & np.isfinite(flux_njy)
-    sky = ok & (rad > _SKY_RADIUS_PX)
-    beam_px = HST_BEAM_ARCSEC / HST_DST_PIX_ARCSEC
-    fwhm_px = fwhm_arcsec / HST_DST_PIX_ARCSEC
-    var = (beam_px**2 - fwhm_px**2) * (_FWHM_TO_SIGMA**2)
-    if var <= 0.0 or int(np.sum(sky)) < HST_MIN_SKY_PIX:
-        return math.nan, math.nan
-    kern = np.exp(-0.5 * rad**2 / var)
-    tot = float(np.sum(kern[ok]))
-    if tot < HST_MIN_BEAM_COVER * float(np.sum(kern)):
-        return math.nan, math.nan
-    k = kern[ok] / tot
-    return (
-        float(np.sum(k * (flux_njy[ok] - float(np.median(flux_njy[sky]))))),
-        math.sqrt(float(np.sum((k**2) / wht_njy[ok]))),
-    )
 
 
 def _measure_band_column(
@@ -99,10 +72,12 @@ def _measure_band_column(
                 center_xy=(float(cx), float(cy)),
             ),
         )
-        flx[i], err[i] = _hst_beam_flux(
+        flx[i], err[i] = beam_matched_flux(
             cf.astype(np.float64) * njy_scale,
             cw.astype(np.float64) / (njy_scale**2),
-            fwhm_arcsec=fwhm_a,
+            fwhm_px=fwhm_a / HST_DST_PIX_ARCSEC,
+            beam_px=HST_BEAM_ARCSEC / HST_DST_PIX_ARCSEC,
+            sky_radius_px=_SKY_RADIUS_PX,
         )
     err *= np.float32(
         drizzle_noise_scale(HST_NATIVE_PIX_ARCSEC, mos.pix_arcsec)
@@ -148,16 +123,16 @@ def extract_hst_sidecar(
     return out_path
 
 
-def load_hst_sidecar(
-    path: Path, sample_ids: list[str]
-) -> tuple[Float32s, Float32s, npt.NDArray[np.bool_]]:
-    """Load an HST sidecar aligned by `sample_id` in canonical (0.03-arcsec)^2 units."""
-    n = len(sample_ids)
-    flx = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
-    err = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
-    has = np.zeros(n, dtype=np.bool_)
+def _read_hst_npz(
+    path: Path,
+) -> tuple[dict[str, int], Float32s, Float32s, npt.NDArray[np.bool_]]:
     with np.load(path, allow_pickle=False) as z:
-        lut = {str(sid): idx for idx, sid in enumerate(z["sample_id"].tolist())}
+        if "hst_bands" in z.files:
+            got_bands = tuple(str(b).lower() for b in z["hst_bands"].tolist())
+            if got_bands != HST_BANDS:
+                msg = f"HST sidecar bands {got_bands} do not match {HST_BANDS}."
+                raise ValueError(msg)
+        raw_ids = z["sample_id"].tolist()
         unit_pix = (
             float(np.asarray(z["unit_pix_arcsec"]).item())
             if "unit_pix_arcsec" in z.files
@@ -174,6 +149,29 @@ def load_hst_sidecar(
         src_f = np.asarray(z["hst_flux"], dtype=np.float32) * scale
         src_e = np.asarray(z["hst_err"], dtype=np.float32) * scale * err_mult
         src_h = np.asarray(z["has_hst"], dtype=np.bool_)
+    expected = (len(raw_ids), len(HST_BANDS))
+    if (
+        src_f.shape != expected
+        or src_e.shape != expected
+        or src_h.shape != (len(raw_ids),)
+    ):
+        msg = (
+            f"HST sidecar shapes {src_f.shape}/{src_e.shape}/{src_h.shape} "
+            f"do not match expected {expected}."
+        )
+        raise ValueError(msg)
+    return {str(sid): idx for idx, sid in enumerate(raw_ids)}, src_f, src_e, src_h
+
+
+def load_hst_sidecar(
+    path: Path, sample_ids: list[str]
+) -> tuple[Float32s, Float32s, npt.NDArray[np.bool_]]:
+    """Load an HST sidecar aligned by `sample_id` in canonical (0.03-arcsec)^2 units."""
+    n = len(sample_ids)
+    flx = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
+    err = np.full((n, len(HST_BANDS)), np.nan, dtype=np.float32)
+    has = np.zeros(n, dtype=np.bool_)
+    lut, src_f, src_e, src_h = _read_hst_npz(path)
     for i, sid in enumerate(sample_ids):
         j = lut.get(sid)
         if j is not None:

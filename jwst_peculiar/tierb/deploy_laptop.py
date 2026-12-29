@@ -15,6 +15,9 @@ from typing import Any
 import torch
 
 from jwst_peculiar.config import written
+from jwst_peculiar.tierb.cloud import (
+    configure_cuda_runtime as configure_cuda_runtime,  # noqa: PLC0414 Re-exported API.
+)
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
 WDDM_VRAM_FRACTION = 0.88
@@ -37,27 +40,6 @@ class LaptopDeployConfig:
     n_objects: int
     chunk_size: int = 0
     vram_fraction: float = WDDM_VRAM_FRACTION
-
-
-def configure_cuda_runtime() -> None:
-    """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.set_float32_matmul_precision("high")
-    if torch.cuda.is_available():
-        # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
-        if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-        # Ragged band counts change the batch shape every step.
-        torch.backends.cudnn.benchmark = False
-        for fn_name in (
-            "enable_cudnn_sdp",
-            "enable_flash_sdp",
-            "enable_mem_efficient_sdp",
-        ):
-            fn = getattr(torch.backends.cuda, fn_name, None)
-            if callable(fn):
-                fn(True)  # noqa: FBT003 PyTorch SDP toggles take a positional bool.
 
 
 def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:

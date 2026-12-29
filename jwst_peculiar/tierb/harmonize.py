@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 import zlib
 
 import numpy as np
@@ -43,6 +44,8 @@ DEDUP_MAX_DIAMETER_ARCSEC = 0.55
 BLIND_LOCKOUT_ARCSEC = 60.0
 TRAIN_VAL_BUFFER_ARCSEC = 10.0
 SKY_CLUSTER_DEG = 1.0
+FWHM_TO_SIGMA = 1.0 / 2.354820045
+MIN_BEAM_COVER = 0.90
 AUTOCORR_HALF = 4
 MIN_SKY_PIX = 32
 QUARTILE_DEPTH_RATIO = 4.0
@@ -683,7 +686,7 @@ def pack_sanitized_pair(
     return zlib.compress(header + f_bits.tobytes() + w_bits.tobytes(), level=3)
 
 
-def unpack_sanitized_pair(payload: bytes) -> tuple[Float32s, Float32s]:
+def unpack_sanitized_pair(payload: bytes | memoryview) -> tuple[Float32s, Float32s]:
     """Decompress a payload from `pack_sanitized_pair` back to (flux, wht_cal)."""
     raw = zlib.decompress(payload)
     ndim = int(np.frombuffer(raw[:4], dtype=np.int32)[0])
@@ -712,6 +715,57 @@ def chord_from_arcsec(arcsec: float) -> float:
     return 2.0 * math.sin(math.radians(arcsec / 3600.0) / 2.0)
 
 
+@overload
+def arcsec_from_chord(chord: float) -> float: ...
+
+
+@overload
+def arcsec_from_chord(chord: Floats) -> Floats: ...
+
+
+def arcsec_from_chord(chord: float | Floats) -> float | Floats:
+    """Convert unit-sphere chord length(s) to angular separation in arcseconds."""
+    if isinstance(chord, float):
+        return math.degrees(2.0 * math.asin(min(1.0, 0.5 * chord))) * 3600.0
+    half = np.minimum(np.asarray(chord, dtype=np.float64) * 0.5, 1.0)
+    return np.asarray(np.degrees(2.0 * np.arcsin(half)) * 3600.0, dtype=np.float64)
+
+
+@lru_cache(maxsize=8)
+def radius_grid(size: int) -> Floats:
+    """Return a cached read-only radial pixel grid centred on a square stamp."""
+    gy, gx = np.mgrid[:size, :size] - (size - 1) / 2.0
+    rad = np.asarray(np.hypot(gx, gy), dtype=np.float64)
+    rad.setflags(write=False)
+    return rad
+
+
+def beam_matched_flux(
+    flux_njy: Floats,
+    wht_njy: Floats,
+    *,
+    fwhm_px: float,
+    beam_px: float,
+    sky_radius_px: float,
+) -> tuple[float, float]:
+    """Measure local sky-subtracted Gaussian-matched-beam flux and 1-sigma error."""
+    rad = radius_grid(flux_njy.shape[0])
+    ok = (wht_njy > 0.0) & np.isfinite(flux_njy)
+    sky = ok & (rad > sky_radius_px)
+    var = (beam_px**2 - fwhm_px**2) * (FWHM_TO_SIGMA**2)
+    if var <= 0.0 or int(np.sum(sky)) < MIN_SKY_PIX:
+        return math.nan, math.nan
+    kern = np.exp(-0.5 * (rad**2) / var)
+    tot = float(np.sum(kern[ok]))
+    if tot < MIN_BEAM_COVER * float(np.sum(kern)):
+        return math.nan, math.nan
+    k = kern[ok] / tot
+    return (
+        float(np.sum(k * (flux_njy[ok] - float(np.median(flux_njy[sky]))))),
+        math.sqrt(float(np.sum((k**2) / wht_njy[ok]))),
+    )
+
+
 def sky_cluster_ids(
     ra_deg: Floats, dec_deg: Floats, *, radius_deg: float = SKY_CLUSTER_DEG
 ) -> Ints:
@@ -720,7 +774,8 @@ def sky_cluster_ids(
         return np.zeros(0, dtype=np.intp)
     xyz = sky_xyz(ra_deg, dec_deg)
     chord = chord_from_arcsec(radius_deg * 3600.0)
-    adj = cKDTree(xyz).sparse_distance_matrix(cKDTree(xyz), max_distance=chord)
+    tree = cKDTree(xyz)
+    adj = tree.sparse_distance_matrix(tree, max_distance=chord)
     _, labels = connected_components(adj, directed=False)
     return np.asarray(labels, dtype=np.intp)
 
@@ -773,7 +828,7 @@ def _dedup_edges(
         if int(survey_ids[i]) == int(survey_ids[j]):
             continue
         chord = float(np.linalg.norm(xyz[i] - xyz[j]))
-        sep = math.degrees(2.0 * math.asin(min(1.0, 0.5 * chord))) * 3600.0
+        sep = arcsec_from_chord(chord)
         n_loc = 0.5 * float(n_loc_arr[i] + n_loc_arr[j])
         ln_o = (
             math.log(

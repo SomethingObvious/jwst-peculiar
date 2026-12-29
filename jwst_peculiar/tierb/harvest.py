@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import io
@@ -15,12 +16,12 @@ import os
 from pathlib import Path
 import queue
 import re
-import sqlite3
+import struct
 import sys
 import tarfile
 import tempfile
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import urllib.parse
 import urllib.request
 import warnings
@@ -39,7 +40,13 @@ from jwst_peculiar.tierb.backbone import (
     PackedBandInputs,
     apply_d4_transform,
 )
-from jwst_peculiar.tierb.cloud import download_file, file_sha256, stream_shards_fifo
+from jwst_peculiar.tierb.cloud import (
+    download_file,
+    drain_queue,
+    file_sha256,
+    put_stop_aware,
+    stream_shards_fifo,
+)
 from jwst_peculiar.tierb.harmonize import (
     BAND_REGISTRY,
     MJY_SR_TO_NJY_ARCSEC2,
@@ -72,10 +79,10 @@ DEFAULT_SAMPLES_PER_SHARD = 512
 MIN_CUTOUT_VALID_FRAC = 0.25
 MAX_SHARD_LANES = 4
 SHUFFLE_BUFFER_SAMPLES = 2048
-# Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) are never written to
-# train shards. Existing DJA training shards already contain public UDS, EGS, and
-# GOODS-N sky, so adding those cones requires re-harvesting the training archive.
-# downstream scoring enforces strict_blind / ref_overlap_dropped checks instead.
+# Blind holdout sky cones (ra_deg, dec_deg, radius_arcsec) are enforced at both
+# harvest time and stream-time training via _BLIND_GUARD. Because v7 locks out
+# MINERVA-UDS DR0 and MACS 1423 in FRESH_HOLDOUT_LOCKOUTS, training requires a
+# UDS-free re-harvested manifest (or downstream strict_blind filtering for eval).
 DEFAULT_BLIND_HOLDOUTS: tuple[tuple[float, float, float], ...] = (
     (150.12, 2.25, 1200.0),  # PRIMER-COSMOS is a blind holdout core.
     (3.59, -30.39, 720.0),  # Abell 2744 is widened past abell2744par (570.8").
@@ -283,11 +290,7 @@ def _read_phot_catalog(
             cols, lambda name: data[name], np.isfinite(ra) & np.isfinite(dec)
         )
         ra, dec = ra[ok], dec[ok]
-    if max_sources > 0 and len(ra) > max_sources:
-        rng = np.random.default_rng(seed)
-        pick = np.sort(rng.choice(len(ra), size=max_sources, replace=False))
-        ra, dec = ra[pick], dec[pick]
-    return ra, dec
+    return _subsample_coords(ra, dec, max_sources=max_sources, seed=seed)
 
 
 def _band_stream_specs(band: str) -> list[tuple[int, float, bool]]:
@@ -524,75 +527,111 @@ def _cut_one_object(
     return recs
 
 
-class _BandSpillStore:
-    """Spill packed band records to a temporary SQLite DB to bound host RAM."""
+_SPILL_HDR = struct.Struct("<IHHf6fI")
+_SPILL_MAX_BUCKETS = 128
+_SPILL_OBJS_PER_BUCKET = 1024
+_SPILL_BUF_BYTES = 65536
 
-    def __init__(self, tmp_dir: Path) -> None:
-        self._db_path = tmp_dir / "band_spill.sqlite3"
-        self._conn = sqlite3.connect(self._db_path)
-        self._conn.execute("PRAGMA synchronous = OFF")
-        self._conn.execute("PRAGMA journal_mode = OFF")
-        self._conn.execute("PRAGMA temp_store = FILE")
-        self._conn.execute(
-            "CREATE TABLE recs ("
-            "obj_idx INTEGER NOT NULL, "
-            "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "stream_id INTEGER NOT NULL, "
-            "band_slot INTEGER NOT NULL, "
-            "m_opt BLOB NOT NULL, "
-            "packed BLOB NOT NULL, "
-            "src_pix_arcsec REAL NOT NULL)"
-        )
-        self._batch: list[tuple[int, int, int, bytes, bytes, float]] = []
+
+class _BandSpillStore:
+    """Spill packed band records to sequential binary buckets to bound RAM and SSD."""
+
+    def __init__(self, tmp_dir: Path, *, n_objects: int = 0) -> None:
+        self._tmp_dir = tmp_dir
+        if n_objects > 0:
+            self._n_buckets = min(
+                _SPILL_MAX_BUCKETS,
+                max(1, math.ceil(n_objects / _SPILL_OBJS_PER_BUCKET)),
+            )
+            self._bucket_span = max(1, math.ceil(n_objects / self._n_buckets))
+        else:
+            self._n_buckets = _SPILL_MAX_BUCKETS
+            self._bucket_span = _SPILL_OBJS_PER_BUCKET
+        self._paths: dict[int, Path] = {}
+        self._fhs: dict[int, Any] = {}
+
+    def _bucket_fh(self, b_id: int) -> Any:  # noqa: ANN401 BufferedWriter handle.
+        fh = self._fhs.get(b_id)
+        if fh is None:
+            path = self._tmp_dir / f"spill_b{b_id:03d}.bin"
+            self._paths[b_id] = path
+            fh = path.open("wb", buffering=_SPILL_BUF_BYTES)
+            self._fhs[b_id] = fh
+        return fh
 
     def add(self, obj_idx: int, recs: list[dict[str, Any]]) -> None:
-        for rec in recs:
-            self._batch.append((
-                obj_idx,
-                int(rec["stream_id"]),
-                int(rec["band_slot"]),
-                np.asarray(rec["m_opt"], dtype=np.float32).tobytes(),
-                np.asarray(rec["packed"], dtype=np.uint8).tobytes(),
-                float(rec.get("src_pix_arcsec", 0.0)),
-            ))
-        if len(self._batch) >= 2048:  # noqa: PLR2004 Flush inserts in small chunks.
-            self._flush()
-
-    def _flush(self) -> None:
-        if not self._batch:
+        if not recs:
             return
-        self._conn.executemany(
-            "INSERT INTO recs "
-            "(obj_idx, stream_id, band_slot, m_opt, packed, src_pix_arcsec) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            self._batch,
-        )
-        self._conn.commit()
-        self._batch.clear()
+        b_id = min(obj_idx // self._bucket_span, self._n_buckets - 1)
+        fh = self._bucket_fh(b_id)
+        for rec in recs:
+            m_opt = np.asarray(rec["m_opt"], dtype=np.float32)
+            if m_opt.shape != (6,):
+                msg = f"Expected m_opt shape (6,), got {m_opt.shape}."
+                raise ValueError(msg)
+            blob = np.asarray(rec["packed"], dtype=np.uint8).tobytes()
+            fh.write(
+                _SPILL_HDR.pack(
+                    int(obj_idx),
+                    int(rec["stream_id"]),
+                    int(rec["band_slot"]),
+                    float(rec.get("src_pix_arcsec", 0.0)),
+                    float(m_opt[0]),
+                    float(m_opt[1]),
+                    float(m_opt[2]),
+                    float(m_opt[3]),
+                    float(m_opt[4]),
+                    float(m_opt[5]),
+                    len(blob),
+                )
+            )
+            fh.write(blob)
+
+    def _close_writers(self) -> None:
+        for fh in self._fhs.values():
+            fh.close()
+        self._fhs.clear()
+
+    @staticmethod
+    def _unpack_bucket(raw: bytes) -> dict[int, list[dict[str, Any]]]:
+        grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        hdr_size = _SPILL_HDR.size
+        pos, end = 0, len(raw)
+        while pos < end:
+            hdr = _SPILL_HDR.unpack_from(raw, pos)
+            pos += hdr_size
+            p_len = int(hdr[10])
+            grouped[int(hdr[0])].append({
+                "stream_id": int(hdr[1]),
+                "band_slot": int(hdr[2]),
+                "m_opt": np.array(hdr[4:10], dtype=np.float32),
+                "packed": np.frombuffer(
+                    raw, dtype=np.uint8, count=p_len, offset=pos
+                ).copy(),
+                "src_pix_arcsec": float(hdr[3]),
+            })
+            pos += p_len
+        return grouped
 
     def iter_objects(self) -> Iterator[tuple[int, list[dict[str, Any]]]]:
-        self._flush()
-        self._conn.execute("CREATE INDEX IF NOT EXISTS recs_obj ON recs (obj_idx, seq)")
-        cur = self._conn.execute(
-            "SELECT obj_idx, stream_id, band_slot, m_opt, packed, src_pix_arcsec "
-            "FROM recs ORDER BY obj_idx, seq"
-        )
-        for obj_idx, rows in itertools.groupby(cur, key=lambda r: int(r[0])):
-            b_list = [
-                {
-                    "stream_id": int(r[1]),
-                    "band_slot": int(r[2]),
-                    "m_opt": np.frombuffer(r[3], dtype=np.float32).copy(),
-                    "packed": np.frombuffer(r[4], dtype=np.uint8).copy(),
-                    "src_pix_arcsec": float(r[5]),
-                }
-                for r in rows
-            ]
-            yield obj_idx, b_list
+        self._close_writers()
+        for b_id in sorted(self._paths):
+            path = self._paths.pop(b_id)
+            if not path.is_file():
+                continue
+            try:
+                raw = path.read_bytes()
+            finally:
+                path.unlink(missing_ok=True)
+            grouped = self._unpack_bucket(raw)
+            for obj_idx in sorted(grouped):
+                yield obj_idx, grouped[obj_idx]
 
     def close(self) -> None:
-        self._batch.clear()
-        self._conn.close()
+        self._close_writers()
+        for path in self._paths.values():
+            path.unlink(missing_ok=True)
+        self._paths.clear()
 
 
 def _cut_band_objects(
@@ -801,28 +840,21 @@ def _select_allowed_coords(
     manifest: SplitManifest | None,
 ) -> tuple[Floats, Floats, npt.NDArray[np.str_]] | None:
     if cfg.blind_all:
-        ok = np.isfinite(ra_deg) & np.isfinite(dec_deg)
-        keep = np.flatnonzero(ok)
-        if len(keep) == 0:
-            return None
-        if cfg.max_sources_per_field > 0 and len(keep) > cfg.max_sources_per_field:
-            rng = np.random.default_rng(cfg.seed)
-            keep = np.sort(
-                rng.choice(keep, size=cfg.max_sources_per_field, replace=False)
-            )
-        return ra_deg[keep], dec_deg[keep], np.full(len(keep), "train", dtype="<U20")
-    split_m = _BLIND_GUARD if manifest is None else manifest
-    splits = _assign_field_splits(
-        ra_deg, dec_deg, manifest=split_m, val_fraction=cfg.val_fraction
-    )
-    if cfg.blind:
-        # engine4_blind reads the train split, so held-out blind cones go there.
-        splits = np.where(splits == "test_field", "train", "boundary_exclude")
-    keep = np.flatnonzero((splits == "train") | (splits == "val"))
+        keep = np.flatnonzero(np.isfinite(ra_deg) & np.isfinite(dec_deg))
+        splits = np.full(len(ra_deg), "train", dtype="<U20")
+    else:
+        split_m = _BLIND_GUARD if manifest is None else manifest
+        splits = _assign_field_splits(
+            ra_deg, dec_deg, manifest=split_m, val_fraction=cfg.val_fraction
+        )
+        if cfg.blind:
+            # engine4_blind reads the train split, so held-out blind cones go there.
+            splits = np.where(splits == "test_field", "train", "boundary_exclude")
+        keep = np.flatnonzero((splits == "train") | (splits == "val"))
     if len(keep) == 0:
         return None
     if (
-        cfg.blind
+        (cfg.blind_all or cfg.blind)
         and cfg.max_sources_per_field > 0
         and len(keep) > cfg.max_sources_per_field
     ):
@@ -859,21 +891,14 @@ def _match_weight_companion(sci: Path) -> Path | None:
     return None
 
 
-def discover_local_band_pairs(
-    local_dir: Path,
-    *,
-    name_tokens: tuple[str, ...] = (),
-) -> dict[str, tuple[Path, Path]]:
+def discover_local_band_pairs(local_dir: Path) -> dict[str, tuple[Path, Path]]:
     """Discover local science/weight FITS pairs (DJA, MINERVA, CANUCS, COSMOS-Web)."""
     pairs: dict[str, tuple[Path, Path]] = {}
-    req_tokens = tuple(tok.lower() for tok in name_tokens)
     for sci in sorted(local_dir.iterdir()):
         if not sci.is_file():
             continue
         low = sci.name.lower()
         if any(tok in low for tok in _LOCAL_EXCLUDED_TOKENS):
-            continue
-        if req_tokens and not all(tok in low for tok in req_tokens):
             continue
         wht = _match_weight_companion(sci)
         if wht is None:
@@ -894,20 +919,17 @@ def discover_local_band_pairs(
 def _detect_coords_from_loaded_mosaic(
     mos: LoadedMosaic, *, max_sources: int, seed: int = 42
 ) -> tuple[Floats, Floats]:
-    snr = np.where(
-        np.isfinite(mos.flux) & (mos.wht > 0.0),
-        mos.flux * np.sqrt(np.maximum(mos.wht, 0.0)),
-        0.0,
-    ).astype(np.float32)
+    snr = _snr_map(mos)
     peaks = (snr >= 5.0) & (snr == maximum_filter(snr, size=11))  # noqa: PLR2004 5-sigma peak floor.
     ys, xs = np.nonzero(peaks[32:-32, 32:-32])
     ys, xs = ys + 32, xs + 32
-    if max_sources > 0 and len(xs) > max_sources:
-        rng = np.random.default_rng(seed)
-        pick = rng.choice(len(xs), size=max_sources, replace=False)
-        xs, ys = xs[pick], ys[pick]
     ra, dec = mos.wcs.all_pix2world(xs.astype(float), ys.astype(float), 0)
-    return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    return _subsample_coords(
+        np.asarray(ra, dtype=np.float64),
+        np.asarray(dec, dtype=np.float64),
+        max_sources=max_sources,
+        seed=seed,
+    )
 
 
 def _peak_connected_size(snr: npt.NDArray[np.float32], y: int, x: int) -> int:
@@ -1053,13 +1075,59 @@ def harvest_local_mosaics_to_shards(
     with tempfile.TemporaryDirectory(
         prefix=f"spill_{field_name}_", ignore_cleanup_errors=True
     ) as tmp_s:
-        store = _BandSpillStore(Path(tmp_s))
+        store = _BandSpillStore(Path(tmp_s), n_objects=len(ra_k))
         try:
             for band, pair in sorted(band_files.items()):
                 if band in BAND_REGISTRY:
                     _cut_checked_band(
                         field_name, band, pair, coords=(ra_k, dec_k), store=store
                     )
+            return _write_spilled_shards(
+                field_name, store, coords_splits=selected, cfg=cfg
+            )
+        finally:
+            store.close()
+
+
+def harvest_streaming_band_urls(
+    field_name: str,
+    band_urls: Mapping[str, tuple[str, str]],
+    coords: tuple[Floats, Floats],
+    *,
+    cfg: HarvestConfig,
+    manifest: SplitManifest | None = None,
+) -> dict[str, list[str]]:
+    """Download, cut, and immediately unlink one remote mosaic band at a time."""
+    selected = _select_allowed_coords(coords[0], coords[1], cfg=cfg, manifest=manifest)
+    if selected is None:
+        return {"train": [], "val": []}
+    ra_k, dec_k, _ = selected
+    with tempfile.TemporaryDirectory(
+        prefix=f"stream_{field_name}_", ignore_cleanup_errors=True
+    ) as tmp_s:
+        tmp = Path(tmp_s)
+        store = _BandSpillStore(tmp, n_objects=len(ra_k))
+        try:
+            for band, (sci_url, wht_url) in sorted(band_urls.items()):
+                if band not in BAND_REGISTRY:
+                    continue
+                sci_ext = ".fits.gz" if sci_url.lower().endswith(".gz") else ".fits"
+                wht_ext = ".fits.gz" if wht_url.lower().endswith(".gz") else ".fits"
+                sci_p = tmp / f"{band}_sci{sci_ext}"
+                wht_p = tmp / f"{band}_wht{wht_ext}"
+                try:
+                    download_file(sci_url, sci_p)
+                    download_file(wht_url, wht_p)
+                    _cut_checked_band(
+                        field_name,
+                        band,
+                        (sci_p, wht_p),
+                        coords=(ra_k, dec_k),
+                        store=store,
+                    )
+                finally:
+                    sci_p.unlink(missing_ok=True)
+                    wht_p.unlink(missing_ok=True)
             return _write_spilled_shards(
                 field_name, store, coords_splits=selected, cfg=cfg
             )
@@ -1128,7 +1196,7 @@ def harvest_dja_field(
         if selected is None:
             return {"train": [], "val": []}
         ra_k, dec_k, _ = selected
-        store = _BandSpillStore(tmp)
+        store = _BandSpillStore(tmp, n_objects=len(ra_k))
         try:
             for band, pair in sorted(assets.bands.items()):
                 sci_p = tmp / f"{band}_sci.fits.gz"
@@ -1157,9 +1225,10 @@ def _unpack_blob_pairs(
     blob: npt.NDArray[np.uint8], lens: list[int], m_opt: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     flux_list, wht_list = [], []
+    view = memoryview(blob)
     off = 0
     for b_i, ln in enumerate(lens):
-        f_i, w_i = unpack_sanitized_pair(bytes(blob[off : off + ln].tobytes()))
+        f_i, w_i = unpack_sanitized_pair(view[off : off + ln])
         off += ln
         flux_list.append(f_i)
         wht_list.append(w_i)
@@ -1172,20 +1241,26 @@ def _unpack_blob_pairs(
     return torch.from_numpy(np.stack(flux_list)), torch.from_numpy(np.stack(wht_list))
 
 
-def _unpack_sample_payload(
+def _unpack_sample_full(
     raw_bytes: bytes,
     *,
     d4_k: int,
     check_blind: bool = False,
     source_label: str = "",
-) -> dict[str, torch.Tensor]:
-    """Unpack one `.npz` sample in a single archive read, optionally checking blind."""
+) -> tuple[str, float, float, dict[str, torch.Tensor]]:
+    """Unpack metadata and tensors in one archive read, optionally checking blind."""
     with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as npz:
+        ra = float(npz["ra_deg"])
+        dec = float(npz["dec_deg"])
+        sid = str(npz["sample_id"]) if "sample_id" in npz else ""
         if check_blind:
-            ra_a = np.array([float(npz["ra_deg"])], dtype=np.float64)
-            dec_a = np.array([float(npz["dec_deg"])], dtype=np.float64)
+            ra_a = np.array([ra], dtype=np.float64)
+            dec_a = np.array([dec], dtype=np.float64)
             if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
-                msg = f"{source_label} lies in a blind cone."
+                msg = (
+                    f"{source_label} lies in a blind lockout cone (including v7 "
+                    "MINERVA-UDS/MACS 1423 lockouts). Re-harvest a clean manifest."
+                )
                 raise RuntimeError(msg)
         blob = np.asarray(npz["packed_blob"], dtype=np.uint8)
         lens = np.asarray(npz["packed_lens"], dtype=np.int64).tolist()
@@ -1200,9 +1275,32 @@ def _unpack_sample_payload(
                 np.asarray(npz["src_pix_arcsec"], dtype=np.float32)
             )
     flux_t, wht_t = _unpack_blob_pairs(blob, lens, m_opt)
-    out["flux"] = apply_d4_transform(flux_t, d4_k) * MJY_SR_TO_NJY_PIX
-    out["wht"] = apply_d4_transform(wht_t, d4_k) / MJY_SR_TO_NJY_PIX**2
-    return out
+    if d4_k != 0:
+        flux_t = apply_d4_transform(flux_t, d4_k)
+        wht_t = apply_d4_transform(wht_t, d4_k)
+    out["flux"] = flux_t * MJY_SR_TO_NJY_PIX
+    out["wht"] = wht_t / MJY_SR_TO_NJY_PIX**2
+    return sid, ra, dec, out
+
+
+def _unpack_sample_payload(
+    raw_bytes: bytes,
+    *,
+    d4_k: int,
+    check_blind: bool = False,
+    source_label: str = "",
+) -> dict[str, torch.Tensor]:
+    """Unpack one `.npz` sample in a single archive read, optionally checking blind."""
+    return _unpack_sample_full(
+        raw_bytes, d4_k=d4_k, check_blind=check_blind, source_label=source_label
+    )[3]
+
+
+def unpack_sample_with_meta(
+    raw_bytes: bytes, *, d4_k: int = 0
+) -> tuple[str, float, float, dict[str, torch.Tensor]]:
+    """Unpack `(sample_id, ra_deg, dec_deg, sample)` in one `.npz` read."""
+    return _unpack_sample_full(raw_bytes, d4_k=d4_k, check_blind=False)
 
 
 def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
@@ -1308,27 +1406,36 @@ def _pop_random_batch(
     return collate_packed(batch[::-1])
 
 
-def _iter_lane_samples(
+def _iter_lane_samples(  # noqa: PLR0913 Internal lane streamer forwards stop Event.
     shard_pairs: list[tuple[str, str]],
     *,
     fifo_dir: Path,
     rng: np.random.Generator,
     shuffle: bool,
     pool: ThreadPoolExecutor | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     # The streamer deletes a shard once the next one is requested, so each lane needs
     # its own streamer to keep several shards open together.
-    for tar_path in stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=1):
-        yield from _iter_tar_samples(tar_path, rng, shuffle=shuffle, pool=pool)
+    stream = cast(
+        "Any",
+        stream_shards_fifo(shard_pairs, fifo_dir=fifo_dir, max_slots=1, stop=stop),
+    )
+    with closing(stream):
+        for tar_path in stream:
+            if stop is not None and stop.is_set():
+                return
+            yield from _iter_tar_samples(tar_path, rng, shuffle=shuffle, pool=pool)
 
 
-def _iter_epoch_samples(
+def _iter_epoch_samples(  # noqa: PLR0913 Internal epoch streamer forwards stop Event.
     shard_pairs: list[tuple[str, str]],
     *,
     fifo_dir: Path,
     rng: np.random.Generator,
     shuffle: bool,
     pool: ThreadPoolExecutor | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     n_lanes = min(MAX_SHARD_LANES, len(shard_pairs)) if shuffle else 1
     lanes = [
@@ -1338,16 +1445,23 @@ def _iter_epoch_samples(
             rng=rng,
             shuffle=shuffle,
             pool=pool,
+            stop=stop,
         )
         for k in range(n_lanes)
     ]
-    while lanes:
-        for lane in tuple(lanes):
-            sample = next(lane, None)
-            if sample is None:
-                lanes.remove(lane)
-            else:
-                yield sample
+    try:
+        while lanes:
+            if stop is not None and stop.is_set():
+                return
+            for lane in tuple(lanes):
+                sample = next(lane, None)
+                if sample is None:
+                    lanes.remove(lane)
+                else:
+                    yield sample
+    finally:
+        for lane in lanes:
+            cast("Any", lane).close()
 
 
 def _pin_packed_batch(batch: PackedBandInputs) -> PackedBandInputs:
@@ -1372,21 +1486,36 @@ def _iter_batches_sync(  # noqa: PLR0913 Internal sync generator mirrors public 
     seed: int,
     shuffle: bool,
     pool: ThreadPoolExecutor | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[PackedBandInputs]:
     rng = np.random.default_rng(seed)
     target_buf = max(batch_size * 4, SHUFFLE_BUFFER_SAMPLES) if shuffle else batch_size
     buf: list[dict[str, torch.Tensor]] = []
     for epoch in itertools.count():
+        if stop is not None and stop.is_set():
+            return
         order = rng.permutation(len(urls)) if shuffle else np.arange(len(urls))
         shard_pairs = [(f"e{epoch}_{i:04d}.tar", urls[i]) for i in order.tolist()]
         n_seen = 0
-        for sample in _iter_epoch_samples(
-            shard_pairs, fifo_dir=fifo_dir, rng=rng, shuffle=shuffle, pool=pool
-        ):
-            n_seen += 1
-            buf.append(sample)
-            if len(buf) >= target_buf:
-                yield _pop_random_batch(buf, batch_size, rng)
+        ep_iter = cast(
+            "Any",
+            _iter_epoch_samples(
+                shard_pairs,
+                fifo_dir=fifo_dir,
+                rng=rng,
+                shuffle=shuffle,
+                pool=pool,
+                stop=stop,
+            ),
+        )
+        with closing(ep_iter):
+            for sample in ep_iter:
+                n_seen += 1
+                buf.append(sample)
+                if len(buf) >= target_buf:
+                    yield _pop_random_batch(buf, batch_size, rng)
+        if stop is not None and stop.is_set():
+            return
         if n_seen == 0:
             msg = f"No readable samples in {len(urls)} {split} shards: {manifest_path}"
             raise RuntimeError(msg)
@@ -1394,23 +1523,10 @@ def _iter_batches_sync(  # noqa: PLR0913 Internal sync generator mirrors public 
             yield _pop_random_batch(buf, batch_size, rng)
 
 
-def _put_or_stop(
-    out_q: queue.Queue[PackedBandInputs | BaseException | None],
-    item: PackedBandInputs | BaseException | None,
-    stop: threading.Event,
-) -> bool:
-    while not stop.is_set():
-        try:
-            out_q.put(item, timeout=0.1)
-        except queue.Full:
-            continue
-        else:
-            return True
-    return False
-
-
 def _produce_prefetched(
-    gen_factory: Callable[[ThreadPoolExecutor], Iterator[PackedBandInputs]],
+    gen_factory: Callable[
+        [ThreadPoolExecutor, threading.Event], Iterator[PackedBandInputs]
+    ],
     out_q: queue.Queue[PackedBandInputs | BaseException | None],
     stop: threading.Event,
     *,
@@ -1419,17 +1535,21 @@ def _produce_prefetched(
 ) -> None:
     try:
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            for batch in gen_factory(pool):
-                ready = _pin_packed_batch(batch) if pin_memory else batch
-                if not _put_or_stop(out_q, ready, stop):
-                    return
-        _put_or_stop(out_q, None, stop)
+            gen = cast("Any", gen_factory(pool, stop))
+            with closing(gen):
+                for batch in gen:
+                    ready = _pin_packed_batch(batch) if pin_memory else batch
+                    if not put_stop_aware(out_q, stop, ready):
+                        return
+        put_stop_aware(out_q, stop, None)
     except BaseException as exc:  # noqa: BLE001 Propagate producer errors to consumer.
-        _put_or_stop(out_q, exc, stop)
+        put_stop_aware(out_q, stop, exc)
 
 
 def _iter_prefetched_batches(
-    gen_factory: Callable[[ThreadPoolExecutor], Iterator[PackedBandInputs]],
+    gen_factory: Callable[
+        [ThreadPoolExecutor, threading.Event], Iterator[PackedBandInputs]
+    ],
     *,
     num_workers: int,
     pin_memory: bool,
@@ -1452,7 +1572,14 @@ def _iter_prefetched_batches(
             yield item
     finally:
         stop.set()
-        worker.join(timeout=2.0)
+        drain_queue(out_q)
+        worker.join(timeout=5.0)
+        drain_queue(out_q)
+        if worker.is_alive():
+            sys.stderr.write(
+                "[tierb.harvest] WARNING: prefetch worker did not exit within 5s.\n"
+            )
+            sys.stderr.flush()
 
 
 def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-only.
@@ -1503,7 +1630,7 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
             yield _pin_packed_batch(batch) if pin_memory else batch
         return
     yield from _iter_prefetched_batches(
-        lambda pool: _iter_batches_sync(
+        lambda pool, stop: _iter_batches_sync(
             urls,
             manifest_path,
             fifo_dir=fifo_dir,
@@ -1512,6 +1639,7 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
             seed=seed,
             shuffle=shuffle,
             pool=pool,
+            stop=stop,
         ),
         num_workers=num_workers,
         pin_memory=pin_memory,

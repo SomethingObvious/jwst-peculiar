@@ -9,7 +9,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass, replace
 from email.message import Message
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import importlib
 import json
@@ -35,7 +35,6 @@ import requests
 from requests.adapters import HTTPAdapter
 from safetensors.torch import load_file, save_file
 import torch
-from typing_extensions import override
 
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.autopilot import (
@@ -47,18 +46,19 @@ from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     EMA_DEFAULT_DECAY,
     NUM_BAND_TOKENS,
+    NUM_CORE_STREAMS,
     NUM_SPATIAL_STREAM,
     UNUSED_BACKBONE_PREFIXES,
-    V7_PATCH_ACTIVE_SNR,
+    WIDE_STREAM_ID,
     BackboneConfig,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
+    active_stream_patches,
     apply_d4_transform,
     engine1_total_loss,
     engine1_total_loss_v7,
     migrate_backbone_band_slots,
-    unified_physical_rope_coords,
 )
 from jwst_peculiar.tierb.eval_ceiling import evaluate_detectability_ceiling
 from jwst_peculiar.tierb.harmonize import (
@@ -131,7 +131,27 @@ class TrainOptions:
     optim: str = "adamw"
     wht_ph_weight: float = 0.10
     vjepa_dense_weight: float = 0.0
-    num_workers: int = 0
+
+
+def configure_cuda_runtime() -> None:
+    """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    if torch.cuda.is_available():
+        # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
+        if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        # Ragged band counts change the batch shape every step.
+        torch.backends.cudnn.benchmark = False
+        for fn_name in (
+            "enable_cudnn_sdp",
+            "enable_flash_sdp",
+            "enable_mem_efficient_sdp",
+        ):
+            fn = getattr(torch.backends.cuda, fn_name, None)
+            if callable(fn):
+                fn(True)  # noqa: FBT003 PyTorch SDP toggles take a positional bool.
 
 
 def resume_seed(seed: int, step: int) -> int:
@@ -186,10 +206,18 @@ def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInp
     )
 
 
-def file_sha256(path: Path) -> str:
-    """Return the hex SHA-256 digest of a local file."""
-    with path.open("rb") as fh:
+@lru_cache(maxsize=256)
+def _file_sha256_cached(resolved: str, size: int, mtime_ns: int) -> str:
+    _ = (size, mtime_ns)
+    with Path(resolved).open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    """Return the hex SHA-256 digest of a local file, cached by stat metadata."""
+    resolved = path.resolve()
+    st = resolved.stat()
+    return _file_sha256_cached(str(resolved), st.st_size, st.st_mtime_ns)
 
 
 def git_sha() -> str:
@@ -241,28 +269,13 @@ def hf_token_for_repo(repo_id: str) -> str | None:
     return _hf_token_for_url(f"https://huggingface.co/{repo_id.strip('/')}/")
 
 
-class _RedirectSafeSession(requests.Session):
-    """Strip Authorization when redirected across hosts (e.g. HF Hub -> CDN)."""
-
-    @override
-    def rebuild_auth(
-        self,
-        prepared_request: requests.PreparedRequest,
-        response: requests.Response,
-    ) -> None:
-        orig_host = urllib.parse.urlparse(response.request.url or "").hostname
-        new_host = urllib.parse.urlparse(prepared_request.url or "").hostname
-        if orig_host != new_host:
-            prepared_request.headers.pop("Authorization", None)
-
-
 _DOWNLOAD_TLS = threading.local()
 
 
 def _download_session() -> requests.Session:
     sess = getattr(_DOWNLOAD_TLS, "session", None)
     if sess is None:
-        sess = _RedirectSafeSession()
+        sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
@@ -271,39 +284,74 @@ def _download_session() -> requests.Session:
     return sess
 
 
-def _fetch_once(req: urllib.request.Request, tmp: Path, dst: Path) -> None:
+def _fetch_file_url(
+    req: urllib.request.Request, tmp: Path, *, stop: threading.Event | None
+) -> str | None:
+    with (
+        urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 Validated file scheme.
+        tmp.open("wb") as out,
+    ):
+        while chunk := resp.read(1024 * 1024):
+            if stop is not None and stop.is_set():
+                msg = "Download stopped"
+                raise InterruptedError(msg)
+            out.write(chunk)
+        return cast("str | None", resp.headers.get("Content-Length"))
+
+
+def _fetch_http_url(
+    req: urllib.request.Request, tmp: Path, *, stop: threading.Event | None
+) -> tuple[str | None, str | None]:
     url = req.full_url
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme == "file":
-        with (
-            urllib.request.urlopen(req, timeout=120) as resp,  # noqa: S310 Validated file scheme.
-            tmp.open("wb") as out,
-        ):
-            shutil.copyfileobj(resp, out, length=1024 * 1024)
+    hdrs = dict(req.header_items())
+    hdrs["Accept-Encoding"] = "identity"
+    auth = req.unredirected_hdrs.get("Authorization")
+    if auth:
+        hdrs["Authorization"] = auth
+    try:
+        with _download_session().get(
+            url, headers=hdrs, stream=True, timeout=120
+        ) as resp:
+            resp.raise_for_status()
             expected = resp.headers.get("Content-Length")
+            encoding = resp.headers.get("Content-Encoding")
+            with tmp.open("wb") as out:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if stop is not None and stop.is_set():
+                        msg = "Download stopped"
+                        raise InterruptedError(msg)
+                    if chunk:
+                        out.write(chunk)
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else 500
+        raise urllib.error.HTTPError(url, code, str(exc), Message(), None) from exc
+    except requests.RequestException as exc:
+        raise OSError(str(exc)) from exc
+    return expected, encoding
+
+
+def _fetch_once(
+    req: urllib.request.Request,
+    tmp: Path,
+    dst: Path,
+    *,
+    stop: threading.Event | None = None,
+) -> None:
+    if stop is not None and stop.is_set():
+        msg = "Download stopped"
+        raise InterruptedError(msg)
+    scheme = urllib.parse.urlparse(req.full_url).scheme
+    if scheme == "file":
+        expected = _fetch_file_url(req, tmp, stop=stop)
+        encoding = None
     else:
-        hdrs = dict(req.header_items())
-        auth = req.unredirected_hdrs.get("Authorization")
-        if auth:
-            hdrs["Authorization"] = auth
-        try:
-            with _download_session().get(
-                url, headers=hdrs, stream=True, timeout=120
-            ) as resp:
-                resp.raise_for_status()
-                expected = resp.headers.get("Content-Length")
-                with tmp.open("wb") as out:
-                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                        if chunk:
-                            out.write(chunk)
-        except requests.HTTPError as exc:
-            code = exc.response.status_code if exc.response is not None else 500
-            raise urllib.error.HTTPError(url, code, str(exc), Message(), None) from exc
-        except requests.RequestException as exc:
-            raise OSError(str(exc)) from exc
-    if expected is not None and tmp.stat().st_size < int(expected):
-        msg = f"Truncated shard download: {tmp.stat().st_size} < {expected}"
-        raise OSError(msg)
+        expected, encoding = _fetch_http_url(req, tmp, stop=stop)
+    if expected is not None and not encoding:
+        got_size = tmp.stat().st_size
+        exp_size = int(expected)
+        if got_size != exp_size:
+            msg = f"Shard download size mismatch: {got_size} != {exp_size}"
+            raise OSError(msg)
     tmp.replace(dst)
 
 
@@ -336,7 +384,13 @@ def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -
     dst.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(8):
         try:
-            _fetch_once(req, tmp, dst)
+            _fetch_once(req, tmp, dst, stop=stop)
+        except InterruptedError:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            if stop is not None and stop.is_set():
+                return
+            raise
         except BaseException:
             exc = sys.exc_info()[1]
             with contextlib.suppress(OSError):
@@ -385,11 +439,15 @@ def upload_hf_files(hf_repo: str | None, paths: Sequence[Path]) -> None:
     )
 
 
-def _put_stop_aware(
-    buf: queue.Queue[Path | BaseException | None],
+FifoItem = tuple[Path, bool] | BaseException | None
+
+
+def put_stop_aware(
+    buf: queue.Queue[Any],
     stop: threading.Event,
-    item: Path | BaseException | None,
+    item: Any,  # noqa: ANN401 Generic bounded-queue helper shared with harvest.
 ) -> bool:
+    """Enqueue `item` while polling `stop` so cancelled producers exit promptly."""
     while not stop.is_set():
         try:
             buf.put(item, timeout=0.2)
@@ -400,15 +458,70 @@ def _put_stop_aware(
     return False
 
 
-def _drain_fifo_queue(buf: queue.Queue[Path | BaseException | None]) -> None:
+def drain_queue(
+    buf: queue.Queue[Any],
+    *,
+    on_item: Callable[[Any], None] | None = None,
+) -> None:
+    """Drain all queued items without blocking, invoking `on_item` on each."""
     while True:
         try:
             rem = buf.get_nowait()
         except queue.Empty:
             break
-        if isinstance(rem, Path):
+        if on_item is not None:
+            on_item(rem)
+
+
+def _unlink_fifo_item(item: Any) -> None:  # noqa: ANN401 Queue drain callback.
+    if isinstance(item, tuple) and len(item) == 2:  # noqa: PLR2004 (Path, should_unlink).
+        path, should_unlink = item
+        if should_unlink and isinstance(path, Path):
             with contextlib.suppress(OSError):
-                rem.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
+
+
+def _local_file_url_path(url: str) -> Path | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "file":
+        return None
+    raw_path = urllib.request.url2pathname(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"//{parsed.netloc}{raw_path}"
+    return Path(raw_path)
+
+
+def _resolve_local_shard(url: str) -> Path | None:
+    local_p = _local_file_url_path(url)
+    if local_p is None:
+        return None
+    if not local_p.is_file():
+        msg = f"Local shard file does not exist: {local_p}"
+        raise FileNotFoundError(msg)
+    return local_p
+
+
+def _fifo_produce_one(
+    seq: int,
+    name_url: tuple[str, str],
+    *,
+    io_cfg: tuple[Path, Callable[[str, Path], None], bool],
+    state: tuple[queue.Queue[FifoItem], threading.Event],
+) -> bool:
+    fifo_dir, fetch, zero_copy_file = io_cfg
+    buf, stop = state
+    name, url = name_url
+    if zero_copy_file:
+        local_p = _resolve_local_shard(url)
+        if local_p is not None:
+            return put_stop_aware(buf, stop, (local_p, False))
+    dst = fifo_dir / f"{seq:08d}_{Path(name).name}"
+    fetch(url, dst)
+    if stop.is_set() or not put_stop_aware(buf, stop, (dst, True)):
+        with contextlib.suppress(OSError):
+            dst.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def _fifo_producer(
@@ -416,23 +529,24 @@ def _fifo_producer(
     *,
     fifo_dir: Path,
     fetch: Callable[[str, Path], None],
-    state: tuple[queue.Queue[Path | BaseException | None], threading.Event],
+    zero_copy_file: bool,
+    state: tuple[queue.Queue[FifoItem], threading.Event],
 ) -> None:
     buf, stop = state
+    io_cfg = (fifo_dir, fetch, zero_copy_file)
     try:
-        for seq, (name, url) in enumerate(shard_urls):
+        for seq, name_url in enumerate(shard_urls):
             if stop.is_set():
                 break
-            dst = fifo_dir / f"{seq:08d}_{Path(name).name}"
-            fetch(url, dst)
-            if not _put_stop_aware(buf, stop, dst):
-                with contextlib.suppress(OSError):
-                    dst.unlink(missing_ok=True)
+            if not _fifo_produce_one(seq, name_url, io_cfg=io_cfg, state=state):
                 break
+    except InterruptedError:
+        if not stop.is_set():
+            put_stop_aware(buf, stop, sys.exc_info()[1])
     except BaseException as exc:  # noqa: BLE001 Propagate the worker failure.
-        _put_stop_aware(buf, stop, exc)
+        put_stop_aware(buf, stop, exc)
     finally:
-        _put_stop_aware(buf, stop, None)
+        put_stop_aware(buf, stop, None)
 
 
 def stream_shards_fifo(
@@ -441,16 +555,24 @@ def stream_shards_fifo(
     fifo_dir: Path,
     max_slots: int = DEFAULT_FIFO_SLOTS,
     downloader: Callable[[str, Path], None] | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[Path]:
-    """Stream shards into a bounded FIFO directory and unlink each path after yield."""
+    """Stream shards via a bounded FIFO, unlinking downloaded copies after yield."""
     fifo_dir.mkdir(parents=True, exist_ok=True)
-    buf: queue.Queue[Path | BaseException | None] = queue.Queue(maxsize=max_slots)
-    stop = threading.Event()
-    fetch = partial(download_file, stop=stop) if downloader is None else downloader
+    buf: queue.Queue[FifoItem] = queue.Queue(maxsize=max_slots)
+    local_stop = threading.Event() if stop is None else stop
+    fetch = (
+        partial(download_file, stop=local_stop) if downloader is None else downloader
+    )
     worker = threading.Thread(
         target=_fifo_producer,
         args=(shard_urls,),
-        kwargs={"fifo_dir": fifo_dir, "fetch": fetch, "state": (buf, stop)},
+        kwargs={
+            "fifo_dir": fifo_dir,
+            "fetch": fetch,
+            "zero_copy_file": downloader is None,
+            "state": (buf, local_stop),
+        },
         daemon=True,
     )
     worker.start()
@@ -458,16 +580,18 @@ def stream_shards_fifo(
         while (item := buf.get()) is not None:
             if isinstance(item, BaseException):
                 raise item
+            path, should_unlink = item
             try:
-                yield item
+                yield path
             finally:
-                with contextlib.suppress(OSError):
-                    item.unlink(missing_ok=True)
+                if should_unlink:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
     finally:
-        stop.set()
-        _drain_fifo_queue(buf)
+        local_stop.set()
+        drain_queue(buf, on_item=_unlink_fifo_item)
         worker.join(timeout=5.0)
-        _drain_fifo_queue(buf)
+        drain_queue(buf, on_item=_unlink_fifo_item)
 
 
 def _session_start_monotonic(now_mono: float) -> float:
@@ -680,6 +804,24 @@ def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
             sys.stderr.flush()
 
 
+def _run_remote_targets(targets: list[tuple[str, Callable[[], None]]]) -> None:
+    errs: list[Exception] = []
+    perm_err: _PermanentSyncError | None = None
+    for label, fn in targets:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 Try every backup target before raising.
+            sys.stderr.write(f"[tierb.cloud] {label} sync failed: {exc}\n")
+            sys.stderr.flush()
+            if isinstance(exc, _PermanentSyncError) and perm_err is None:
+                perm_err = exc
+            errs.append(exc)
+    if perm_err is not None:
+        raise perm_err
+    if len(errs) == len(targets):
+        raise errs[0]
+
+
 def _make_remote_sync_fn(
     sync_dir: Path | None, hf_repo: str | None
 ) -> Callable[[Path], None] | None:
@@ -693,16 +835,7 @@ def _make_remote_sync_fn(
             targets.append(("Drive", partial(_atomic_copy, src, sync_dir / src.name)))
         if hf_repo is not None:
             targets.append(("HF", partial(_upload_to_hf, src, hf_repo, created)))
-        errs: list[Exception] = []
-        for label, fn in targets:
-            try:
-                fn()
-            except Exception as exc:  # noqa: BLE001 Try both backup destinations before raising.
-                sys.stderr.write(f"[tierb.cloud] {label} sync failed: {exc}\n")
-                sys.stderr.flush()
-                errs.append(exc)
-        if len(errs) == len(targets):
-            raise errs[0]
+        _run_remote_targets(targets)
 
     return _sync
 
@@ -798,18 +931,17 @@ def safe_colab_unassign() -> None:
         pass
 
 
-def export_inference_safetensors(  # noqa: PLR0913 Export metadata options are keyword-only.
+def export_inference_safetensors(
     model: JWSTFoundationBackbone,
     dst: Path,
     *,
     preset: str,
     seed: int | None = None,
     manifest_sha256: str = "",
-    strip_heads: bool | None = None,
 ) -> Path:
     """Export a BF16 inference-only safetensors milestone for HF PRO and laptop sync."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    drop_heads = model.cfg.stem_version == "v7" if strip_heads is None else strip_heads
+    drop_heads = model.cfg.stem_version == "v7"
     tensors = {
         k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         for k, v in model.state_dict().items()
@@ -928,17 +1060,15 @@ def _make_dummy_packed(
 def _expand_stream_pix_mask(
     sp_mask: torch.Tensor, stream_id: int, *, cfg: BackboneConfig | None = None
 ) -> torch.Tensor:
-    n_c = SW_NUM_TOKENS if cfg is None else cfg.n_core_tokens
-    if stream_id == 2:  # noqa: PLR2004 Stream 2 is wide.
-        start = 2 * n_c
-        n_tok = SW_NUM_TOKENS if cfg is None else cfg.n_wide_tokens
-        side = PATCH_SIDE if cfg is None else cfg.wide_grid_side
-        patch_px = PATCH_SIDE if cfg is None else cfg.patch_size_wide
+    if cfg is None:
+        start, n_tok, side, patch_px = (
+            stream_id * SW_NUM_TOKENS,
+            SW_NUM_TOKENS,
+            PATCH_SIDE,
+            PATCH_SIDE,
+        )
     else:
-        start = stream_id * n_c
-        n_tok = n_c
-        side = PATCH_SIDE if cfg is None else cfg.core_grid_side
-        patch_px = PATCH_SIDE if cfg is None else cfg.patch_size_core
+        start, n_tok, side, patch_px = cfg.stream_layout(stream_id)
     patch = sp_mask[:, start : start + n_tok].view(-1, side, side)
     expanded = patch.repeat_interleave(patch_px, dim=1).repeat_interleave(
         patch_px, dim=2
@@ -1056,7 +1186,9 @@ def _drop_leaking_twins(
     """Hide the wide twins of NIRCam LW filters for objects whose LW arm is masked."""
     n_c = SW_NUM_TOKENS if cfg is None else cfg.n_core_tokens
     lw_hidden = sp_mask[:, n_c : 2 * n_c].all(dim=1)
-    is_twin = (packed.stream_id == 2) & (packed.m_opt[:, 0] < LOG_NIRCAM_MAX)  # noqa: PLR2004 Stream 2 is wide.
+    is_twin = (packed.stream_id == WIDE_STREAM_ID) & (
+        packed.m_opt[:, 0] < LOG_NIRCAM_MAX
+    )
     return _slice_packed(packed, ~(lw_hidden[packed.batch_idx] & is_twin))
 
 
@@ -1084,25 +1216,6 @@ def _dense_patch_health(
         return {"r_eff": r_eff, "p2c": float(cos.mean())}
 
 
-def _stream_patch_snr_active(
-    sig: torch.Tensor,
-    wht: torch.Tensor,
-    slot: torch.Tensor,
-    *,
-    shape_spec: tuple[int, int, int, int],
-) -> torch.Tensor:
-    bsz, n_grp, side, p_px = shape_spec
-    best = torch.zeros((n_grp, side * side), device=sig.device)
-    if sig.shape[0] > 0:
-        num = sig.reshape(-1, side, p_px, side, p_px).sum(dim=(2, 4)).flatten(1)
-        den = wht.reshape(-1, side, p_px, side, p_px).sum(dim=(2, 4)).flatten(1)
-        snr = num / den.clamp(min=1e-12).sqrt()
-        best = best.scatter_reduce(
-            0, slot[:, None].expand_as(snr), snr, "amax", include_self=True
-        )
-    return (best > V7_PATCH_ACTIVE_SNR).reshape(bsz, -1)
-
-
 def _active_dense_vis_mask(
     packed: PackedBandInputs,
     keep_rec: torch.Tensor,
@@ -1119,17 +1232,19 @@ def _active_dense_vis_mask(
     valid = (packed.wht_cal > 0.0) & torch.isfinite(packed.flux_ref)
     wht = torch.where(valid, packed.wht_cal, 0.0).float()
     sig = torch.where(valid, packed.flux_ref, 0.0).float() * wht
-    core_i = torch.nonzero(packed.stream_id < 2, as_tuple=False).flatten()  # noqa: PLR2004 Stream 2 is wide.
-    wide_i = torch.nonzero(packed.stream_id == 2, as_tuple=False).flatten()  # noqa: PLR2004 Stream 2 is wide.
+    core_i = torch.nonzero(
+        packed.stream_id < NUM_CORE_STREAMS, as_tuple=False
+    ).flatten()
+    wide_i = torch.nonzero(packed.stream_id == WIDE_STREAM_ID, as_tuple=False).flatten()
     active = torch.cat(
         [
-            _stream_patch_snr_active(
+            active_stream_patches(
                 sig[core_i],
                 wht[core_i],
                 packed.batch_idx[core_i] * 2 + packed.stream_id[core_i],
                 shape_spec=(bsz, bsz * 2, cfg.core_grid_side, cfg.patch_size_core),
             ),
-            _stream_patch_snr_active(
+            active_stream_patches(
                 sig[wide_i],
                 wht[wide_i],
                 packed.batch_idx[wide_i],
@@ -1222,14 +1337,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Engine 1 forward collects e
     sp_mask = _sample_jepa_spatial_mask(s_packed, device, cfg=cfg)
     s_packed = _drop_leaking_twins(s_packed, sp_mask, cfg=cfg)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
-    coords = unified_physical_rope_coords(
-        device,
-        torch.float32,
-        num_band_tokens=nbt,
-        patch_size_core=cfg.patch_size_core,
-        patch_size_wide=cfg.patch_size_wide,
-        num_control_tokens=cfg.num_control_tokens,
-    )
+    coords = cfg.rope_coords(device, torch.float32)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
             s_packed, spatial_mask=sp_mask, return_readouts=False
@@ -1382,15 +1490,6 @@ def _make_state_writer(
         torch.save(payload, path)
 
     return _write
-
-
-def _configure_cuda_tf32(device: torch.device) -> None:
-    if device.type == "cuda":
-        from jwst_peculiar.tierb.deploy_laptop import (  # noqa: PLC0415 Avoid import cycle with stage_e34.
-            configure_cuda_runtime,
-        )
-
-        configure_cuda_runtime()
 
 
 def scheduled_lr(step: int, max_steps: int, base_lr: float) -> float:
@@ -1551,7 +1650,8 @@ def _init_training_state(  # noqa: PLR0913 Init-weights, seed, and optim are key
     seed: int | None = None,
     optim: str = "adamw",
 ) -> _TrainState:
-    _configure_cuda_tf32(device)
+    if device.type == "cuda":
+        configure_cuda_runtime()
     cfg = replace(BACKBONE_PRESETS[preset], grad_checkpointing=grad_checkpointing)
     student = JWSTFoundationBackbone(cfg).to(device)
     teacher = JWSTFoundationBackbone(cfg).to(device)
@@ -2082,7 +2182,6 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             optim=args.optim,
             wht_ph_weight=args.wht_ph_weight,
             vjepa_dense_weight=args.vjepa_dense_weight,
-            num_workers=args.num_workers,
         )
         out = train_steps(
             preset=args.preset,

@@ -908,8 +908,8 @@ def _score_sed_chunk(
     has_lrd = len(bank["lrd"]) > 0
     line_eligible = eligible & _line_support_mask(ctx)
     return {
-        "lrd": _break_bf(z_lrd, z_null, eligible=eligible, has_templates=has_lrd),
-        "brown_dwarf": _safe_log_bf(z_bd, z_null, eligible),
+        "lrd": _break_bf(z_lrd, z_null_line, eligible=eligible, has_templates=has_lrd),
+        "brown_dwarf": _safe_log_bf(z_bd, z_null_line, eligible),
         "lrd_vs_bd": _break_bf(z_lrd, z_bd, eligible=eligible, has_templates=has_lrd),
         "dropout_z10": _break_bf(
             _one_param_log_evidence(ctx, bank["dropout_z10"]),
@@ -919,7 +919,7 @@ def _score_sed_chunk(
         ),
         "balmer_break": _break_bf(
             _one_param_log_evidence(ctx, bank["balmer_break"]),
-            z_null,
+            z_null_line,
             eligible=eligible,
             has_templates=len(bank["balmer_break"]) > 0,
         ),

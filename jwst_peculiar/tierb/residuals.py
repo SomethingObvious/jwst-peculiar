@@ -1221,12 +1221,20 @@ def _psf_support_mask(
         for b in range(z_res.shape[0])
     ])
     supp = np.where(z_res >= 0.0, pos_s, neg_s)
-    multi_band = np.sum(abs_z > _CR_Z_THRESH, axis=0) >= _TWO_RINGS
+    # Require same-sign >= 2-band coincidence so a 1-pixel CR whose cross-arm
+    # context produces an opposite-sign echo in another arm never self-exempts.
+    same_sign_multi = (
+        (z_res >= 0.0)
+        & (np.sum(z_res > _CR_Z_THRESH, axis=0)[None, :, :] >= _TWO_RINGS)
+    ) | (
+        (z_res < 0.0)
+        & (np.sum(z_res < -_CR_Z_THRESH, axis=0)[None, :, :] >= _TWO_RINGS)
+    )
     cr_peak = (
         (abs_z > _CR_Z_THRESH)
         & (abs_z == peak)
         & (supp < _TWO_RINGS)
-        & ~multi_band[None, :, :]
+        & ~same_sign_multi
     )
     cr_halo = (
         maximum_filter(
@@ -1348,7 +1356,7 @@ def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundl
         arc_opts=(arc_iso_ratio, arc_pt_mask_size, has_core),
     )
     s_chrom = np.asarray(maps["s_chrom"], dtype=np.float64)
-    chrom_ok = np.any(psf_ok, axis=0) & near_mask & chrom_inner_mask
+    chrom_ok = np.all(psf_ok, axis=0) & near_mask & chrom_inner_mask
     off_chrom = float(np.max(np.where(chrom_ok, np.abs(s_chrom), 0.0)))
     return np.array(
         [s_pt_xband, s_pt_intra, s_arc_best, z_chi2_best, max(off_chrom, beam_chrom)],

@@ -225,8 +225,6 @@ def _prepare_unet_phase_input(  # noqa: PLR0913 Phase input with optional hoiste
                 else:
                     cross, has_c = cached_ctx
                 cross = cross.to(dtype=vis.dtype)
-                if cross_arm_mode == "masked_ctx":
-                    cross = cross * c_m
                 has_c = has_c.to(dtype=meta.dtype)
             vis = torch.cat([vis, cross], dim=1)
             meta = torch.cat([meta, has_c], dim=1)

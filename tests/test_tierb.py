@@ -6158,3 +6158,30 @@ def test_r5_wave0_head4_and_redirect_auth(tmp_path: Path) -> None:
     ).prepare()
     sess.rebuild_auth(redir, resp)
     assert "Authorization" not in redir.headers
+
+
+def test_r5_cr_cross_arm_echo_and_chrom_mask() -> None:
+    """Verify 1-px CR with opposite-sign cross-arm echo stays masked in E3C."""
+    from jwst_peculiar.tierb import residuals as res_mod
+
+    z_res = np.zeros((4, 32, 32), dtype=np.float64)
+    z_res[0, 16, 16] = 25.0
+    z_res[1, 16, 16] = -5.0  # opposite-sign cross-arm echo must not exempt CR
+    psf_ok = vars(res_mod)["_psf_support_mask"](z_res)
+    assert not bool(psf_ok[0, 16, 16])
+    maps = {
+        "s_pt": z_res.astype(np.float32),
+        "s_arc": np.zeros_like(z_res, dtype=np.float32),
+        "s_arc_iso": np.zeros_like(z_res, dtype=np.float32),
+        "z_chi2": np.zeros_like(z_res, dtype=np.float32),
+        "s_chrom": np.where(z_res[0] > 10.0, 20.0, 0.0).astype(np.float32),
+        "z_res": z_res.astype(np.float32),
+    }
+    mask_all = np.ones((32, 32), dtype=np.bool_)
+    row = res_mod.summarize_e3c_v7(maps, near_mask=mask_all, chrom_inner_mask=mask_all)
+    assert float(row[4]) == 0.0
+    # Same-sign 2-band compact source (e.g. sharp SW star) stays exempt.
+    z_star = np.zeros((4, 32, 32), dtype=np.float64)
+    z_star[0, 16, 16] = 20.0
+    z_star[1, 16, 16] = 18.0
+    assert bool(vars(res_mod)["_psf_support_mask"](z_star)[0, 16, 16])

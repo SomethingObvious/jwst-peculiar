@@ -332,16 +332,13 @@ def _dpp_select(
 def _log1p_norm(sv: Floats) -> Floats:
     lo = float(np.quantile(sv, 0.01))
     sv_c = np.maximum(sv, lo)
-    # Cap at q995 + 6 so one extreme outlier cannot compress genuine anomalies to 1.0.
-    hi_cap = float(np.quantile(sv_c, 0.995)) + 6.0
-    hi = min(float(np.max(sv_c)), hi_cap)
-    if hi <= lo:
+    # Anchor the scale at q995 + 6 so one extreme outlier cannot crush real
+    # anomalies while remaining strictly monotone in sv_c at the top of the tail.
+    hi_ref = min(float(np.max(sv_c)), float(np.quantile(sv_c, 0.995)) + 6.0)
+    if hi_ref <= lo:
         return np.zeros(len(sv), dtype=float)
-    denom = max(math.log1p(hi - lo), EPS)
-    return np.asarray(
-        np.clip(np.log1p(np.minimum(sv_c, hi) - lo) / denom, 0.0, 1.0),
-        dtype=float,
-    )
+    denom = max(math.log1p(hi_ref - lo), EPS)
+    return np.asarray(np.log1p(sv_c - lo) / denom, dtype=float)
 
 
 def _adaptive_group_cap(groups: Ints, take: int) -> int:
@@ -419,7 +416,8 @@ def greedy_dpp(
     if take == 0:
         return []
     theta = float(np.clip(quality_weight, DPP_MIN_WEIGHT, DPP_MAX_WEIGHT))
-    q = np.exp(np.minimum(0.5 * (theta / (1.0 - theta)) * _log1p_norm(s[idx]), 50.0))
+    log_q = 0.5 * (theta / (1.0 - theta)) * _log1p_norm(s[idx])
+    q = np.exp(np.maximum(log_q - float(np.max(log_q)), -10.0))
     g_sub = np.asarray(group_ids, dtype=np.intp)[idx] if group_ids is not None else None
     cap = _adaptive_group_cap(g_sub, take) if g_sub is not None else 0
     pool_limit = max(DPP_POOL_MIN, DPP_POOL_MULT * take)

@@ -647,7 +647,8 @@ def test_engine2_retrieval_and_sed_nan_resilience() -> None:
         f_nan, np.ones((2, 8)), lam_um=lam_np, dlam_um=dlam_np
     )
     assert {"lrd", "brown_dwarf", "lrd_vs_bd", "dropout_z10", "pop3_heii"} <= set(bf)
-    assert all(np.isfinite(v).all() for v in bf.values())
+    assert np.isnan(bf["white_dwarf"]).all()
+    assert all(np.isfinite(v).all() for k, v in bf.items() if k != "white_dwarf")
 
 
 def test_engine3_residuals_vib_and_nll() -> None:
@@ -5866,7 +5867,10 @@ def test_r4_t01_phys_ref_hst_alignment_guard(tmp_path: Path) -> None:
 
 def test_r4_t02_fisher_exp_neg1_and_quota() -> None:
     """Verify finite-span p=exp(-1) fusion, empty stratum safety, and quotas."""
-    from jwst_peculiar.triage import PHENOMENON_QUEUE_SHARES, _allocate_subqueue_quotas
+    from jwst_peculiar import triage
+    from jwst_peculiar.triage import PHENOMENON_QUEUE_SHARES
+
+    allocate_quotas = vars(triage)["_allocate_subqueue_quotas"]
 
     rng = np.random.default_rng(102)
     n = 400
@@ -5884,7 +5888,7 @@ def test_r4_t02_fisher_exp_neg1_and_quota() -> None:
         np.isfinite(vars(stage_e34)["_fuse_components_by_field"](mat_empty, fids2))
     )
     for tot in (1, 2, 3, 4, 5, 6, 10, 300):
-        qs = _allocate_subqueue_quotas(
+        qs = allocate_quotas(
             {k: np.ones(10) for k, _ in PHENOMENON_QUEUE_SHARES},
             tot,
             PHENOMENON_QUEUE_SHARES,

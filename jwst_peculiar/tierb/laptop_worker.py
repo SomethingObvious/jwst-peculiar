@@ -1185,7 +1185,7 @@ def _assemble_ensemble_payload(
         "rho_art_seeds": rho_seeds,
         "u_unet": u_unet_mi,
         "e3c_scores": unet_e3c,
-        "z": z.astype(np.float32),
+        "z": z,
         "quarantine": quar,
         "quarantine_seeds": flags,
         "ref_overlap_dropped": np.array([s[2] for s in scored], dtype=np.int64),

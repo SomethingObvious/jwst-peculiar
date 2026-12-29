@@ -2372,8 +2372,9 @@ def test_program_mask_shares_survey_prefix() -> None:
         z_cls=rng.normal(0.0, 1.0, (4, 8)).astype(np.float32),
         u_obs=np.zeros((4, NUISANCE_DIM), dtype=np.float64),
     )
-    steer = SimpleNamespace(z_ref=z_ref, z_blind=bl.z_cls)
-    scores, n_nan = vars(stage_e34)["_cohort_ood"](ref, bl, steer)
+    scores, _, n_nan = vars(stage_e34)["_cohort_ood"](
+        ref, bl, z_ref=z_ref, z_blind=bl.z_cls
+    )
     assert n_nan == 0
     assert np.isfinite(scores).all()
 

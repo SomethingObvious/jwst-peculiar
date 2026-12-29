@@ -1258,7 +1258,7 @@ def _unpack_sample_full(
             dec_a = np.array([dec], dtype=np.float64)
             if bool(_BLIND_GUARD.is_blind_locked(ra_a, dec_a)[0]):
                 msg = (
-                    f"{source_label} lies in a blind lockout cone (including v7 "
+                    f"{source_label} lies in a blind cone (including v7 "
                     "MINERVA-UDS/MACS 1423 lockouts). Re-harvest a clean manifest."
                 )
                 raise RuntimeError(msg)

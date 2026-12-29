@@ -377,6 +377,19 @@ def _build_download_request(url: str) -> urllib.request.Request:
     return req
 
 
+def _call_fetch(
+    req: urllib.request.Request,
+    tmp: Path,
+    dst: Path,
+    *,
+    stop: threading.Event | None,
+) -> None:
+    if stop is None:
+        _fetch_once(req, tmp, dst)
+    else:
+        _fetch_once(req, tmp, dst, stop=stop)
+
+
 def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -> None:
     """Download `url` atomically to `dst` with retries and Content-Length checks."""
     req = _build_download_request(url)
@@ -384,7 +397,7 @@ def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -
     dst.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(8):
         try:
-            _fetch_once(req, tmp, dst, stop=stop)
+            _call_fetch(req, tmp, dst, stop=stop)
         except InterruptedError:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)

@@ -49,6 +49,7 @@ from jwst_peculiar.tierb.cloud import (
     file_sha256,
     git_sha,
     stream_shards_fifo,
+    url_basename,
 )
 from jwst_peculiar.tierb.deploy_laptop import (
     PASS_NAMES,
@@ -1204,6 +1205,19 @@ def _load_checked_veto(spec: dict[str, Any]) -> PhysicalArtifactVeto | None:
     if not veto_p:
         return None
     veto = PhysicalArtifactVeto.load(Path(veto_p))
+    min_lso = 60.0
+    if veto.lso_radius_arcsec is not None and veto.lso_radius_arcsec < min_lso:
+        msg = (
+            f"veto_model lso_radius_arcsec={veto.lso_radius_arcsec:.1f} "
+            f"is below the {min_lso:.0f}-arcsec leave-survey-out floor."
+        )
+        raise ValueError(msg)
+    if spec.get("require_lso_veto") and veto.lso_radius_arcsec is None:
+        msg = (
+            "veto_model is missing lso_radius_arcsec while require_lso_veto=True; "
+            "refit with PhysicalArtifactVeto.fit_leave_survey_out()."
+        )
+        raise ValueError(msg)
     if spec.get("veto_pi_tail") is not None:
         pt = float(np.clip(float(spec["veto_pi_tail"]), 1e-4, 1.0 - 1e-4))
         want = math.log(pt / (1.0 - pt))
@@ -2013,6 +2027,24 @@ def _validate_phys_null_ref_shards(spec: dict[str, Any]) -> None:
             raise FileNotFoundError(msg)
 
 
+def _validate_holdout_disjoint(spec: dict[str, Any]) -> None:
+    raw_holdout = spec.get("holdout_null_ref")
+    if not raw_holdout:
+        return
+    hold_urls = json.loads(Path(raw_holdout).read_bytes()).get("train", [])
+    ref_urls = json.loads(Path(spec["ref"]).read_bytes()).get("train", [])
+    overlap = sorted(
+        {url_basename(str(u)) for u in hold_urls}
+        & {url_basename(str(u)) for u in ref_urls}
+    )
+    if overlap:
+        msg = (
+            f"holdout_null_ref shares {len(overlap)} training shard(s) with ref "
+            f"(e.g. {overlap[0]})."
+        )
+        raise ValueError(msg)
+
+
 def _validate_paired_and_aux(
     spec: dict[str, Any], bb_dim_by_sha: dict[str, int]
 ) -> None:
@@ -2033,6 +2065,7 @@ def _validate_paired_and_aux(
     for hst_k in ("hst_sidecar", "hst_sidecar_ref", "hst_sidecar_blind"):
         if raw_hst := spec.get(hst_k):
             validate_hst_sidecar(Path(raw_hst))
+    _validate_holdout_disjoint(spec)
     if spec.get("phys_null_ref"):
         _validate_phys_null_ref_shards(spec)
     _load_checked_veto(spec)

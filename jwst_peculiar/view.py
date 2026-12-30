@@ -107,12 +107,13 @@ def _evidence(row: pd.Series[Any]) -> dict[str, Any]:
         if isinstance(triage_raw, str) and triage_raw.strip()
         else ""
     )
+    tier_b = "panels" in nums
     return {
         **nums,
         **({"axes": axes} if axes else {}),
         **({"sed": sed} if sed is not None else {}),
-        **({"lane": lane} if lane else {}),
-        **({"triage": triage} if triage else {}),
+        **({"lane": lane} if lane and tier_b else {}),
+        **({"triage": triage} if triage and tier_b else {}),
         **(
             {"flagged": True}
             if pd.notna(flagged) and str(flagged).strip().lower() in TRUTHY

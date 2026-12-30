@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw
 from scipy.special import log_ndtr
 
 from jwst_peculiar.compact import write_compact_outputs
-from jwst_peculiar.config import MIRI_MIN_UM, Config, written
+from jwst_peculiar.config import MIRI_MIN_UM, SW_LW_SPLIT_UM, Config, written
 from jwst_peculiar.cut import asinh_to_uint8
 from jwst_peculiar.server import serve
 from jwst_peculiar.tierb.backbone import NUM_CORE_STREAMS
@@ -48,7 +48,7 @@ from jwst_peculiar.tierb.stage_e34 import (
     phys_shard_cache_paths,
     read_shard_digests,
 )
-from jwst_peculiar.verdicts import read_verdicts
+from jwst_peculiar.verdicts import TRUTHY, read_verdicts
 from jwst_peculiar.view import ObjectBundle
 
 if TYPE_CHECKING:
@@ -66,7 +66,6 @@ STAMP_PIX = 0.03
 HALF = 0.96
 MATCH_ARCSEC = 0.3
 MIN_PEAK_SNR = 10.0
-CHROM_SW_CUT_UM = 2.4
 CHROM_MIN_SNR = 8.0
 CHROM_AP_PX = 5.0
 CHROM_SKY_IN_PX = 12.0
@@ -343,11 +342,9 @@ def chromatic_offset_mas(sample: Sample) -> tuple[float, bool]:
     stream = sample["stream_id"].numpy()
     lam = 2.0 * np.exp(sample["m_opt"].numpy()[:, 0].astype(np.float64))
     core = stream < NUM_CORE_STREAMS
-    sw = _arm_centroid_and_snr(
-        flux, wht, np.flatnonzero(core & (lam < CHROM_SW_CUT_UM))
-    )
+    sw = _arm_centroid_and_snr(flux, wht, np.flatnonzero(core & (lam < SW_LW_SPLIT_UM)))
     lw = _arm_centroid_and_snr(
-        flux, wht, np.flatnonzero(core & (lam >= CHROM_SW_CUT_UM))
+        flux, wht, np.flatnonzero(core & (lam >= SW_LW_SPLIT_UM))
     )
     if sw is None or lw is None:
         return math.nan, False
@@ -487,11 +484,14 @@ def _row_entry(  # noqa: PLR0913 Explicit report, photometry, and optional HST s
     why = "The artefact gate took this object out of the ranking."
     lane_str = str(r.get("lane", ""))
     if "lane" in r:
-        n_clean = max(int(report["n_blind"]) - int(report.get("quarantined", 0)), 1)
-        lane_desc = lanes.get(lane_str, f"a pick from {lane_str}")
+        denom = (
+            max(int(report["n_blind"]), 1)
+            if bool(r["quarantine"])
+            else max(int(report["n_blind"]) - int(report.get("quarantined", 0)), 1)
+        )
         why = (
-            f"This is {lane_desc}, and number {int(r['combined_rank']):,} "
-            f"of {n_clean:,} by combined score."
+            f"This is {lanes.get(lane_str, f'a pick from {lane_str}')}, and number "
+            f"{int(r['combined_rank']):,} of {denom:,} by combined score."
         )
     if report.get("ax3_gallery", "none") != "none":
         text += f" Its NIRSpec surprise is {ax3:.1f}, which the score leaves out."
@@ -549,12 +549,23 @@ def _nanmean_seeds(z_arr: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float
     arr = np.asarray(z_arr, dtype=np.float64)
     ok = np.isfinite(arr)
     if bool(ok.all()):
-        return np.asarray(arr.mean(axis=0), dtype=np.float64)
-    cnt = np.sum(ok, axis=0)
-    tot = np.sum(np.where(ok, arr, 0.0), axis=0)
-    return np.asarray(
-        np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan), dtype=np.float64
-    )
+        mean = np.asarray(arr.mean(axis=0), dtype=np.float64)
+    else:
+        cnt = np.sum(ok, axis=0)
+        tot = np.sum(np.where(ok, arr, 0.0), axis=0)
+        mean = np.asarray(
+            np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan), dtype=np.float64
+        )
+    # Averaging imperfectly correlated unit-variance seed z-scores shrinks std < 1;
+    # re-standardise seed-dependent rows (0..2) so -log10 p stays calibrated.
+    if arr.ndim == 3 and arr.shape[0] > 1 and mean.shape[1] >= 2:  # noqa: PLR2004 Multi-seed cube.
+        for row_idx in range(min(3, mean.shape[0])):
+            fin = np.isfinite(mean[row_idx])
+            if int(np.sum(fin)) >= 2:  # noqa: PLR2004 Need spread to scale.
+                sd = float(np.std(mean[row_idx, fin]))
+                if math.isfinite(sd) and sd > 1e-6:  # noqa: PLR2004 Guard degenerate row.
+                    mean[row_idx, fin] = mean[row_idx, fin] / sd
+    return mean
 
 
 def _nanmax_pair(a: float, b: float) -> float:
@@ -966,11 +977,22 @@ def export_queue_viewer_bundle(  # noqa: PLR0913 Explicit export paths and cache
                         chrom[sid] = (math.nan, False)
                 if len(written_sids) >= len(keep_sids):
                     break
+            _assert_all_sids_written(keep_sids, written_sids)
     finally:
         shutil.rmtree(fifo_dir, ignore_errors=True)
     _export_queue_band_phot(score_s0_npz, keep_sids, out_dir)
     _export_queue_hst_sidecar(hst_sidecar, keep_sids, out_dir)
     return chrom
+
+
+def _assert_all_sids_written(keep_sids: set[str], written_sids: set[str]) -> None:
+    missing = sorted(keep_sids - written_sids)
+    if missing:
+        msg = (
+            f"queue_stamps.tar export missed {len(missing)} of "
+            f"{len(keep_sids)} keep_sids (e.g. {', '.join(missing[:5])})."
+        )
+        raise RuntimeError(msg)
 
 
 def _load_contact_sheet_samples(
@@ -1215,6 +1237,17 @@ def _format_mw_summary(raw_mw: Any, raw_p: Any) -> str:  # noqa: ANN401 JSON/CSV
     return f"MW: {mw_txt}"
 
 
+def _is_truthy(val: Any) -> bool:  # noqa: ANN401 JSON/CSV cell.
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    if isinstance(val, (int, float, np.number)):
+        fval = float(val)
+        return math.isfinite(fval) and fval != 0.0
+    return str(val).strip().lower() in TRUTHY
+
+
 def _format_triage_desc(row: Mapping[str, Any]) -> str:
     segs: list[str] = []
     status = _clean_text_val(row.get("triage_status"))
@@ -1223,7 +1256,7 @@ def _format_triage_desc(row: Mapping[str, Any]) -> str:
         mid = _clean_text_val(row.get("triage_match_id"))
         detail = f"{status} ({cat} {mid})".strip() if (cat or mid) else status
         segs.append(f"Triage: {detail}")
-    if bool(row.get("has_wfss_coverage")):
+    if _is_truthy(row.get("has_wfss_coverage")):
         wfss = _clean_text_val(row.get("wfss_obs_ids"))
         segs.append(f"WFSS: {wfss}" if wfss else "WFSS: covered")
     mw_seg = _format_mw_summary(row.get("mw_matches"), row.get("mw_best_p_chance"))
@@ -1238,7 +1271,9 @@ def _format_triage_desc(row: Mapping[str, Any]) -> str:
         try:
             c_val = float(chrom)
             if math.isfinite(c_val):
-                flag_s = " blend-flag" if bool(row.get("chromatic_blend_flag")) else ""
+                flag_s = (
+                    " blend-flag" if _is_truthy(row.get("chromatic_blend_flag")) else ""
+                )
                 segs.append(f"Chromatic: {c_val:.1f} mas{flag_s}")
         except ValueError:
             pass

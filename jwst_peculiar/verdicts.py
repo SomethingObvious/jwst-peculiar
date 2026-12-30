@@ -74,7 +74,7 @@ def _take(lock: Path) -> int:
                 perm_misses = 0
             if _reap_stale(lock):
                 continue
-            if time.monotonic() - start > 2 * STALE_LOCK:
+            if time.monotonic() - start > 1.2 * STALE_LOCK:
                 msg = f"{lock} is held by another viewer or the folder is read-only."
                 raise OSError(msg) from None
             time.sleep(0.02)

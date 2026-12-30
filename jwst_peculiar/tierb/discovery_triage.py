@@ -128,7 +128,11 @@ def _match_one_catalog(
 
 
 def _candidate_sky_and_isolation(
-    ra_deg: Floats, dec_deg: Floats, n: int
+    ra_deg: Floats,
+    dec_deg: Floats,
+    n: int,
+    *,
+    all_sky: tuple[Floats, Floats] | None = None,
 ) -> tuple[Floats, list[bool]]:
     if len(ra_deg) != n or len(dec_deg) != n:
         msg = "sample_ids, ra_deg, and dec_deg must share length."
@@ -140,20 +144,31 @@ def _candidate_sky_and_isolation(
         raise ValueError(msg)
     q_xyz = sky_xyz(ra_arr, dec_arr)
     iso_chord = chord_from_arcsec(ISOLATION_RADIUS_ARCSEC)
+    if all_sky is not None and len(all_sky[0]) > 0:
+        a_ra = np.asarray(all_sky[0], dtype=np.float64)
+        a_dec = np.asarray(all_sky[1], dtype=np.float64)
+        if len(a_ra) != len(a_dec):
+            msg = "all_sky RA and Dec arrays must share length."
+            raise ValueError(msg)
+        fin = np.isfinite(a_ra) & np.isfinite(a_dec)
+        ref_xyz = sky_xyz(a_ra[fin], a_dec[fin]) if bool(np.any(fin)) else q_xyz
+    else:
+        ref_xyz = q_xyz
     counts = np.asarray(
-        cKDTree(q_xyz).query_ball_point(q_xyz, r=iso_chord, return_length=True),
+        cKDTree(ref_xyz).query_ball_point(q_xyz, r=iso_chord, return_length=True),
         dtype=np.intp,
     )
     return q_xyz, [bool(c <= 1) for c in counts.tolist()]
 
 
-def triage_candidates(
+def triage_candidates(  # noqa: PLR0913 Explicit catalogue, epoch, and full-sky inputs.
     sample_ids: list[str],
     ra_deg: Floats,
     dec_deg: Floats,
     *,
     catalogs: Sequence[CatalogSpec],
     obs_epoch: float = 2024.0,
+    all_sky: tuple[Floats, Floats] | None = None,
 ) -> list[dict[str, Any]]:
     """Cross-match candidates against pinned JWST/external/Gaia catalogues."""
     n = len(sample_ids)
@@ -162,7 +177,7 @@ def triage_candidates(
             msg = "sample_ids, ra_deg, and dec_deg must share length."
             raise ValueError(msg)
         return []
-    q_xyz, isolated = _candidate_sky_and_isolation(ra_deg, dec_deg, n)
+    q_xyz, isolated = _candidate_sky_and_isolation(ra_deg, dec_deg, n, all_sky=all_sky)
     best_sep = np.full(n, np.inf, dtype=np.float64)
     best_spec = [False] * n
     best_cat = [""] * n

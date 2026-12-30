@@ -1023,13 +1023,17 @@ def test_f24_prepilot_viewer_axes_lru_and_readonly_fastfail(
     assert abs(float(row["axis_E1_embedding"]) - 3.0) < 0.02
     assert float(row["axis_E4_tension"]) < 0.05  # negative z=-1.5 not clamped by z[6]=0
 
-    # 2. _evidence plumbs lane/triage only when present (0 extra keys on Tier A)
+    # 2. _evidence plumbs lane/triage strictly on Tier B rows (panels present)
     ev_v7 = view_mod._evidence(
-        pd.Series({"lane": "Q4_miri_obscured", "triage_status": "no match found"})
+        pd.Series({
+            "panels": 4,
+            "lane": "Q4_miri_obscured",
+            "triage_status": "no match found",
+        })
     )
     assert ev_v7["lane"] == "Q4_miri_obscured"
     assert ev_v7["triage"] == "no match found"
-    ev_a = view_mod._evidence(pd.Series({"score": 1.0}))
+    ev_a = view_mod._evidence(pd.Series({"score": 1.0, "lane": "tail"}))
     assert "lane" not in ev_a
     assert "triage" not in ev_a
 
@@ -1042,3 +1046,99 @@ def test_f24_prepilot_viewer_axes_lru_and_readonly_fastfail(
     with pytest.raises(OSError, match="read-only"):
         verd_mod.save_verdict(tmp_path, "src_0", "interesting")
     assert time.monotonic() - t0 < 0.5
+
+
+def test_claude1_viewer_triage_and_seed_scale() -> None:
+    """Verify viewer triage NaNs, Q0 denominator, seed z-scale, and isolation."""
+    from jwst_peculiar.tierb import view_run as vr_mod
+    from jwst_peculiar.tierb.discovery_triage import triage_candidates
+
+    desc_nan = vr_mod._format_triage_desc({
+        "has_wfss_coverage": float("nan"),
+        "chromatic_offset_mas": 12.0,
+        "chromatic_blend_flag": float("nan"),
+    })
+    assert "WFSS" not in desc_nan
+    assert "blend-flag" not in desc_nan
+    rng = np.random.default_rng(7)
+    shared = rng.standard_normal(500)
+    z_cube = np.zeros((2, 7, 500), dtype=np.float64)
+    z_cube[0, 0] = 0.8 * shared + 0.6 * rng.standard_normal(500)
+    z_cube[1, 0] = 0.8 * shared + 0.6 * rng.standard_normal(500)
+    zm = vr_mod._nanmean_seeds(z_cube)
+    assert abs(float(np.std(zm[0])) - 1.0) < 1e-6
+    q0_row = vr_mod._ensemble_row(
+        0,
+        0,
+        "Q0_quarantine_audit",
+        ens={
+            "ids": ["src_0"],
+            "fields": ["f0"],
+            "ra": np.array([150.0]),
+            "dec": np.array([2.0]),
+            "comb": np.array([1.0]),
+            "ranks": np.array([98]),
+            "rho": np.array([0.9]),
+            "quar": np.array([True]),
+            "z_mean": np.zeros((7, 1), dtype=np.float64),
+            "is_v7": True,
+            "report": {"n_blind": 100, "quarantined": 10, "ax3_gallery": "none"},
+        },
+        phot={},
+    )
+    assert "of 100 by combined score." in str(q0_row["description"])
+    tr_iso = triage_candidates(
+        ["cand_0"],
+        np.array([150.0]),
+        np.array([2.0]),
+        catalogs=[],
+        all_sky=(np.array([150.0, 150.0 + 0.5 / 3600.0]), np.array([2.0, 2.0])),
+    )
+    assert tr_iso[0]["isolated_1as"] is False
+
+
+def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
+    """Verify LSO radius persistence, >=60 arcsec enforcement, and holdout check."""
+    from jwst_peculiar.tierb import laptop_worker as lw_mod
+    from jwst_peculiar.tierb.manifold import PhysicalArtifactVeto
+
+    rng = np.random.default_rng(11)
+    x_v = np.vstack([rng.normal(-2.0, 0.3, (20, 4)), rng.normal(2.0, 0.3, (20, 4))])
+    y_v = np.array([False] * 20 + [True] * 20)
+    sky_l = (np.linspace(10.0, 10.1, 40), np.zeros(40))
+    far = (np.array([50.0]), np.array([0.0]))
+    vp_ok = (
+        PhysicalArtifactVeto()
+        .fit_leave_survey_out(
+            x_v, y_v, label_sky=sky_l, survey_sky=far, radius_arcsec=60.0
+        )[0]
+        .save(tmp_path / "veto_ok.json")
+    )
+    assert PhysicalArtifactVeto.load(vp_ok).lso_radius_arcsec == 60.0
+    assert (
+        lw_mod._load_checked_veto({"veto_model": str(vp_ok), "require_lso_veto": True})
+        is not None
+    )
+    vp_lo = (
+        PhysicalArtifactVeto()
+        .fit_leave_survey_out(
+            x_v, y_v, label_sky=sky_l, survey_sky=far, radius_arcsec=15.0
+        )[0]
+        .save(tmp_path / "veto_lo.json")
+    )
+    with pytest.raises(ValueError, match="leave-survey-out floor"):
+        lw_mod._load_checked_veto({"veto_model": str(vp_lo)})
+    vp_plain = PhysicalArtifactVeto().fit(x_v, y_v).save(tmp_path / "veto_plain.json")
+    with pytest.raises(ValueError, match="missing lso_radius_arcsec"):
+        lw_mod._load_checked_veto({
+            "veto_model": str(vp_plain),
+            "require_lso_veto": True,
+        })
+    ref_m, hold_m = tmp_path / "ref.json", tmp_path / "hold.json"
+    ref_m.write_text(json.dumps({"train": ["https://x/a.tar"]}), encoding="utf-8")
+    hold_m.write_text(json.dumps({"train": ["https://y/a.tar"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="shares 1 training shard"):
+        lw_mod._validate_holdout_disjoint({
+            "ref": str(ref_m),
+            "holdout_null_ref": str(hold_m),
+        })

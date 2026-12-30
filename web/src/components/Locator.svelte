@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SvelteSet } from 'svelte/reactivity';
+  import { devicePixelRatio } from 'svelte/reactivity/window';
   import { track } from '../lib/track';
   import type { Bundle, Theme, TileInfo } from '../lib/types';
 
@@ -85,15 +86,19 @@
 
   let baseCanvas: HTMLCanvasElement | null = null;
   let baseKey = '';
+  let baseOrder: Int32Array | null = null;
 
   $effect(() => {
     track(loaded);
     if (!canvas || !mosaic || !tile) {
       return;
     }
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = devicePixelRatio.current ?? 1;
     const bw = Math.round(width * dpr);
     const bh = Math.round(height * dpr);
+    if (!bw || !bh) {
+      return;
+    }
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
@@ -103,8 +108,8 @@
       return;
     }
     const img = image(tile.mosaic);
-    const nextKey = `${tile.mosaic}|${String(bw)}x${String(bh)}|${theme}|${String(Boolean(img))}|${String(mosaicTiles.length)}|${String(mosaicTiles[0] ?? -1)}|${String(mosaicTiles[mosaicTiles.length - 1] ?? -1)}`;
-    if (!baseCanvas || baseKey !== nextKey) {
+    const nextKey = `${tile.mosaic}|${String(bw)}x${String(bh)}@${String(dpr)}|${theme}|${String(Boolean(img))}`;
+    if (!baseCanvas || baseKey !== nextKey || baseOrder !== order) {
       baseCanvas ??= document.createElement('canvas');
       baseCanvas.width = bw;
       baseCanvas.height = bh;
@@ -133,6 +138,7 @@
         bctx.globalAlpha = 1;
       }
       baseKey = nextKey;
+      baseOrder = order;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(baseCanvas, 0, 0);

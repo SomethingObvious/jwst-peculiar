@@ -2415,6 +2415,11 @@ _read_shard_digests = read_shard_digests
 
 def _shard_digest_lookup(urls: list[str], dig: dict[str, str]) -> dict[str, str]:
     if not dig:
+        if urls:
+            sys.stderr.write(
+                f"[tierb.stage_e34] Manifest has no shard_sha256 digests for "
+                f"{len(urls)} shard(s); falling back to URL-only cache keys.\n"
+            )
         return {}
     out: dict[str, str] = {}
     missing = 0

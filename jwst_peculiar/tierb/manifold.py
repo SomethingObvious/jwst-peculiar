@@ -1907,6 +1907,7 @@ class PhysicalArtifactVeto:
         self.coef: Floats | None = None
         self.intercept: float = 0.0
         self.prior_shift: float = 0.0
+        self.lso_radius_arcsec: float | None = None
 
     def _standardize(self, x: npt.NDArray[np.floating[Any]]) -> Floats:
         if self.x_med is None or self.x_scale is None:
@@ -1940,6 +1941,7 @@ class PhysicalArtifactVeto:
             self.prior_shift = math.log(pt / (1.0 - pt))
         else:
             self.prior_shift = 0.0
+        self.lso_radius_arcsec = None
         return self
 
     def fit_leave_survey_out(  # noqa: PLR0913 Explicit sky/exclusion kwargs.
@@ -1953,6 +1955,9 @@ class PhysicalArtifactVeto:
         pi_tail: float | None = None,
     ) -> tuple[PhysicalArtifactVeto, int]:
         """Refit excluding every label row within `radius_arcsec` of scored survey."""
+        if not math.isfinite(radius_arcsec) or radius_arcsec < 0.0:
+            msg = f"LSO radius_arcsec must be finite and >= 0, got {radius_arcsec}."
+            raise ValueError(msg)
         if len(survey_sky[0]) == 0:
             keep = np.ones(len(y_art), dtype=np.bool_)
         else:
@@ -1968,6 +1973,7 @@ class PhysicalArtifactVeto:
             )
             raise ValueError(msg)
         self.fit(x_phys[keep], y_keep, pi_tail=pi_tail)
+        self.lso_radius_arcsec = float(radius_arcsec)
         return self, excluded
 
     def predict_proba(self, x_phys: npt.NDArray[np.floating[Any]]) -> Floats:
@@ -2009,7 +2015,7 @@ class PhysicalArtifactVeto:
             msg = "PhysicalArtifactVeto must be fitted before save()."
             raise RuntimeError(msg)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "c_reg": float(self.c_reg),
             "tau_quar": float(self.tau_quar),
             "x_med": self.x_med.tolist(),
@@ -2018,20 +2024,31 @@ class PhysicalArtifactVeto:
             "intercept": float(self.intercept),
             "prior_shift": float(self.prior_shift),
         }
+        if self.lso_radius_arcsec is not None:
+            payload["lso_radius_arcsec"] = float(self.lso_radius_arcsec)
         with written(path) as tmp:
             tmp.write_text(
                 json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
             )
         return path
 
+    @staticmethod
+    def _parse_lso_radius(raw: dict[str, Any], path: Path) -> float | None:
+        val = raw.get("lso_radius_arcsec")
+        if val is None:
+            return None
+        rad = float(val)
+        if not math.isfinite(rad) or rad < 0.0:
+            msg = f"Invalid lso_radius_arcsec={val!r} in {path}."
+            raise ValueError(msg)
+        return rad
+
     @classmethod
     def load(cls, path: Path) -> PhysicalArtifactVeto:
         """Load a fitted veto model from deterministic JSON with fail-closed checks."""
         raw = json.loads(path.read_text(encoding="utf-8"))
-        c_reg = float(raw["c_reg"])
-        tau_quar = float(raw["tau_quar"])
-        intercept = float(raw["intercept"])
-        prior_shift = float(raw["prior_shift"])
+        c_reg, tau_quar = float(raw["c_reg"]), float(raw["tau_quar"])
+        intercept, prior_shift = float(raw["intercept"]), float(raw["prior_shift"])
         if not (
             math.isfinite(c_reg)
             and c_reg > 0.0
@@ -2061,11 +2078,9 @@ class PhysicalArtifactVeto:
             msg = f"Invalid or non-finite veto array(s) in {path}."
             raise ValueError(msg)
         model = cls(c_reg=c_reg, tau_quar=tau_quar)
-        model.x_med = x_med
-        model.x_scale = x_scale
-        model.coef = coef
-        model.intercept = intercept
-        model.prior_shift = prior_shift
+        model.x_med, model.x_scale, model.coef = x_med, x_scale, coef
+        model.intercept, model.prior_shift = intercept, prior_shift
+        model.lso_radius_arcsec = cls._parse_lso_radius(raw, path)
         return model
 
 

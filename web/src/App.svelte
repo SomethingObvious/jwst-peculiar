@@ -314,13 +314,15 @@
       return;
     }
     const prev = verdicts.get(tile.key);
-    lastUndo = {
-      index: current,
-      key: tile.key,
-      prev: prev ? { ...prev } : null,
-    };
     const next = neighbour();
-    verdicts.update(tile.key, { verdict: v });
+    if ((prev?.verdict ?? null) !== v) {
+      lastUndo = {
+        index: current,
+        key: tile.key,
+        prev: prev ? { ...prev } : null,
+      };
+      verdicts.update(tile.key, { verdict: v });
+    }
     if (advance && v && next !== null) {
       select(next);
     }

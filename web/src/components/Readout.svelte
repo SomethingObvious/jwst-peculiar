@@ -230,7 +230,7 @@
       },
       {
         label: 'SIMBAD Cone',
-        href: `https://simbad.cds.unistra.fr/simbad/sim-coo?Coord=${pos}&CooFrame=ICRS&Radius=${radius.toFixed(1)}&Radius.unit=arcsec&submit=submit%20query`,
+        href: `https://simbad.idia.ac.za/simbad/sim-coo?Coord=${pos}&CooFrame=ICRS&Radius=${radius.toFixed(1)}&Radius.unit=arcsec&submit=submit%20query`,
       },
       {
         label: 'NED Cone',

@@ -973,6 +973,17 @@ def test_r4_f19_adaptive_rgb_and_triage_description() -> None:
     assert "nan" not in desc.lower()
 
 
+def test_miri_view_ignores_nircam_noise_peaks() -> None:
+    """A 3.5 sigma NIRCam peak is noise, so it must not hide a MIRI source."""
+    flux = np.zeros((4, 64, 64))
+    flux[3, 32, 32] = 9.0
+    rows = {"f150w": 0, "f277w": 1, "f444w": 2, "f770w": 3}
+    for peak, first in ((3.5, "f770w"), (4.5, "f444w")):
+        flux[2, 32, 32] = peak
+        _, names = vr_mod._select_adaptive_rgb(flux, rows, wht=np.ones_like(flux))
+        assert names[0] == first
+
+
 def test_r4_f25_lazy_e3c_and_f30_phases_outer_unet_parity() -> None:
     """Phases-outer _unet_moments matches single-net eval and rejects bad floor_mas."""
     net1 = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["tiny"]).eval()
@@ -1067,7 +1078,7 @@ def test_claude1_viewer_triage_and_seed_scale() -> None:
     z_cube[1, 0] = 0.8 * shared + 0.6 * rng.standard_normal(500)
     zm = vr_mod._nanmean_seeds(z_cube)
     assert abs(float(np.std(zm[0])) - 1.0) < 0.02
-    assert float(np.max(zm[0])) <= 3.10  # Blom rank-normalised N=500 max is ~3.09
+    assert float(np.max(zm[0])) == pytest.approx(2.879, abs=1e-3)
     q0_row = vr_mod._ensemble_row(
         0,
         0,
@@ -1097,13 +1108,25 @@ def test_claude1_viewer_triage_and_seed_scale() -> None:
     )
     assert tr_iso[0]["isolated_1as"] is False
 
-    from jwst_peculiar.tierb.multi_epoch import assess_local_seam
 
-    x_s = np.r_[np.arange(-38.0, -1.0), 1.0, 2.0, 3.0]
-    xy_s = np.column_stack([x_s, np.tile([-9.0, -3.0, 3.0, 9.0], 10)])
-    offs_s = np.zeros_like(xy_s)
-    offs_s[x_s > 0.0, 0] = 75.0
-    assert not assess_local_seam(offs_s, xy_s).is_clean
+def test_multi_seed_rank_scale_matches_one_seed() -> None:
+    """Verify that the top of 5,000 objects reads 3.70 with one seed or two."""
+    raw = np.random.default_rng(3).standard_normal((7, 5000))
+    z_one = lw_mod._rank_gauss_by_group(raw, np.zeros(5000, dtype=np.intp))
+    one = vr_mod._nanmean_seeds(z_one[None])
+    two = vr_mod._nanmean_seeds(np.stack([z_one, z_one]))
+    np.testing.assert_allclose(two, one, atol=1e-9)
+    top = vr_mod._gauss_z_to_neg_log10_p(float(np.max(two[0])))
+    assert top == pytest.approx(math.log10(5001.0), abs=1e-3)
+
+
+def test_assess_local_seam_catches_three_anchor_side() -> None:
+    """Verify that three anchors on the far side of a seam still reject it."""
+    x = np.r_[np.arange(-38.0, -1.0), 1.0, 2.0, 3.0]
+    xy = np.column_stack([x, np.tile([-9.0, -3.0, 3.0, 9.0], 10)])
+    offs = np.zeros_like(xy)
+    offs[x > 0.0, 0] = 75.0
+    assert not me_mod.assess_local_seam(offs, xy).is_clean
 
 
 def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
@@ -1116,16 +1139,22 @@ def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
     y_v = np.array([False] * 20 + [True] * 20)
     sky_l = (np.linspace(10.0, 10.1, 40), np.zeros(40))
     far = (np.array([50.0]), np.array([0.0]))
+    ref_m, hold_m = tmp_path / "ref.json", tmp_path / "hold.json"
+    ref_m.write_text(json.dumps({"train": ["https://x/a.tar"]}), encoding="utf-8")
     vp_ok = (
         PhysicalArtifactVeto()
         .fit_leave_survey_out(
             x_v, y_v, label_sky=sky_l, survey_sky=far, radius_arcsec=60.0
         )[0]
-        .save(tmp_path / "veto_ok.json")
+        .save(tmp_path / "veto_ok.json", blind_manifest=ref_m)
     )
     assert PhysicalArtifactVeto.load(vp_ok).lso_radius_arcsec == 60.0
     assert (
-        lw_mod._load_checked_veto({"veto_model": str(vp_ok), "require_lso_veto": True})
+        lw_mod._load_checked_veto({
+            "veto_model": str(vp_ok),
+            "blind": str(ref_m),
+            "require_lso_veto": True,
+        })
         is not None
     )
     vp_lo = (
@@ -1151,11 +1180,59 @@ def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
         radius_arcsec=60.0,
     )
     assert v_empty.lso_radius_arcsec is None
-    ref_m, hold_m = tmp_path / "ref.json", tmp_path / "hold.json"
-    ref_m.write_text(json.dumps({"train": ["https://x/a.tar"]}), encoding="utf-8")
     hold_m.write_text(json.dumps({"train": ["https://y/a.tar"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="shares 1 training shard"):
         lw_mod._validate_holdout_disjoint({
             "ref": str(ref_m),
             "holdout_null_ref": str(hold_m),
         })
+
+
+def test_veto_is_bound_to_its_blind_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify hash persistence, mismatch rejection, and older veto files."""
+    fit_m, other_m = tmp_path / "fit.json", tmp_path / "other.json"
+    fit_m.write_text(json.dumps({"train": ["a.tar"]}), encoding="utf-8")
+    other_m.write_text(json.dumps({"train": ["b.tar"]}), encoding="utf-8")
+    x_v = np.r_[np.full((20, 4), -2.0), np.full((20, 4), 2.0)]
+    veto, _ = manifold_mod.PhysicalArtifactVeto().fit_leave_survey_out(
+        x_v,
+        np.arange(40) >= 20,
+        label_sky=(np.linspace(10.0, 10.1, 40), np.zeros(40)),
+        survey_sky=(np.array([50.0]), np.array([0.0])),
+    )
+    older = {"veto_model": str(veto.save(tmp_path / "v0.json")), "blind": str(fit_m)}
+    # A run that started before the hash was saved must still reach its later passes.
+    assert lw_mod._load_checked_veto({**older, "require_lso_veto": True}) is not None
+    assert "has no blind_manifest_sha256" in capsys.readouterr().err
+
+    bound_p = veto.save(tmp_path / "v1.json", blind_manifest=fit_m)
+    bound = manifold_mod.PhysicalArtifactVeto.load(bound_p)
+    assert bound.blind_manifest_sha256 == cloud_mod.file_sha256(fit_m)
+    spec = {"veto_model": str(bound_p), "blind": str(fit_m), "require_lso_veto": True}
+    assert lw_mod._load_checked_veto(spec) is not None
+    # A recorded hash is always checked, even when the spec does not require one.
+    with pytest.raises(ValueError, match="not the manifest being scored"):
+        lw_mod._load_checked_veto({"veto_model": str(bound_p), "blind": str(other_m)})
+
+
+def test_holdout_guard_warns_and_rejects_training_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify the v7 fallback warning and the backbone training manifest check."""
+    ref_m, hold_m = tmp_path / "ref.json", tmp_path / "hold.json"
+    ref_m.write_text(json.dumps({"train": ["a.tar"]}), encoding="utf-8")
+    hold_m.write_text(json.dumps({"train": ["b.tar"]}), encoding="utf-8")
+    lw_mod._validate_holdout_disjoint({"ref": str(ref_m), "engine4_v7": True})
+    assert "holdout_null_ref omitted on v7 spec" in capsys.readouterr().err
+    lw_mod._validate_holdout_disjoint({"ref": str(ref_m)})
+    assert not capsys.readouterr().err
+
+    spec = {"ref": str(ref_m), "holdout_null_ref": str(hold_m)}
+    bb_ok, bb_bad = tmp_path / "ok.safetensors", tmp_path / "bad.safetensors"
+    for bb_p, sha in ((bb_ok, "0" * 64), (bb_bad, cloud_mod.file_sha256(hold_m))):
+        save_file({"w": torch.zeros(1)}, str(bb_p), metadata={"manifest_sha256": sha})
+    lw_mod._validate_holdout_disjoint({**spec, "backbones": [str(bb_ok)]})
+    with pytest.raises(ValueError, match="matches training manifest SHA"):
+        lw_mod._validate_holdout_disjoint({**spec, "backbones": [str(bb_bad)]})

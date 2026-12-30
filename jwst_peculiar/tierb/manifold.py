@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import functools
+import hashlib
 import json
 import math
 import operator
@@ -1908,6 +1909,7 @@ class PhysicalArtifactVeto:
         self.intercept: float = 0.0
         self.prior_shift: float = 0.0
         self.lso_radius_arcsec: float | None = None
+        self.blind_manifest_sha256: str | None = None
 
     def _standardize(self, x: npt.NDArray[np.floating[Any]]) -> Floats:
         if self.x_med is None or self.x_scale is None:
@@ -1942,6 +1944,7 @@ class PhysicalArtifactVeto:
         else:
             self.prior_shift = 0.0
         self.lso_radius_arcsec = None
+        self.blind_manifest_sha256 = None
         return self
 
     def fit_leave_survey_out(  # noqa: PLR0913 Explicit sky/exclusion kwargs.
@@ -2011,11 +2014,17 @@ class PhysicalArtifactVeto:
         """Return quarantine-only boolean mask (never multiplies anomaly score)."""
         return np.asarray(self.predict_proba(x_phys) >= self.tau_quar, dtype=np.bool_)
 
-    def save(self, path: Path) -> Path:
-        """Save fitted veto parameters atomically as deterministic JSON."""
+    def save(self, path: Path, *, blind_manifest: Path | None = None) -> Path:
+        """Save the fitted veto and its blind manifest hash as deterministic JSON."""
         if self.x_med is None or self.x_scale is None or self.coef is None:
             msg = "PhysicalArtifactVeto must be fitted before save()."
             raise RuntimeError(msg)
+        if blind_manifest is not None:
+            # The hash lets scoring reject a veto fitted for another survey. Importing
+            # cloud.file_sha256 for it would be circular through eval_ceiling.
+            self.blind_manifest_sha256 = hashlib.sha256(
+                blind_manifest.read_bytes()
+            ).hexdigest()
         path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "c_reg": float(self.c_reg),
@@ -2028,6 +2037,8 @@ class PhysicalArtifactVeto:
         }
         if self.lso_radius_arcsec is not None:
             payload["lso_radius_arcsec"] = float(self.lso_radius_arcsec)
+        if self.blind_manifest_sha256 is not None:
+            payload["blind_manifest_sha256"] = self.blind_manifest_sha256
         with written(path) as tmp:
             tmp.write_text(
                 json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
@@ -2083,6 +2094,7 @@ class PhysicalArtifactVeto:
         model.x_med, model.x_scale, model.coef = x_med, x_scale, coef
         model.intercept, model.prior_shift = intercept, prior_shift
         model.lso_radius_arcsec = cls._parse_lso_radius(raw, path)
+        model.blind_manifest_sha256 = raw.get("blind_manifest_sha256")
         return model
 
 

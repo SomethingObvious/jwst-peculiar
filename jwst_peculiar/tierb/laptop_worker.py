@@ -501,6 +501,7 @@ def score_e3c_cpu_batch(
     )
 
 
+# The Colab runners import this under its private name.
 _score_e3c_cpu_batch = score_e3c_cpu_batch
 
 
@@ -771,7 +772,7 @@ def _prepare_unet_jobs(
 ]:
     blind_path = Path(ctx.spec["blind"])
     urls: list[str] = list(json.loads(blind_path.read_bytes())["train"])
-    digests = e34._read_shard_digests(blind_path)
+    digests = e34.read_shard_digests(blind_path)
     rk = e34._measure_manifest_autocorr(
         urls,
         ctx.work / "fifo_ac",
@@ -781,7 +782,7 @@ def _prepare_unet_jobs(
     phys_dir_raw = ctx.spec.get("phys_cache_dir")
     phys_paths: list[Path | None] = (
         list(
-            e34._phys_shard_cache_paths(
+            e34.phys_shard_cache_paths(
                 urls,
                 Path(phys_dir_raw),
                 compute_e3c=False,
@@ -1155,8 +1156,8 @@ def _phys_ref_shard_paths(ctx: _RunCtx) -> tuple[list[Path], int, Path] | None:
         e3c_v7=_is_v7_spec(ctx.spec),
     )
     urls = e34._ordered_shard_urls(phys_man, opts)
-    digests = e34._read_shard_digests(phys_man)
-    paths = e34._phys_shard_cache_paths(
+    digests = e34.read_shard_digests(phys_man)
+    paths = e34.phys_shard_cache_paths(
         urls,
         Path(cache_raw),
         compute_e3c=False,
@@ -1216,6 +1217,20 @@ def _load_checked_veto(spec: dict[str, Any]) -> PhysicalArtifactVeto | None:
         msg = (
             "veto_model is missing lso_radius_arcsec while require_lso_veto=True; "
             "refit with PhysicalArtifactVeto.fit_leave_survey_out()."
+        )
+        raise ValueError(msg)
+    fit_sha = veto.blind_manifest_sha256
+    if fit_sha is None:
+        # Every pass reloads the veto, so raising here would stop a run that was
+        # fitted before the hash was saved.
+        sys.stderr.write(
+            "[tierb.laptop_worker] WARNING: veto_model has no "
+            "blind_manifest_sha256, so its survey cannot be checked.\n"
+        )
+    elif fit_sha != file_sha256(Path(spec["blind"])):
+        msg = (
+            f"veto_model was fitted for blind manifest {fit_sha[:12]}, which is "
+            f"not the manifest being scored: {spec['blind']}"
         )
         raise ValueError(msg)
     if spec.get("veto_pi_tail") is not None:
@@ -1716,8 +1731,8 @@ def _ensemble_provenance(
             "preset": str(ctx.spec.get("preset", "vit_l_plus_36")),
             "presets": _spec_presets(ctx.spec),
             "phys_ref_overlap_dropped": phys_dropped,
-            "ref_disjoint_status": (
-                "ref_disjoint" if total_dropped == 0 else "ref_overlap_dropped"
+            "ref_blind_sky_status": (
+                "disjoint" if total_dropped == 0 else "overlap_dropped"
             ),
             "backbone_sha256s": [file_sha256(Path(p)) for p in ctx.spec["backbones"]],
             "backbone_train_manifest_sha256s": [

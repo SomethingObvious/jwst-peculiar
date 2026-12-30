@@ -2261,6 +2261,7 @@ def concat_archives(
     )
 
 
+# The Colab runners import this under its private name.
 _concat_archives = concat_archives
 
 
@@ -2410,6 +2411,7 @@ def read_shard_digests(manifest_path: Path) -> dict[str, str]:
     return {Path(str(k)).name: str(v) for k, v in raw.items()}
 
 
+# The Colab runners import this under its private name.
 _read_shard_digests = read_shard_digests
 
 
@@ -2539,6 +2541,7 @@ def phys_shard_cache_paths(  # noqa: PLR0913 Explicit cache key fields.
     )
 
 
+# The Colab runners import this under its private name.
 _phys_shard_cache_paths = phys_shard_cache_paths
 
 
@@ -2546,7 +2549,7 @@ def _prepare_manifest_scan(
     manifest_path: Path, opts: ExtractOptions
 ) -> tuple[list[str], dict[str, str], dict[str, tuple[Floats, Floats]] | None]:
     urls = _ordered_shard_urls(manifest_path, opts)
-    digests = _read_shard_digests(manifest_path)
+    digests = read_shard_digests(manifest_path)
     field_autocorr = (
         _measure_manifest_autocorr(
             urls,
@@ -2651,7 +2654,7 @@ def extract_physics_archive(  # noqa: PLR0913 Explicit CPU physics controls.
     )
     try:
         urls, digests, field_autocorr = _prepare_manifest_scan(manifest_path, opts)
-        paths = _phys_shard_cache_paths(
+        paths = phys_shard_cache_paths(
             urls,
             work_dir / f"cache_phys_{split}",
             compute_e3c=compute_e3c,
@@ -2741,7 +2744,7 @@ def _resolve_extract_jobs(  # noqa: PLR0913 Explicit manifest job resolution inp
 ) -> tuple[list[tuple[Path, bool, Path | None]], list[tuple[str, str]]]:
     phys_paths: list[Path | None] = (
         list(
-            _phys_shard_cache_paths(
+            phys_shard_cache_paths(
                 urls,
                 opts.phys_cache_dir,
                 compute_e3c=opts.compute_e3c,

@@ -6,6 +6,7 @@ import argparse
 from contextlib import closing
 import io
 import json
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -95,7 +96,8 @@ _TRIAGE_COLS = (
 )
 _RGB_CANONICAL = ("f444w", "f277w", "f150w")
 _RGB_RED_FALLBACK = ("f444w", "f410m", "f356w", "f770w")
-_MIRI_HERO_NIRCAM_MAX_SNR = 3.0
+# Noise alone often tops 3 sigma somewhere in 256 pixels per band.
+_MIRI_HERO_NIRCAM_MAX_SNR = 4.0
 _MIRI_HERO_MIN_SNR = 5.0
 SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
 LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
@@ -557,15 +559,16 @@ def _nanmean_seeds(z_arr: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float
         mean = np.asarray(
             np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan), dtype=np.float64
         )
-    # Averaging imperfectly correlated seed z-scores shrinks variance; rank-normalise
-    # seed-dependent rows (0..2) so -log10 p stays calibrated without tail overshoot.
+    # Averaging imperfectly correlated seed z-scores shrinks variance. Rank-normalise
+    # seed-dependent rows (0..2) with rank / (n + 1), as _rank_gauss_by_group does for
+    # each seed, so one-seed and multi-seed runs show -log10 p on the same scale.
     if arr.ndim == 3 and arr.shape[0] > 1 and mean.shape[1] >= 2:  # noqa: PLR2004 Multi-seed cube.
         for row_idx in range(min(3, mean.shape[0])):
             fin = np.isfinite(mean[row_idx])
             n_fin = int(np.sum(fin))
             if n_fin >= 2:  # noqa: PLR2004 Need spread to rank-normalise.
                 ranks = rankdata(mean[row_idx, fin], method="average")
-                mean[row_idx, fin] = ndtri((ranks - 0.5) / float(n_fin))
+                mean[row_idx, fin] = ndtri(ranks / (n_fin + 1.0))
     return mean
 
 
@@ -1258,7 +1261,9 @@ def _format_triage_desc(row: Mapping[str, Any]) -> str:
         detail = f"{status} ({cat} {mid})".strip() if (cat or mid) else status
         segs.append(f"Triage: {detail}")
     if _is_truthy(row.get("has_wfss_coverage")):
-        wfss = _clean_text_val(row.get("wfss_obs_ids"))
+        wfss = _clean_text_val(
+            _format_triage_cell("wfss_obs_ids", row.get("wfss_obs_ids"))
+        )
         segs.append(f"WFSS: {wfss}" if wfss else "WFSS: covered")
     mw_seg = _format_mw_summary(row.get("mw_matches"), row.get("mw_best_p_chance"))
     if mw_seg:
@@ -1302,8 +1307,14 @@ def _load_l2_lookup(path: Path) -> dict[str, dict[str, Any]]:
             "l2_status": _clean_text_val(
                 rec.get("l2_status") or rec.get("verdict") or rec.get("status")
             ),
-            "l2_reason": _clean_text_val(rec.get("l2_reason") or rec.get("reason")),
-            "l2_n_dithers": rec.get("l2_n_dithers", rec.get("n_dithers", "")),
+            "l2_reason": _clean_text_val(
+                rec.get("l2_reason")
+                or rec.get("reason")
+                or _format_triage_cell("l2_reason", rec.get("reasons"))
+            ),
+            "l2_n_dithers": rec.get(
+                "l2_n_dithers", rec.get("n_dithers", rec.get("n_exp", ""))
+            ),
         }
     return lut
 
@@ -1430,6 +1441,7 @@ def _auto_companion_paths(
 
 
 def _serve_view_dir(out: Path, *, port: int, browser: bool) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     cfg = Config(name=out.resolve().name, out=out, pattern="{field}_{band}.fits")
     bundle = ObjectBundle(cfg, out / "rank.csv", writable=True)
     try:

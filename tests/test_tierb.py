@@ -3634,7 +3634,7 @@ def test_wave_m15_dpp_and_strict_blind(tmp_path: Path) -> None:
             0,
         )
     )
-    assert prov["ref_disjoint_status"] == "ref_disjoint"
+    assert prov["ref_blind_sky_status"] == "disjoint"
     assert prov["strict_blind"] is True
     assert prov["backbone_train_manifest_sha256s"] == ["deadbeef", "deadbeef"]
 
@@ -5566,6 +5566,19 @@ def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
     assert pm_dirty["passed"] is False
     assert "dirty_opposite_epoch_blink" in pm_dirty["reasons"]
     assert "hst_coadd_span_exceeds_3yr" in pm_dirty["reasons"]
+
+
+def test_l2_reasons_and_grism_ids_reach_the_viewer(tmp_path: Path) -> None:
+    """Lists from the L2 vetter and MAST show up as text on the card."""
+    l2 = tmp_path / "l2_dither_forensics.json"
+    rec = {"sample_id": "a", "status": "reject", "reasons": ["x", "y"], "n_exp": 4}
+    l2.write_text(json.dumps([rec]), encoding="utf-8")
+    t = pd.DataFrame({"id": ["a"], "description": ["base"]})
+    out = vars(view_run)["_merge_triage"](t, None, l2_path=l2)
+    assert out.loc[0, "l2_n_dithers"] == 4
+    assert out.loc[0, "description"] == "base L2: reject (x,y)"
+    desc = vars(view_run)["_format_triage_desc"]
+    assert desc({"has_wfss_coverage": True, "wfss_obs_ids": ["x", "y"]}) == "WFSS: x,y"
 
 
 def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:

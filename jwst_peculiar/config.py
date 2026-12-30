@@ -24,7 +24,7 @@ import warnings
 
 from astropy import units as u
 from astropy.io import fits
-from astropy.wcs import WCS, FITSFixedWarning
+from astropy.wcs import WCS, FITSFixedWarning, WcsError
 import numpy as np
 import yaml
 
@@ -209,14 +209,22 @@ def _electrons_per_sec_to_jy(raw_bunit: str, header: Any) -> float | None:  # no
     return flam * (plam**2) / _C_ANG_PER_S * 1e23
 
 
+def _pixel_area_deg2(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
+    try:
+        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+    except (WcsError, ValueError):
+        return None
+    return area if (math.isfinite(area) and area > 0.0) else None
+
+
 def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
     """Return the factor that converts a mosaic's pixels to MJy/sr from its BUNIT."""
     raw_bunit = str(header.get("BUNIT", "MJy/sr"))
     elec_jy = _electrons_per_sec_to_jy(raw_bunit, header)
     if elec_jy is not None:
-        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+        area = _pixel_area_deg2(header)
         scale_jy: Any = (u.Jy / u.deg**2).to(u.MJy / u.sr)
-        return elec_jy * float(scale_jy) / area
+        return None if area is None else elec_jy * float(scale_jy) / area
     try:
         unit = u.Unit(raw_bunit)
     except (TypeError, ValueError):
@@ -226,9 +234,9 @@ def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
         unit *= u.pix
     if unit.is_equivalent(u.Jy):
         # Compute the square degrees that a pixel covers.
-        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+        area = _pixel_area_deg2(header)
         unit /= u.deg**2
-    if not unit.is_equivalent(u.MJy / u.sr):
+    if area is None or not unit.is_equivalent(u.MJy / u.sr):
         return None
     # astropy types the scale as possibly complex, though a unit scale never is.
     scale: Any = unit.to(u.MJy / u.sr)

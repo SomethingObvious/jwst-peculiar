@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import itertools
 import json
 import math
 import os
@@ -178,7 +180,7 @@ def _run_job_subprocess(
     t0 = time.monotonic()
     last_hb = t0
     full_cmd = [sys.executable, *cmd]
-    lines: list[str] = [f"$ {' '.join(full_cmd)}\n"]
+    lines: deque[str] = deque([f"$ {' '.join(full_cmd)}\n"], maxlen=20_000)
     proc = subprocess.Popen(  # noqa: S603 Controlled queue jobs use sys.executable.
         full_cmd,
         cwd=cwd,
@@ -189,16 +191,29 @@ def _run_job_subprocess(
         errors="replace",
         bufsize=1,
     )
-    if proc.stdout is not None:
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            lines.append(line)
-            now = time.monotonic()
-            if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_LOG_SEC:
-                on_heartbeat("".join(lines[-200:]))
-                last_hb = now
-    rc = proc.wait()
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lines.append(line)
+                now = time.monotonic()
+                if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_LOG_SEC:
+                    tail = itertools.islice(lines, max(0, len(lines) - 200), None)
+                    on_heartbeat("".join(tail))
+                    last_hb = now
+        rc = proc.wait()
+    except BaseException:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
     return rc, "".join(lines), time.monotonic() - t0
 
 

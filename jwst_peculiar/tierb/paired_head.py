@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import TYPE_CHECKING, cast
 
 from safetensors.torch import load_file, save_file
@@ -27,6 +28,17 @@ class PairedHeadConfig:
     num_heads: int = 8
     dropout: float = 0.1
     num_outputs: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate positive dimensions and head divisibility."""
+        dims = (self.embed_dim, self.hidden_dim, self.num_heads, self.num_outputs)
+        if any(v <= 0 for v in dims) or self.hidden_dim % self.num_heads != 0:
+            msg = (
+                f"Invalid PairedHeadConfig dims: embed_dim={self.embed_dim}, "
+                f"hidden_dim={self.hidden_dim}, num_heads={self.num_heads}, "
+                f"num_outputs={self.num_outputs}."
+            )
+            raise ValueError(msg)
 
 
 class PairedInjectionHead(nn.Module):
@@ -120,13 +132,14 @@ def paired_ranking_loss(
     return loss
 
 
-def save_paired_head(
+def save_paired_head(  # noqa: PLR0913 Explicit paired-head provenance metadata.
     head: PairedInjectionHead,
     dst: Path,
     *,
     backbone_sha256: str,
     preset: str,
     lofo_recall_1pct: float = 0.0,
+    promoted_cols: tuple[bool, ...] | None = None,
 ) -> Path:
     """Save a PairedInjectionHead with backbone provenance metadata."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -139,12 +152,37 @@ def save_paired_head(
         "preset": preset,
         "lofo_recall_1pct": f"{lofo_recall_1pct:.4f}",
     }
+    if promoted_cols is not None:
+        if len(promoted_cols) != head.cfg.num_outputs:
+            msg = (
+                f"promoted_cols length {len(promoted_cols)} != "
+                f"num_outputs {head.cfg.num_outputs}."
+            )
+            raise ValueError(msg)
+        meta["promoted_cols"] = json.dumps([bool(v) for v in promoted_cols])
     tensors = {
         k: v.detach().cpu().float().contiguous() for k, v in head.state_dict().items()
     }
     with written(dst) as tmp:
         save_file(tensors, str(tmp), metadata=meta)
     return dst
+
+
+def read_paired_head_promoted_cols(path: Path) -> tuple[bool, ...] | None:
+    """Read optional per-column promotion flags recorded in paired-head metadata."""
+    meta = read_safetensors_metadata(path)
+    raw = meta.get("promoted_cols", "")
+    if not raw:
+        return None
+    n_out = int(meta.get("num_outputs", "1"))
+    vals = json.loads(raw)
+    if not isinstance(vals, list) or len(vals) != n_out:
+        msg = (
+            f"{path} has malformed promoted_cols metadata {raw!r} "
+            f"for num_outputs={n_out}."
+        )
+        raise ValueError(msg)
+    return tuple(bool(v) for v in vals)
 
 
 def load_paired_head(

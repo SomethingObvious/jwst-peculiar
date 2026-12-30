@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from scipy.stats import ncx2
@@ -65,6 +65,13 @@ class AnchorTie:
     n_used: int
     max_shear_mas_per_arcsec: float
     used_affine: bool
+    intercept_leverage: float = 0.0
+
+
+class _SeamLimits(NamedTuple):
+    max_rms: float
+    max_grad: float
+    min_grad_t: float
 
 
 @dataclass(frozen=True)
@@ -134,25 +141,31 @@ def _robust_mask(de: Floats, dn: Floats, min_anchors: int) -> NDArray[np.bool_]:
     return mask
 
 
-def _fit_affine_plane(
-    xy: Floats, offsets: Floats
-) -> tuple[float, float, float, float, float]:
-    """Fit a 6-parameter local affine plane evaluated at target origin (0, 0)."""
-    design = np.column_stack([
-        np.ones(xy.shape[0], dtype=np.float64),
-        xy[:, 0],
-        xy[:, 1],
-    ])
-    beta, *_ = np.linalg.lstsq(design, offsets, rcond=None)
-    res = offsets - design @ beta
-    dof_scale = math.sqrt(len(xy) / max(len(xy) - 3, 1))
-    rms_e = dof_scale * MAD_TO_SIGMA * float(np.median(np.abs(res[:, 0])))
-    rms_n = dof_scale * MAD_TO_SIGMA * float(np.median(np.abs(res[:, 1])))
+def _affine_design(xy: Floats) -> Floats:
+    return np.column_stack([np.ones(len(xy), dtype=np.float64), xy[:, 0], xy[:, 1]])
+
+
+def _affine_ols(xk: Floats, yk: Floats) -> tuple[Floats, Floats, float]:
+    beta, *_ = np.linalg.lstsq(xk, yk, rcond=None)
+    res = yk - xk @ beta
     shear = max(
         float(math.hypot(float(beta[1, 0]), float(beta[2, 0]))),
         float(math.hypot(float(beta[1, 1]), float(beta[2, 1]))),
     )
-    return float(beta[0, 0]), float(beta[0, 1]), rms_e, rms_n, shear
+    return beta, res, shear
+
+
+def _fit_affine_plane(
+    xy: Floats, offsets: Floats
+) -> tuple[float, float, float, float, float, float]:
+    """Fit a 6-parameter local affine plane evaluated at target origin (0, 0)."""
+    design = _affine_design(xy)
+    beta, res, shear = _affine_ols(design, offsets)
+    dof_scale = math.sqrt(len(xy) / max(len(xy) - 3, 1))
+    rms_e = dof_scale * MAD_TO_SIGMA * float(np.median(np.abs(res[:, 0])))
+    rms_n = dof_scale * MAD_TO_SIGMA * float(np.median(np.abs(res[:, 1])))
+    h00 = max(float(np.linalg.pinv(design.T @ design)[0, 0]), 1.0 / max(len(xy), 1))
+    return float(beta[0, 0]), float(beta[0, 1]), rms_e, rms_n, shear, h00
 
 
 def _clip_affine_mask(
@@ -160,11 +173,11 @@ def _clip_affine_mask(
 ) -> NDArray[np.bool_]:
     """Iteratively clip high-residual anchors after detrending the affine plane."""
     keep = mask.copy()
-    design = np.column_stack([np.ones(len(xy)), xy[:, 0], xy[:, 1]])
+    design = _affine_design(xy)
     for _ in range(CLIP_PASSES):
         if int(keep.sum()) <= min_keep:
             break
-        beta, *_ = np.linalg.lstsq(design[keep], offsets[keep], rcond=None)
+        beta, _, _ = _affine_ols(design[keep], offsets[keep])
         res = offsets - design @ beta
         se = max(MAD_TO_SIGMA * float(np.median(np.abs(res[keep, 0]))), 1e-6)
         sn = max(MAD_TO_SIGMA * float(np.median(np.abs(res[keep, 1]))), 1e-6)
@@ -193,12 +206,11 @@ def _affine_grad_tstat(
 def _affine_step_fit(
     xk: Floats, yk: Floats
 ) -> tuple[float, float, float, Floats, Floats]:
-    beta, *_ = np.linalg.lstsq(xk, yk, rcond=None)
-    res = yk - xk @ beta
-    rms = math.hypot(float(np.std(res[:, 0])), float(np.std(res[:, 1])))
-    grad = max(
-        math.hypot(float(beta[1, 0]), float(beta[2, 0])),
-        math.hypot(float(beta[1, 1]), float(beta[2, 1])),
+    beta, res, grad = _affine_ols(xk, yk)
+    dof = max(len(xk) - xk.shape[1], 1)
+    rms = math.hypot(
+        math.sqrt(float(np.sum(res[:, 0] ** 2)) / dof),
+        math.sqrt(float(np.sum(res[:, 1] ** 2)) / dof),
     )
     xtx_inv = np.linalg.pinv(xk.T @ xk)
     grad_t = _affine_grad_tstat(xk, res, beta, xtx_inv=xtx_inv)
@@ -209,17 +221,20 @@ def _trim_affine_outliers(
     offs: Floats,
     xy: Floats,
     *,
-    limits: tuple[float, float, float],
+    limits: _SeamLimits,
 ) -> tuple[float, float, float, int]:
     """Drop up to SEAM_MAX_OUTLIERS isolated movers via leverage-safe PRESS."""
-    design = np.column_stack([np.ones(len(offs)), xy[:, 0], xy[:, 1]])
+    design = _affine_design(xy)
     keep = np.ones(len(offs), dtype=np.bool_)
     n_drop, rms, grad, grad_t = 0, math.inf, math.inf, math.inf
     for _ in range(SEAM_MAX_OUTLIERS + 1):
         xk = design[keep]
         rms, grad, grad_t, res, xtx_inv = _affine_step_fit(xk, offs[keep])
         if (
-            (rms <= limits[0] and not (grad > limits[1] and grad_t >= limits[2]))
+            (
+                rms <= limits.max_rms
+                and not (grad > limits.max_grad and grad_t >= limits.min_grad_t)
+            )
             or n_drop >= SEAM_MAX_OUTLIERS
             or int(keep.sum()) <= MIN_ANCHORS
         ):
@@ -272,7 +287,7 @@ def assess_local_seam(  # noqa: PLR0913 Explicit seam tolerance thresholds.
     rms, grad, grad_t, n_drop = _trim_affine_outliers(
         offs[ok],
         xy[ok],
-        limits=(max_trim_rms_mas, max_trim_grad, min_grad_t),
+        limits=_SeamLimits(max_trim_rms_mas, max_trim_grad, min_grad_t),
     )
     min_side = min(SEAM_MIN_SIDE, max(SEAM_MIN_SIDE_FLOOR, n // SEAM_SIDE_DIVISOR))
     step = _max_halfplane_step(offs[ok], xy[ok], min_side)
@@ -304,8 +319,17 @@ def _try_affine_tie(
         return None
     min_keep = max(MIN_ANCHORS, min_anchors - SEAM_MAX_OUTLIERS)
     aff_mask = _clip_affine_mask(xy, arr, mask=aff_fin, min_keep=min_keep)
-    se, sn, re, rn, shear = _fit_affine_plane(xy[aff_mask], arr[aff_mask])
-    return AnchorTie(se, sn, re, rn, int(aff_mask.sum()), shear, used_affine=True)
+    se, sn, re, rn, shear, h00 = _fit_affine_plane(xy[aff_mask], arr[aff_mask])
+    return AnchorTie(
+        se,
+        sn,
+        re,
+        rn,
+        int(aff_mask.sum()),
+        shear,
+        used_affine=True,
+        intercept_leverage=h00,
+    )
 
 
 def tie_local_anchors(
@@ -333,7 +357,17 @@ def tie_local_anchors(
     sn = float(np.median(arr[mask, 1]))
     re = MAD_TO_SIGMA * float(np.median(np.abs(arr[mask, 0] - se)))
     rn = MAD_TO_SIGMA * float(np.median(np.abs(arr[mask, 1] - sn)))
-    return AnchorTie(se, sn, re, rn, int(mask.sum()), 0.0, used_affine=False)
+    n_used = int(mask.sum())
+    return AnchorTie(
+        se,
+        sn,
+        re,
+        rn,
+        n_used,
+        0.0,
+        used_affine=False,
+        intercept_leverage=1.0 / max(n_used, 1),
+    )
 
 
 def _wls_slope(t: Floats, y: Floats, sig: Floats) -> tuple[float, float, float]:
@@ -452,9 +486,23 @@ def estimate_fixed_aperture_dimming_mag(
     psf_fwhm_arcsec: float = 0.14,
 ) -> float:
     """Estimate fixed-aperture flux loss in magnitudes for a moving point source."""
-    shift_as = abs(float(mu_mas_yr) * float(dt_yr)) / 1000.0
-    sigma = max(float(psf_fwhm_arcsec) / 2.354820045, 1e-4)
-    rad = max(float(aper_arcsec), 1e-4)
+    mu_f, dt_f = float(mu_mas_yr), float(dt_yr)
+    rad, fwhm = float(aper_arcsec), float(psf_fwhm_arcsec)
+    if not (
+        math.isfinite(mu_f)
+        and math.isfinite(dt_f)
+        and math.isfinite(rad)
+        and math.isfinite(fwhm)
+        and rad > 0.0
+        and fwhm > 0.0
+    ):
+        msg = (
+            "mu_mas_yr, dt_yr, aper_arcsec, and psf_fwhm_arcsec must be "
+            "finite with positive scales."
+        )
+        raise ValueError(msg)
+    shift_as = abs(mu_f * dt_f) / 1000.0
+    sigma = fwhm / 2.354820045
     # Exact 2D circular-aperture Gaussian enclosed-flux ratio (non-central chi2).
     r2 = (rad / sigma) ** 2
     ref = max(1.0 - math.exp(-0.5 * r2), 1e-9)

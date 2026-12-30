@@ -951,7 +951,12 @@ def analytical_sed_bayes_factors(
 ) -> dict[str, Floats]:
     """Compute 0-CU vectorised analytical photometric SED log Bayes factors."""
     f_arr = np.asarray(flux, dtype=np.float64)
-    e_arr = np.hypot(np.asarray(err, dtype=np.float64), 0.05 * np.abs(f_arr))
+    raw_e = np.asarray(err, dtype=np.float64)
+    e_arr = np.where(
+        np.isfinite(raw_e) & (raw_e > 0.0),
+        np.hypot(raw_e, 0.05 * np.abs(f_arr)),
+        np.nan,
+    )
     bank = _sed_template_bank(
         np.asarray(lam_um, dtype=np.float64), np.asarray(dlam_um, dtype=np.float64)
     )

@@ -40,7 +40,7 @@ BLOCK_FLOATS = 2_000_000
 DPP_QUALITY = 0.65
 DPP_MIN_WEIGHT = 0.01
 DPP_MAX_WEIGHT = 0.99
-GPD_SHAPE_MIN = -0.20
+GPD_SHAPE_MIN = 0.0
 GPD_SHAPE_MAX = 0.50
 # A small isotropic ridge keeps the DPP kernel full-rank even when k > embedding dim.
 DPP_REG = 1e-3
@@ -165,11 +165,10 @@ def cross_modal_tension(
     return out
 
 
-def _empirical_sf(vals: Floats, ref_vals: Floats | None = None) -> Floats:
-    ref = vals if ref_vals is None else ref_vals
-    order = np.sort(ref)
+def _empirical_sf(vals: Floats, ref_vals: Floats) -> Floats:
+    order = np.sort(ref_vals)
     left = np.searchsorted(order, vals, side="left")
-    return np.asarray((len(ref) - left + 0.5) / (len(ref) + 1.0), dtype=float)
+    return np.asarray((len(ref_vals) - left + 0.5) / (len(ref_vals) + 1.0), dtype=float)
 
 
 def _fit_gpd_unit(u: Floats) -> tuple[float, float] | None:
@@ -178,7 +177,9 @@ def _fit_gpd_unit(u: Floats) -> tuple[float, float] | None:
         try:
             shape, _, scale = genpareto.fit(u, floc=0.0)
             clamped = float(np.clip(shape, GPD_SHAPE_MIN, GPD_SHAPE_MAX))
-            if clamped != shape:
+            if clamped == 0.0 and shape <= 0.0:
+                shape, scale = 0.0, float(np.mean(u))
+            elif clamped != shape:
                 init_scale = max(float(np.mean(u)), -clamped * 1.05 + 1e-3)
                 shape, _, scale = genpareto.fit(
                     u, fc=clamped, floc=0.0, scale=init_scale
@@ -657,17 +658,33 @@ def _allocate_subqueue_quotas(
     return [(name, quotas[name]) for name, _ in active if quotas[name] > 0]
 
 
+def _pick_unseen_dpp(
+    scores: Floats,
+    taken: set[int],
+    *,
+    k: int,
+    dpp_ctx: tuple[
+        npt.NDArray[np.floating[Any]], float, npt.NDArray[np.integer[Any]] | None
+    ],
+) -> list[int]:
+    if k <= 0:
+        return []
+    emb, qw, group_ids = dpp_ctx
+    sc = scores.copy()
+    if taken:
+        sc[list(taken)] = -np.inf
+    picks = greedy_dpp(sc, emb, k=k, quality_weight=qw, group_ids=group_ids)
+    taken.update(picks)
+    return picks
+
+
 def _q0_audit_picks(
     *,
     taken: set[int],
-    audit_scores: npt.NDArray[np.floating[Any]],
-    quarantine: npt.NDArray[np.bool_],
+    a_sc: Floats,
+    flagged: npt.NDArray[np.intp],
     n_target: int,
 ) -> list[tuple[int, str, float]]:
-    if n_target <= 0:
-        return []
-    a_sc = np.asarray(audit_scores, dtype=np.float64)
-    flagged = np.flatnonzero(np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc))
     n_audit = min(len(flagged), n_target)
     if n_audit <= 0:
         return []
@@ -688,16 +705,11 @@ def _backfill_subqueues(
 ) -> None:
     if shortfall <= 0 or not lanes:
         return
-    emb, qw, group_ids = dpp_ctx
     for i, (name, picks, _) in enumerate(lanes):
         if shortfall <= 0:
             break
-        sc = clean_map[name].copy()
-        if taken:
-            sc[list(taken)] = -np.inf
-        extra = greedy_dpp(sc, emb, k=shortfall, quality_weight=qw, group_ids=group_ids)
+        extra = _pick_unseen_dpp(clean_map[name], taken, k=shortfall, dpp_ctx=dpp_ctx)
         if extra:
-            taken.update(extra)
             picks.extend(extra)
             lanes[i] = (name, picks, clean_map[name])
             shortfall -= len(extra)
@@ -727,6 +739,8 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
         name: np.asarray(vals, dtype=np.float64)
         for name, vals in channel_scores.items()
     }
+    a_sc: Floats | None = None
+    flagged = np.zeros(0, dtype=np.intp)
     n_audit_target = 0
     if (
         quarantine is not None
@@ -735,36 +749,33 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
         and total > 0
     ):
         a_sc = np.asarray(audit_scores, dtype=np.float64)
-        avail = int(np.sum(np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc)))
-        n_audit_target = min(avail, total, max(1, round(total * audit_frac)))
+        flagged = np.flatnonzero(
+            np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc)
+        )
+        n_audit_target = min(len(flagged), total, max(1, round(total * audit_frac)))
     clean_budget = max(0, total - n_audit_target)
     taken: set[int] = set()
+    dpp_ctx = (emb, quality_weight, group_ids)
     lanes: list[tuple[str, list[int], Floats]] = []
     for name, quota in _allocate_subqueue_quotas(
         clean_map, clean_budget, PHENOMENON_QUEUE_SHARES
     ):
-        sc = clean_map[name].copy()
-        if taken:
-            sc[list(taken)] = -np.inf
-        picks = greedy_dpp(
-            sc, emb, k=quota, quality_weight=quality_weight, group_ids=group_ids
-        )
-        taken.update(picks)
+        picks = _pick_unseen_dpp(clean_map[name], taken, k=quota, dpp_ctx=dpp_ctx)
         lanes.append((name, picks, clean_map[name]))
     _backfill_subqueues(
         lanes,
         clean_map,
         taken=taken,
         shortfall=clean_budget - len(taken),
-        dpp_ctx=(emb, quality_weight, group_ids),
+        dpp_ctx=dpp_ctx,
     )
     merged = _interleave_lanes(lanes)
-    if quarantine is not None and audit_scores is not None and n_audit_target > 0:
+    if a_sc is not None and n_audit_target > 0:
         merged.extend(
             _q0_audit_picks(
                 taken=taken,
-                audit_scores=audit_scores,
-                quarantine=quarantine,
+                a_sc=a_sc,
+                flagged=flagged,
                 n_target=min(n_audit_target, max(0, total - len(merged))),
             )
         )

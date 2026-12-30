@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from email.message import Message
 from functools import lru_cache, partial
 import hashlib
+from http.cookiejar import DefaultCookiePolicy
 import importlib
 import json
 import math
@@ -22,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +36,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from safetensors.torch import load_file, save_file
 import torch
+from typing_extensions import override
 
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.autopilot import (
@@ -45,9 +47,7 @@ from jwst_peculiar.tierb.autopilot import (
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     EMA_DEFAULT_DECAY,
-    NUM_BAND_TOKENS,
     NUM_CORE_STREAMS,
-    NUM_SPATIAL_STREAM,
     UNUSED_BACKBONE_PREFIXES,
     WIDE_STREAM_ID,
     BackboneConfig,
@@ -195,15 +195,7 @@ def _is_permanent_http(exc: BaseException | None) -> bool:
 def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInputs:
     """Move a packed variable-band batch to `device`."""
     nb = device.type == "cuda"
-    return PackedBandInputs(
-        flux_ref=packed.flux_ref.to(device=device, non_blocking=nb),
-        wht_cal=packed.wht_cal.to(device=device, non_blocking=nb),
-        m_opt=packed.m_opt.to(device=device, non_blocking=nb),
-        batch_idx=packed.batch_idx.to(device=device, non_blocking=nb),
-        stream_id=packed.stream_id.to(device=device, non_blocking=nb),
-        band_slot=packed.band_slot.to(device=device, non_blocking=nb),
-        batch_size=packed.batch_size,
-    )
+    return packed.map_tensors(lambda t: t.to(device=device, non_blocking=nb))
 
 
 @lru_cache(maxsize=256)
@@ -276,6 +268,7 @@ def _download_session() -> requests.Session:
     sess = getattr(_DOWNLOAD_TLS, "session", None)
     if sess is None:
         sess = requests.Session()
+        sess.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
@@ -346,7 +339,7 @@ def _fetch_once(
         encoding = None
     else:
         expected, encoding = _fetch_http_url(req, tmp, stop=stop)
-    if expected is not None and not encoding:
+    if expected is not None and (encoding or "").strip().lower() in {"", "identity"}:
         got_size = tmp.stat().st_size
         exp_size = int(expected)
         if got_size != exp_size:
@@ -377,19 +370,6 @@ def _build_download_request(url: str) -> urllib.request.Request:
     return req
 
 
-def _call_fetch(
-    req: urllib.request.Request,
-    tmp: Path,
-    dst: Path,
-    *,
-    stop: threading.Event | None,
-) -> None:
-    if stop is None:
-        _fetch_once(req, tmp, dst)
-    else:
-        _fetch_once(req, tmp, dst, stop=stop)
-
-
 def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -> None:
     """Download `url` atomically to `dst` with retries and Content-Length checks."""
     req = _build_download_request(url)
@@ -397,7 +377,7 @@ def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -
     dst.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(8):
         try:
-            _call_fetch(req, tmp, dst, stop=stop)
+            _fetch_once(req, tmp, dst, stop=stop)
         except InterruptedError:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
@@ -432,7 +412,101 @@ def bf16_autocast(device: torch.device) -> torch.amp.autocast:
     )
 
 
-def upload_hf_files(hf_repo: str | None, paths: Sequence[Path]) -> None:
+_T = TypeVar("_T")
+_TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 520, 522, 524})
+
+
+def _httpx_transient(exc: BaseException) -> bool | None:
+    try:
+        hx = importlib.import_module("httpx")
+    except ModuleNotFoundError:
+        return None
+    if isinstance(exc, getattr(hx, "HTTPStatusError", ())):
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+        return isinstance(code, int) and code in _TRANSIENT_HTTP_CODES
+    t_types = tuple(
+        t
+        for name in ("TransportError", "TimeoutException", "RequestError")
+        if isinstance(t := getattr(hx, name, None), type)
+    )
+    return True if (t_types and isinstance(exc, t_types)) else None
+
+
+def _http_status_transient(exc: BaseException) -> bool:
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    return isinstance(code, int) and code in _TRANSIENT_HTTP_CODES
+
+
+def is_transient_hf_error(exc: BaseException) -> bool:
+    """Return True iff `exc` is a retryable HF Hub / httpx / hf_xet / net blip."""
+    if isinstance(exc, (HfHubHTTPError, requests.HTTPError)):
+        return _http_status_transient(exc)
+    if (hx_res := _httpx_transient(exc)) is not None:
+        return hx_res
+    net_err = (
+        requests.Timeout,
+        requests.ConnectionError,
+        TimeoutError,
+        ConnectionError,
+    )
+    if isinstance(exc, net_err):
+        return True
+    mod = type(exc).__module__.lower()
+    msg = str(exc).lower()
+    return ("hf_xet" in mod or "xet" in mod) and not any(
+        tok in msg for tok in ("401", "403", "404", "unauthorized", "forbidden")
+    )
+
+
+def hf_retry(fn: Callable[[], _T], *, label: str = "hf", max_attempts: int = 5) -> _T:
+    """Retry transient HF Hub / httpx / hf_xet operations with backoff."""
+    n_tries = max(1, int(max_attempts))
+    for attempt in range(n_tries):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt + 1 >= n_tries or not is_transient_hf_error(exc):
+                raise
+            wait_s = min(60.0, 2.0 * (2**attempt))
+            sys.stderr.write(
+                f"[tierb.cloud] {label} transient error ({type(exc).__name__}: {exc}); "
+                f"retrying in {wait_s:.0f}s ({attempt + 1}/{n_tries})\n"
+            )
+            sys.stderr.flush()
+            time.sleep(wait_s)
+    msg = f"{label} retry loop exited unexpectedly"
+    raise RuntimeError(msg)
+
+
+def download_hf_file(
+    hf_repo: str, filename: str, *, repo_type: str = "model"
+) -> Path | None:
+    """Download one file from an HF repo, returning None when absent."""
+    token = hf_token_for_repo(hf_repo)
+    try:
+        return Path(
+            hf_retry(
+                lambda: huggingface_hub.hf_hub_download(
+                    repo_id=hf_repo,
+                    filename=filename,
+                    repo_type=repo_type,
+                    token=token,
+                ),
+                label=f"hf_download:{filename}",
+            )
+        )
+    except RemoteEntryNotFoundError:
+        return None
+
+
+def upload_hf_files(
+    hf_repo: str | None,
+    paths: Sequence[Path],
+    *,
+    squash_message: str | None = None,
+) -> None:
     """Create a private HF model repo if needed and upload files in one commit."""
     if not hf_repo or not paths:
         return
@@ -444,12 +518,21 @@ def upload_hf_files(hf_repo: str | None, paths: Sequence[Path]) -> None:
         ops.append(CommitOperationAdd(path_in_repo=fp.name, path_or_fileobj=str(fp)))
     api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
     api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
-    api.create_commit(
-        repo_id=hf_repo,
-        repo_type="model",
-        operations=ops,
-        commit_message=f"Upload {', '.join(fp.name for fp in paths)}",
+    hf_retry(
+        lambda: api.create_commit(
+            repo_id=hf_repo,
+            repo_type="model",
+            operations=ops,
+            commit_message=f"Upload {', '.join(fp.name for fp in paths)}",
+        ),
+        label="hf_upload_files",
     )
+    if squash_message is not None:
+        api.super_squash_history(
+            repo_id=hf_repo,
+            repo_type="model",
+            commit_message=squash_message,
+        )
 
 
 FifoItem = tuple[Path, bool] | BaseException | None
@@ -494,7 +577,8 @@ def _unlink_fifo_item(item: Any) -> None:  # noqa: ANN401 Queue drain callback.
                 path.unlink(missing_ok=True)
 
 
-def _local_file_url_path(url: str) -> Path | None:
+def local_file_url_path(url: str) -> Path | None:
+    """Return the local Path for a `file://` URL (supporting Windows UNC), else None."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "file":
         return None
@@ -504,14 +588,57 @@ def _local_file_url_path(url: str) -> Path | None:
     return Path(raw_path)
 
 
+def url_basename(url: str) -> str:
+    """Return the basename of a local `file://` or remote HTTP(S) URL."""
+    local_p = local_file_url_path(url)
+    if local_p is not None:
+        return local_p.name
+    return urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+
+
 def _resolve_local_shard(url: str) -> Path | None:
-    local_p = _local_file_url_path(url)
+    local_p = local_file_url_path(url)
     if local_p is None:
         return None
     if not local_p.is_file():
         msg = f"Local shard file does not exist: {local_p}"
         raise FileNotFoundError(msg)
     return local_p
+
+
+def get_stop_aware(
+    buf: queue.Queue[Any], stop: threading.Event, worker: threading.Thread
+) -> tuple[bool, Any]:
+    """Dequeue one item while polling `stop` and worker liveness to prevent hangs."""
+    while not stop.is_set():
+        try:
+            return True, buf.get(timeout=0.2)
+        except queue.Empty:
+            if not worker.is_alive() and buf.empty():
+                return False, None
+    return False, None
+
+
+class _LinkedStop(threading.Event):
+    def __init__(self, parent: threading.Event | None) -> None:
+        super().__init__()
+        self._parent = parent
+
+    @override
+    def is_set(self) -> bool:
+        return super().is_set() or (self._parent is not None and self._parent.is_set())
+
+    @override
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._parent is None:
+            return super().wait(timeout)
+        end = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            rem = 0.05 if end is None else min(0.05, end - time.monotonic())
+            if rem <= 0.0:
+                return self.is_set()
+            super().wait(rem)
+        return True
 
 
 def _fifo_produce_one(
@@ -559,6 +686,10 @@ def _fifo_producer(
     except BaseException as exc:  # noqa: BLE001 Propagate the worker failure.
         put_stop_aware(buf, stop, exc)
     finally:
+        if (sess := getattr(_DOWNLOAD_TLS, "session", None)) is not None:
+            _DOWNLOAD_TLS.session = None
+            with contextlib.suppress(Exception):
+                sess.close()
         put_stop_aware(buf, stop, None)
 
 
@@ -573,7 +704,7 @@ def stream_shards_fifo(
     """Stream shards via a bounded FIFO, unlinking downloaded copies after yield."""
     fifo_dir.mkdir(parents=True, exist_ok=True)
     buf: queue.Queue[FifoItem] = queue.Queue(maxsize=max_slots)
-    local_stop = threading.Event() if stop is None else stop
+    local_stop: threading.Event = _LinkedStop(stop)
     fetch = (
         partial(download_file, stop=local_stop) if downloader is None else downloader
     )
@@ -590,7 +721,10 @@ def stream_shards_fifo(
     )
     worker.start()
     try:
-        while (item := buf.get()) is not None:
+        while (res := get_stop_aware(buf, local_stop, worker))[0] and (
+            res[1] is not None
+        ):
+            item = res[1]
             if isinstance(item, BaseException):
                 raise item
             path, should_unlink = item
@@ -1071,17 +1205,9 @@ def _make_dummy_packed(
 
 
 def _expand_stream_pix_mask(
-    sp_mask: torch.Tensor, stream_id: int, *, cfg: BackboneConfig | None = None
+    sp_mask: torch.Tensor, stream_id: int, *, cfg: BackboneConfig
 ) -> torch.Tensor:
-    if cfg is None:
-        start, n_tok, side, patch_px = (
-            stream_id * SW_NUM_TOKENS,
-            SW_NUM_TOKENS,
-            PATCH_SIDE,
-            PATCH_SIDE,
-        )
-    else:
-        start, n_tok, side, patch_px = cfg.stream_layout(stream_id)
+    start, n_tok, side, patch_px = cfg.stream_layout(stream_id)
     patch = sp_mask[:, start : start + n_tok].view(-1, side, side)
     expanded = patch.repeat_interleave(patch_px, dim=1).repeat_interleave(
         patch_px, dim=2
@@ -1102,7 +1228,7 @@ def _select_recon_stream(
 
 
 def _sample_block_grid(
-    bsz: int, device: torch.device, *, n_blocks: int = 3, side: int = PATCH_SIDE
+    bsz: int, device: torch.device, *, n_blocks: int = 2, side: int = PATCH_SIDE
 ) -> torch.Tensor:
     grid = torch.zeros((bsz, side, side), device=device, dtype=torch.bool)
     lo = max(2, side * 3 // 8)
@@ -1128,15 +1254,14 @@ def _sample_jepa_spatial_mask(
     packed: PackedBandInputs,
     device: torch.device,
     *,
-    cfg: BackboneConfig | None = None,
+    cfg: BackboneConfig,
 ) -> torch.Tensor:
     bsz = packed.batch_size
-    c_side = PATCH_SIDE if cfg is None else cfg.core_grid_side
-    w_side = PATCH_SIDE if cfg is None else cfg.wide_grid_side
+    c_side, w_side = cfg.core_grid_side, cfg.wide_grid_side
     n_c = c_side * c_side
-    core = _sample_block_grid(bsz, device, n_blocks=2, side=c_side)
+    core = _sample_block_grid(bsz, device, side=c_side)
     mask = torch.cat(
-        [core, core.clone(), _sample_block_grid(bsz, device, n_blocks=2, side=w_side)],
+        [core, core.clone(), _sample_block_grid(bsz, device, side=w_side)],
         dim=1,
     )
     has_sw = torch.zeros(bsz, device=device, dtype=torch.bool)
@@ -1158,15 +1283,7 @@ def _sample_jepa_spatial_mask(
 def _slice_packed(packed: PackedBandInputs, keep: torch.Tensor) -> PackedBandInputs:
     if bool(keep.all()):
         return packed
-    return PackedBandInputs(
-        flux_ref=packed.flux_ref[keep],
-        wht_cal=packed.wht_cal[keep],
-        m_opt=packed.m_opt[keep],
-        batch_idx=packed.batch_idx[keep],
-        stream_id=packed.stream_id[keep],
-        band_slot=packed.band_slot[keep],
-        batch_size=packed.batch_size,
-    )
+    return packed.map_tensors(lambda t: t[keep])
 
 
 def _apply_band_dropout(
@@ -1194,10 +1311,10 @@ def _drop_leaking_twins(
     packed: PackedBandInputs,
     sp_mask: torch.Tensor,
     *,
-    cfg: BackboneConfig | None = None,
+    cfg: BackboneConfig,
 ) -> PackedBandInputs:
     """Hide the wide twins of NIRCam LW filters for objects whose LW arm is masked."""
-    n_c = SW_NUM_TOKENS if cfg is None else cfg.n_core_tokens
+    n_c = cfg.n_core_tokens
     lw_hidden = sp_mask[:, n_c : 2 * n_c].all(dim=1)
     is_twin = (packed.stream_id == WIDE_STREAM_ID) & (
         packed.m_opt[:, 0] < LOG_NIRCAM_MAX
@@ -1209,12 +1326,10 @@ def _dense_patch_health(
     t_tok: torch.Tensor,
     pad_valid: torch.Tensor,
     *,
-    num_band_tokens: int = NUM_BAND_TOKENS,
-    cfg: BackboneConfig | None = None,
+    cfg: BackboneConfig,
 ) -> dict[str, float]:
     """Compute Gate G5 effective rank (r_eff) and patch-to-CLS cosine (p2c)."""
-    n_spatial = 3 * NUM_SPATIAL_STREAM if cfg is None else cfg.n_spatial_tokens
-    cls_idx = n_spatial + num_band_tokens if cfg is None else cfg.cls_idx
+    n_spatial, cls_idx = cfg.n_spatial_tokens, cfg.cls_idx
     with torch.no_grad():
         tok = t_tok.detach().float()
         patches, mask = tok[:, :n_spatial], pad_valid[:, :n_spatial]
@@ -1341,7 +1456,6 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Engine 1 forward collects e
     vjepa_dense_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     cfg = student.cfg
-    nbt = cfg.num_band_tokens
     if student.training:
         s_packed, keep_rec = _apply_band_dropout(packed)
     else:
@@ -1398,9 +1512,7 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Engine 1 forward collects e
         loss = loss + band_drop_weight * cons
         out_stats["band_cons"] = cons.detach()
     if record_health:
-        out_stats.update(
-            _dense_patch_health(t_tok, pad_valid, num_band_tokens=nbt, cfg=cfg)
-        )
+        out_stats.update(_dense_patch_health(t_tok, pad_valid, cfg=cfg))
     return loss, out_stats
 
 
@@ -2157,15 +2269,7 @@ def _run_train_cli(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ckpt_dir = args.work_dir / "ckpts"
         _restore_checkpoint_from_sync(ckpt_dir, args.sync_dir, args.hf_repo)
         ckpt_p = ckpt_dir / "ckpt_latest.pt"
-        step_offset = (
-            int(
-                torch.load(ckpt_p, map_location="cpu", weights_only=True, mmap=True)[
-                    "step"
-                ]
-            )
-            if ckpt_p.exists()
-            else 0
-        )
+        step_offset = max(0, _ckpt_step(ckpt_p)) if ckpt_p.exists() else 0
         run_seed = resume_seed(args.seed, step_offset)
         torch.manual_seed(run_seed)
         batch_iter = iter_packed_shard_batches(

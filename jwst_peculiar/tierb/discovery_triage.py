@@ -284,9 +284,15 @@ def evaluate_targeted_pm(cand: TargetedPMInput) -> dict[str, Any]:
     )
     de = cand.raw_offset_mas[0] - tie.shift_e_mas
     dn = cand.raw_offset_mas[1] - tie.shift_n_mas
-    sig_tie = math.hypot(tie.rms_e_mas, tie.rms_n_mas) / math.sqrt(max(tie.n_used, 1))
-    s_hst = math.hypot(cand.stat_sig_mas[0], sig_tie)
-    s_jw = math.hypot(cand.stat_sig_mas[1], sig_tie)
+    h00 = (
+        tie.intercept_leverage
+        if tie.intercept_leverage > 0.0
+        else 1.0 / max(tie.n_used, 1)
+    )
+    sig_tie_1d = math.sqrt(0.5 * (tie.rms_e_mas**2 + tie.rms_n_mas**2) * h00)
+    # Include the differential frame-tie variance strictly once across the two epochs.
+    s_hst = float(cand.stat_sig_mas[0])
+    s_jw = math.hypot(cand.stat_sig_mas[1], sig_tie_1d)
     # Apply the 5.0 mas epoch floor strictly once inside fit_proper_motion.
     fit = fit_proper_motion(
         MotionSeries(

@@ -695,7 +695,11 @@ def export_queue_viewer_bundle(
     out_dir.mkdir(parents=True, exist_ok=True)
     chrom: dict[str, tuple[float, bool]] = {}
     written_sids: set[str] = set()
-    urls: list[str] = list(json.loads(manifest_path.read_bytes()).get("train", []))
+    raw_man = json.loads(manifest_path.read_bytes())
+    urls: list[str] = [
+        *raw_man.get("train", []),
+        *raw_man.get("val", []),
+    ]
     fifo_dir = out_dir / "fifo_qexp"
     stream = cast(
         "Generator[Path, None, None]",

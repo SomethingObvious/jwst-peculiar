@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import io
@@ -44,8 +44,11 @@ from jwst_peculiar.tierb.cloud import (
     download_file,
     drain_queue,
     file_sha256,
+    get_stop_aware,
+    local_file_url_path,
     put_stop_aware,
     stream_shards_fifo,
+    url_basename,
 )
 from jwst_peculiar.tierb.harmonize import (
     BAND_REGISTRY,
@@ -62,7 +65,7 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterator, Mapping
 
     import numpy.typing as npt
 
@@ -536,17 +539,13 @@ _SPILL_BUF_BYTES = 65536
 class _BandSpillStore:
     """Spill packed band records to sequential binary buckets to bound RAM and SSD."""
 
-    def __init__(self, tmp_dir: Path, *, n_objects: int = 0) -> None:
+    def __init__(self, tmp_dir: Path, *, n_objects: int) -> None:
         self._tmp_dir = tmp_dir
-        if n_objects > 0:
-            self._n_buckets = min(
-                _SPILL_MAX_BUCKETS,
-                max(1, math.ceil(n_objects / _SPILL_OBJS_PER_BUCKET)),
-            )
-            self._bucket_span = max(1, math.ceil(n_objects / self._n_buckets))
-        else:
-            self._n_buckets = _SPILL_MAX_BUCKETS
-            self._bucket_span = _SPILL_OBJS_PER_BUCKET
+        self._n_buckets = min(
+            _SPILL_MAX_BUCKETS,
+            max(1, math.ceil(max(n_objects, 1) / _SPILL_OBJS_PER_BUCKET)),
+        )
+        self._bucket_span = max(1, math.ceil(max(n_objects, 1) / self._n_buckets))
         self._paths: dict[int, Path] = {}
         self._fhs: dict[int, Any] = {}
 
@@ -1089,6 +1088,34 @@ def harvest_local_mosaics_to_shards(
             store.close()
 
 
+@contextmanager
+def _download_band_pair(
+    sci_url: str, wht_url: str, tmp: Path, *, prefix: str
+) -> Generator[tuple[Path, Path]]:
+    sci_path = urllib.parse.urlsplit(sci_url).path.lower()
+    sci_ext = ".fits.gz" if sci_path.endswith(".gz") else ".fits"
+    if sci_url == wht_url:
+        sci_p = tmp / f"{prefix}_i2d{sci_ext}"
+        try:
+            download_file(sci_url, sci_p)
+            yield sci_p, sci_p
+        finally:
+            sci_p.unlink(missing_ok=True)
+        return
+    wht_path = urllib.parse.urlsplit(wht_url).path.lower()
+    wht_ext = ".fits.gz" if wht_path.endswith(".gz") else ".fits"
+    wht_kind = "rms" if ("_rms.fits" in wht_path or "_err.fits" in wht_path) else "wht"
+    sci_p = tmp / f"{prefix}_sci{sci_ext}"
+    wht_p = tmp / f"{prefix}_{wht_kind}{wht_ext}"
+    try:
+        download_file(sci_url, sci_p)
+        download_file(wht_url, wht_p)
+        yield sci_p, wht_p
+    finally:
+        sci_p.unlink(missing_ok=True)
+        wht_p.unlink(missing_ok=True)
+
+
 def harvest_streaming_band_urls(
     field_name: str,
     band_urls: Mapping[str, tuple[str, str]],
@@ -1111,13 +1138,10 @@ def harvest_streaming_band_urls(
             for band, (sci_url, wht_url) in sorted(band_urls.items()):
                 if band not in BAND_REGISTRY:
                     continue
-                sci_ext = ".fits.gz" if sci_url.lower().endswith(".gz") else ".fits"
-                wht_ext = ".fits.gz" if wht_url.lower().endswith(".gz") else ".fits"
-                sci_p = tmp / f"{band}_sci{sci_ext}"
-                wht_p = tmp / f"{band}_wht{wht_ext}"
-                try:
-                    download_file(sci_url, sci_p)
-                    download_file(wht_url, wht_p)
+                with _download_band_pair(sci_url, wht_url, tmp, prefix=band) as (
+                    sci_p,
+                    wht_p,
+                ):
                     _cut_checked_band(
                         field_name,
                         band,
@@ -1125,9 +1149,6 @@ def harvest_streaming_band_urls(
                         coords=(ra_k, dec_k),
                         store=store,
                     )
-                finally:
-                    sci_p.unlink(missing_ok=True)
-                    wht_p.unlink(missing_ok=True)
             return _write_spilled_shards(
                 field_name, store, coords_splits=selected, cfg=cfg
             )
@@ -1149,17 +1170,13 @@ def _detect_coords_from_mosaic(
     max_sources: int,
     seed: int = 42,
 ) -> tuple[Floats, Floats]:
-    sci_p = tmp / "det_sci.fits.gz"
-    wht_p = tmp / "det_wht.fits.gz"
-    download_file(pair.sci_url, sci_p)
-    download_file(pair.wht_url, wht_p)
-    try:
+    with _download_band_pair(pair.sci_url, pair.wht_url, tmp, prefix="det") as (
+        sci_p,
+        wht_p,
+    ):
         return _detect_coords_from_loaded_mosaic(
             load_fits_pair(sci_p, wht_p), max_sources=max_sources, seed=seed
         )
-    finally:
-        sci_p.unlink(missing_ok=True)
-        wht_p.unlink(missing_ok=True)
 
 
 def harvest_dja_field(
@@ -1192,33 +1209,10 @@ def harvest_dja_field(
                 max_sources=0 if cfg.blind else cfg.max_sources_per_field,
                 seed=cfg.seed,
             )
-        selected = _select_allowed_coords(ra, dec, cfg=cfg, manifest=manifest)
-        if selected is None:
-            return {"train": [], "val": []}
-        ra_k, dec_k, _ = selected
-        store = _BandSpillStore(tmp, n_objects=len(ra_k))
-        try:
-            for band, pair in sorted(assets.bands.items()):
-                sci_p = tmp / f"{band}_sci.fits.gz"
-                wht_p = tmp / f"{band}_wht.fits.gz"
-                download_file(pair.sci_url, sci_p)
-                download_file(pair.wht_url, wht_p)
-                try:
-                    _cut_checked_band(
-                        assets.field,
-                        band,
-                        (sci_p, wht_p),
-                        coords=(ra_k, dec_k),
-                        store=store,
-                    )
-                finally:
-                    sci_p.unlink(missing_ok=True)
-                    wht_p.unlink(missing_ok=True)
-            return _write_spilled_shards(
-                assets.field, store, coords_splits=selected, cfg=cfg
-            )
-        finally:
-            store.close()
+    band_urls = {b: (p.sci_url, p.wht_url) for b, p in assets.bands.items()}
+    return harvest_streaming_band_urls(
+        assets.field, band_urls, (ra, dec), cfg=cfg, manifest=manifest
+    )
 
 
 def _unpack_blob_pairs(
@@ -1283,19 +1277,6 @@ def _unpack_sample_full(
     return sid, ra, dec, out
 
 
-def _unpack_sample_payload(
-    raw_bytes: bytes,
-    *,
-    d4_k: int,
-    check_blind: bool = False,
-    source_label: str = "",
-) -> dict[str, torch.Tensor]:
-    """Unpack one `.npz` sample in a single archive read, optionally checking blind."""
-    return _unpack_sample_full(
-        raw_bytes, d4_k=d4_k, check_blind=check_blind, source_label=source_label
-    )[3]
-
-
 def unpack_sample_with_meta(
     raw_bytes: bytes, *, d4_k: int = 0
 ) -> tuple[str, float, float, dict[str, torch.Tensor]]:
@@ -1305,7 +1286,7 @@ def unpack_sample_with_meta(
 
 def unpack_sample_dict(raw_bytes: bytes, *, d4_k: int) -> dict[str, torch.Tensor]:
     """Unpack one `.npz` sample from MJy/sr to nJy per pixel with a D4 transform."""
-    return _unpack_sample_payload(raw_bytes, d4_k=d4_k, check_blind=False)
+    return _unpack_sample_full(raw_bytes, d4_k=d4_k, check_blind=False)[3]
 
 
 def collate_packed(samples: list[dict[str, torch.Tensor]]) -> PackedBandInputs:
@@ -1356,22 +1337,22 @@ def _iter_tar_samples(
         items = iter_tar_npz(tar_path, rng=rng if shuffle else None)
         if pool is None:
             for name, raw in items:
-                yield _unpack_sample_payload(
+                yield _unpack_sample_full(
                     raw,
                     d4_k=int(rng.integers(0, 8)),
                     check_blind=True,
                     source_label=f"{name} in {tar_path.name}",
-                )
+                )[3]
             return
         chunk_size = 32
 
         def _unpack(entry: tuple[str, bytes, int]) -> dict[str, torch.Tensor]:
-            return _unpack_sample_payload(
+            return _unpack_sample_full(
                 entry[1],
                 d4_k=entry[2],
                 check_blind=True,
                 source_label=f"{entry[0]} in {tar_path.name}",
-            )
+            )[3]
 
         while True:
             chunk = [
@@ -1465,15 +1446,7 @@ def _iter_epoch_samples(  # noqa: PLR0913 Internal epoch streamer forwards stop 
 
 
 def _pin_packed_batch(batch: PackedBandInputs) -> PackedBandInputs:
-    return PackedBandInputs(
-        flux_ref=batch.flux_ref.pin_memory(),
-        wht_cal=batch.wht_cal.pin_memory(),
-        m_opt=batch.m_opt.pin_memory(),
-        batch_idx=batch.batch_idx.pin_memory(),
-        stream_id=batch.stream_id.pin_memory(),
-        band_slot=batch.band_slot.pin_memory(),
-        batch_size=batch.batch_size,
-    )
+    return batch.map_tensors(lambda t: t.pin_memory())
 
 
 def _iter_batches_sync(  # noqa: PLR0913 Internal sync generator mirrors public options.
@@ -1566,7 +1539,8 @@ def _iter_prefetched_batches(
     )
     worker.start()
     try:
-        while (item := out_q.get()) is not None:
+        while (res := get_stop_aware(out_q, stop, worker))[0] and (res[1] is not None):
+            item = res[1]
             if isinstance(item, BaseException):
                 raise item
             yield item
@@ -1609,9 +1583,7 @@ def iter_packed_shard_batches(  # noqa: PLR0913 Streaming options are keyword-on
     """
     manifest = json.loads(manifest_path.read_bytes())
     urls: list[str] = list(manifest.get(split, []))
-    if manifest.get("blind") or any(
-        "_blind_" in _url_basename(u).lower() for u in urls
-    ):
+    if manifest.get("blind") or any("_blind_" in url_basename(u).lower() for u in urls):
         msg = f"Refusing to stream blind manifest {manifest_path} for training."
         raise RuntimeError(msg)
     if not urls:
@@ -1650,20 +1622,10 @@ def _local_shard_digests(shard_map: dict[str, list[str]]) -> dict[str, str]:
     digests: dict[str, str] = {}
     for urls in shard_map.values():
         for url in urls:
-            parsed = urllib.parse.urlsplit(url)
-            if parsed.scheme != "file":
-                continue
-            path = Path(urllib.request.url2pathname(parsed.path))
-            if path.is_file():
+            path = local_file_url_path(url)
+            if path is not None and path.is_file():
                 digests[path.name] = file_sha256(path)[:16]
     return digests
-
-
-def _url_basename(url: str) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme == "file":
-        return Path(urllib.request.url2pathname(parsed.path)).name
-    return parsed.path.rsplit("/", 1)[-1]
 
 
 def write_shard_manifest(
@@ -1679,7 +1641,7 @@ def write_shard_manifest(
     payload: dict[str, Any] = dict(shard_map)
     if blind:
         payload["blind"] = True
-    kept_names = {_url_basename(u) for urls in shard_map.values() for u in urls}
+    kept_names = {url_basename(u) for urls in shard_map.values() for u in urls}
     kept_digests = (
         _local_shard_digests(shard_map)
         if digests is None
@@ -1717,7 +1679,7 @@ def _merge_field_shards(
     for sp in ("train", "val"):
         tag = "blind" if is_blind else sp
         pat = re.compile(rf"^{re.escape(field_name)}_{tag}_\d+\.tar$", re.IGNORECASE)
-        kept = [url for url in base.get(sp, []) if not pat.match(_url_basename(url))]
+        kept = [url for url in base.get(sp, []) if not pat.match(url_basename(url))]
         merged[sp] = [*kept, *new_shards[sp]]
     return merged
 
@@ -1772,7 +1734,9 @@ def _count_shard_objects(urls: list[str]) -> int | None:
     total = 0
     try:
         for url in urls:
-            path = Path(urllib.request.url2pathname(urllib.parse.urlsplit(url).path))
+            path = local_file_url_path(url)
+            if path is None:
+                return None
             with tarfile.open(path, "r") as tf:
                 total += sum(1 for m in tf.getmembers() if m.name.endswith(".npz"))
     except (OSError, tarfile.TarError) as exc:

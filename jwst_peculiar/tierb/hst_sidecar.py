@@ -5,6 +5,7 @@ HST bands never enter BAND_REGISTRY, Engine 1, Engine 3, or training shards.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -132,14 +133,17 @@ def _read_hst_npz(
             if got_bands != HST_BANDS:
                 msg = f"HST sidecar bands {got_bands} do not match {HST_BANDS}."
                 raise ValueError(msg)
-        raw_ids = z["sample_id"].tolist()
+        raw_ids = [str(sid) for sid in z["sample_id"].tolist()]
         unit_pix = (
             float(np.asarray(z["unit_pix_arcsec"]).item())
             if "unit_pix_arcsec" in z.files
             else HST_DST_PIX_ARCSEC
         )
+        if not (math.isfinite(unit_pix) and unit_pix > 0.0):
+            msg = f"HST sidecar has invalid unit_pix_arcsec={unit_pix!r}."
+            raise ValueError(msg)
         # Convert nJy/(unit_pix)^2 sidecar values to JWST nJy/(0.03")^2 units once.
-        scale = np.float32((JWST_REF_PIX_ARCSEC / max(unit_pix, 1e-6)) ** 2)
+        scale = np.float32((JWST_REF_PIX_ARCSEC / unit_pix) ** 2)
         err_mult = np.float32(
             1.0
             if "noise_inflated" in z.files
@@ -160,7 +164,11 @@ def _read_hst_npz(
             f"do not match expected {expected}."
         )
         raise ValueError(msg)
-    return {str(sid): idx for idx, sid in enumerate(raw_ids)}, src_f, src_e, src_h
+    lut = {sid: idx for idx, sid in enumerate(raw_ids)}
+    if len(lut) != len(raw_ids):
+        msg = f"HST sidecar {path} contains duplicate sample_id entries."
+        raise ValueError(msg)
+    return lut, src_f, src_e, src_h
 
 
 def load_hst_sidecar(

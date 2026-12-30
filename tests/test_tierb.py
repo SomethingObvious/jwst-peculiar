@@ -33,6 +33,7 @@ import numpy.typing as npt
 import pandas as pd
 from PIL import Image
 import pytest
+import requests
 from safetensors.torch import save_file
 from scipy.ndimage import gaussian_filter
 import torch
@@ -41,8 +42,9 @@ from jwst_peculiar import axes as axes_mod
 from jwst_peculiar import compact as compact_mod
 from jwst_peculiar import cut as cut_mod
 from jwst_peculiar import discover as discover_mod
+from jwst_peculiar import triage as triage_mod
 from jwst_peculiar import view as view_mod
-from jwst_peculiar.config import REDO_MARKER, Config, read_config
+from jwst_peculiar.config import REDO_MARKER, Config, read_config, to_mjy_sr
 from jwst_peculiar.native_fits import (
     pseudo_huber_wht_loss,
     riemann_asinh_weight,
@@ -52,19 +54,24 @@ from jwst_peculiar.rank import fit as fit_label_model
 from jwst_peculiar.tierb import autopilot as autopilot_mod
 from jwst_peculiar.tierb import cloud as cloud_mod
 from jwst_peculiar.tierb import deploy_laptop as deploy_mod
+from jwst_peculiar.tierb import discovery_triage as tri_mod
 from jwst_peculiar.tierb import eval_ceiling as ceil_mod
 from jwst_peculiar.tierb import harmonize as harmonize_mod
 from jwst_peculiar.tierb import harvest as harvest_mod
+from jwst_peculiar.tierb import hst_sidecar as hst_mod
 from jwst_peculiar.tierb import laptop_worker as lw_mod
 from jwst_peculiar.tierb import manifold as manifold_mod
+from jwst_peculiar.tierb import paired_head as ph_mod
 from jwst_peculiar.tierb import residuals as residuals_mod
 from jwst_peculiar.tierb import spectral as spectral_mod
 from jwst_peculiar.tierb import stage_e2, stage_e34, view_run
+from jwst_peculiar.tierb import v7_eval_gate as vg_mod
 from jwst_peculiar.tierb.autopilot import AutopilotConfig, run_autopilot
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     NUM_BAND_TOKENS,
     NUM_SPATIAL_STREAM,
+    BackboneConfig,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
@@ -106,6 +113,7 @@ from jwst_peculiar.tierb.harmonize import (
     identity_autocorr,
     pack_sanitized_pair,
     resample_affine_area,
+    total_pixel_variance,
     unpack_sanitized_pair,
 )
 from jwst_peculiar.tierb.harvest import (
@@ -133,6 +141,7 @@ from jwst_peculiar.tierb.residuals import (
     azimuthal_host_subtract,
     direct_heteroscedastic_nll,
     make_guarded_checkerboard_masks,
+    psf_support_mask,
     whitened_localization_maps,
 )
 from jwst_peculiar.tierb.spectral import (
@@ -143,7 +152,13 @@ from jwst_peculiar.tierb.spectral import (
     ipsw_siglip_loss,
     nonparametric_nirspec_retrieval,
 )
-from jwst_peculiar.triage import evt_surprise, greedy_dpp, split_budget_queue
+from jwst_peculiar.triage import (
+    PHENOMENON_QUEUE_SHARES,
+    build_phenomenon_subqueues,
+    evt_surprise,
+    greedy_dpp,
+    split_budget_queue,
+)
 from jwst_peculiar.verdicts import save_verdict
 from jwst_peculiar.view import ObjectBundle
 
@@ -1201,9 +1216,10 @@ def test_wide_twins_are_hidden_with_their_lw_arm() -> None:
     sp_mask = torch.zeros((2, 3 * n_arm), dtype=torch.bool)
     sp_mask[0, n_arm : 2 * n_arm] = True
     drop = vars(cloud_mod)["_drop_leaking_twins"]
+    cfg = BackboneConfig()
     # Only the F444W twin of the object with a hidden LW arm goes. MIRI stays.
-    assert drop(packed, sp_mask).band_slot.tolist() == [0, 2, 3]
-    kept = drop(packed, torch.zeros_like(sp_mask))
+    assert drop(packed, sp_mask, cfg=cfg).band_slot.tolist() == [0, 2, 3]
+    kept = drop(packed, torch.zeros_like(sp_mask), cfg=cfg)
     assert kept.band_slot.tolist() == [0, 1, 2, 3]
 
 
@@ -1538,6 +1554,7 @@ def test_stage_e34_cpu(tmp_path: Path) -> None:
 
 def test_dense_patch_health_reads_cls_after_band_tokens() -> None:
     health = vars(cloud_mod)["_dense_patch_health"]
+    cfg = BackboneConfig()
     n_spatial = 3 * NUM_SPATIAL_STREAM
     cls_idx = n_spatial + NUM_BAND_TOKENS
     gen = torch.Generator().manual_seed(0)
@@ -1545,20 +1562,20 @@ def test_dense_patch_health_reads_cls_after_band_tokens() -> None:
     pad_valid = torch.ones(tok.shape[:2], dtype=torch.bool)
     collapsed = tok.clone()
     collapsed[:, :n_spatial] = tok[:, :n_spatial, :1] * tok[0, 0]
-    assert health(tok, pad_valid)["r_eff"] > 25.0
-    assert health(collapsed, pad_valid)["r_eff"] < 1.01
+    assert health(tok, pad_valid, cfg=cfg)["r_eff"] > 25.0
+    assert health(collapsed, pad_valid, cfg=cfg)["r_eff"] < 1.01
 
     axis = torch.nn.functional.normalize(tok[0, 0], dim=0)
     aligned = axis + 0.01 * tok
     aligned[:, 0] = -50.0 * axis
     aligned[:, cls_idx] = axis
-    base = health(aligned, pad_valid)
+    base = health(aligned, pad_valid, cfg=cfg)
     # The outlier is 1 of 192 patches, so it can move the mean cosine by 2 / 192.
     assert base["p2c"] > 0.98
     aligned[:, n_spatial:cls_idx] = -axis
-    assert health(aligned, pad_valid) == base
+    assert health(aligned, pad_valid, cfg=cfg) == base
     aligned[:, cls_idx] = -axis
-    assert health(aligned, pad_valid)["p2c"] == pytest.approx(-base["p2c"])
+    assert health(aligned, pad_valid, cfg=cfg)["p2c"] == pytest.approx(-base["p2c"])
 
 
 def test_syncer_honors_inherited_session_start_env(
@@ -2790,7 +2807,7 @@ def test_hub_token_not_redirected_and_scheme_checked(
     """Bearer tokens must be unredirected and unsupported URL schemes rejected."""
     seen: list[urllib.request.Request] = []
 
-    def _record(req: urllib.request.Request, *_a: object) -> None:
+    def _record(req: urllib.request.Request, *_a: object, **_kw: object) -> None:
         seen.append(req)
 
     monkeypatch.setenv("HF_TOKEN", "secret")
@@ -5073,8 +5090,6 @@ def test_wave_m40_burst_quarantine() -> None:
 
 def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
     """Verify ELECTRONS/S conversion, fresh lockouts, and stripe quality gating."""
-    from jwst_peculiar.config import to_mjy_sr
-
     sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
     with fits.open(sci, mode="update") as hdul:
         h_any: Any = hdul
@@ -5099,7 +5114,9 @@ def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
     stripe = (np.arange(mos_ok.flux.shape[0]) % 2 * 2 - 1)[:, None].astype(np.float32)
     striped = replace(
         mos_ok,
-        flux=mos_ok.flux + stripe * 5.0 / np.sqrt(np.maximum(mos_ok.wht, 1e-12)),
+        flux=(
+            mos_ok.flux + stripe * 5.0 / np.sqrt(np.maximum(mos_ok.wht, 1e-12))
+        ).astype(np.float32),
     )
     ok_bad, metrics = harvest_mod.check_mosaic_band_quality(striped)
     assert ok_bad is False
@@ -5158,8 +5175,6 @@ def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
 
 def test_v7_engine3_variance_offset_and_cbpa() -> None:
     """Verify v7 variance parity, 4-px grid offset, and CBPA stream guard."""
-    from jwst_peculiar.tierb.harmonize import total_pixel_variance
-
     assert residuals_mod.E3C_NUM_COLS == 5
     sc, _ = make_guarded_checkerboard_masks(64, 64, offset_y=4, offset_x=4)
     assert int(np.max(sc[:, 28:36, 28:36].sum(axis=(1, 2)))) == 64
@@ -5190,8 +5205,6 @@ def test_v7_engine3_variance_offset_and_cbpa() -> None:
 
 def test_v7_engine3_cr_proof_5d_e3c() -> None:
     """Verify 5-D E3C rejects 1-pixel CRs while detecting genuine PSF SNe."""
-    from jwst_peculiar.tierb.harmonize import identity_autocorr
-
     gy, gx = np.mgrid[:64, :64] - 31.5
     rad = np.hypot(gx, gy)
     psf = np.exp(-0.5 * ((gx - 4.0) ** 2 + (gy - 4.0) ** 2) / 0.85**2)
@@ -5255,8 +5268,6 @@ def test_v7_engine1_p8_p4_two_moment_and_vjepa_dense(tmp_path: Path) -> None:
 
 def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
     """Verify spectral LRD z=6 grid fix, WD optical gate, and HST sidecar alignment."""
-    from jwst_peculiar.tierb import hst_sidecar as hst_mod
-
     lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44], dtype=np.float64)
     dlam = np.array([0.20, 0.22, 0.31, 0.45, 0.67, 0.78, 1.02], dtype=np.float64)
     lrd = np.where(
@@ -5299,8 +5310,6 @@ def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
 
 def test_v7_paired_injection_head_roundtrip(tmp_path: Path) -> None:
     """Verify PairedInjectionHead forward, ranking loss, and safetensors round-trip."""
-    from jwst_peculiar.tierb import paired_head as ph_mod
-
     head = ph_mod.PairedInjectionHead(
         ph_mod.PairedHeadConfig(embed_dim=32, hidden_dim=16, num_heads=2)
     )
@@ -5463,9 +5472,6 @@ def test_v7_selective_bf16_and_deploy_v2_run_key(tmp_path: Path) -> None:
 
 def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
     """Verify 0.35/0.50 match, Gaia epoch shift, no-match label, and PM gate."""
-    from jwst_peculiar.tierb import discovery_triage as tri_mod
-    from jwst_peculiar.tierb import view_run as vr_mod
-
     gaia = tri_mod.CatalogSpec(
         name="gaia_dr3",
         ra_deg=np.array([150.0]),
@@ -5501,7 +5507,7 @@ def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
     assert rows[1]["triage_status"] == "matched:simbad"
     assert rows[2]["triage_status"] == tri_mod.NO_MATCH_LABEL
     csv_p, _ = tri_mod.write_triage_outputs(rows, tmp_path / "tri")
-    merged = vars(vr_mod)["_merge_triage"](
+    merged = vars(view_run)["_merge_triage"](
         pd.DataFrame({"id": ["gaia_hit", "unmatched"]}), csv_p
     )
     assert merged["triage_status"].tolist() == ["matched:gaia_dr3", "no match found"]
@@ -5544,8 +5550,6 @@ def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
 
 def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
     """Verify 18-hex pupil FFT PSF, area scaling, dev/final split, and bootstrap CI."""
-    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
-
     assert len(vg_mod.V7_ASTRO_CLASSES) == 10
     assert vg_mod.area_scale_for_pixel(0.09) == pytest.approx(1.0 / 9.0, rel=1e-6)
     fwhms = vg_mod.verify_hex_psf_fwhm_table(("f150w", "f200w", "f444w"))
@@ -5610,8 +5614,6 @@ def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
 def _write_synthetic_hst_pair(
     tmp_path: Path, *, ra0: float, dec0: float, total_flux_njy: float
 ) -> tuple[Path, Path]:
-    from astropy.io import fits
-
     n_pix, pix_as = 96, 0.04
     pix_deg = pix_as / 3600.0
     hdr = fits.Header({
@@ -5671,8 +5673,6 @@ def _jwst_f090w_point_flux(total_flux_njy: float) -> float:
 
 def test_v7_hst_sidecar_unit_parity_end_to_end(tmp_path: Path) -> None:
     """Verify HST sidecar extract/load matches JWST band_phot within [0.95, 1.05]."""
-    from jwst_peculiar.tierb import hst_sidecar as hst_mod
-
     ra0, dec0, total_flux_njy = 150.0, 2.0, 5000.0
     side_p = hst_mod.extract_hst_sidecar(
         ["obj_0"],
@@ -5738,10 +5738,6 @@ def test_v7_veto_prior_shift_json_and_miri_bypass(tmp_path: Path) -> None:
 
 def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
     """Verify Q6-first sub-queues, Q4 redistribution, and spec-over-phot triage."""
-    from jwst_peculiar.tierb import discovery_triage as tri_mod
-    from jwst_peculiar.tierb import view_run as vr_mod
-    from jwst_peculiar.triage import build_phenomenon_subqueues
-
     rng = np.random.default_rng(79)
     n_q = 60
     q_df = build_phenomenon_subqueues(
@@ -5761,7 +5757,7 @@ def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
     lanes = set(q_df["lane"].tolist())
     assert {"Q6_unimagined_ood", "Q0_quarantined_audit"} <= lanes
     assert "Q4_miri_obscured" not in lanes
-    assert lanes <= set(vr_mod.ENSEMBLE_LANES)
+    assert lanes <= set(view_run.ENSEMBLE_LANES)
 
     t_rows = tri_mod.triage_candidates(
         ["src0"],
@@ -5793,8 +5789,6 @@ def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
 def _write_test_hst_npz(
     path: Path, *, sid: str, flux3: np.ndarray, err_val: float
 ) -> Path:
-    from jwst_peculiar.tierb import hst_sidecar as hst_mod
-
     np.savez(
         path,
         sample_id=np.array([sid]),
@@ -5872,14 +5866,11 @@ def test_r4_t01_miri_signed_clamp_and_field_gate() -> None:
 
 def test_r4_t01_phys_ref_hst_alignment_guard(tmp_path: Path) -> None:
     """Verify dual-ref Engine 4 fails fast if hst_sidecar_ref matches 0 phys rows."""
-    bad_hst = tmp_path / "wrong_ids_hst.npz"
-    np.savez(
-        bad_hst,
-        sample_id=np.array(["nonexistent_0"]),
-        hst_bands=np.array(["f435w", "f606w", "f814w"]),
-        hst_flux=np.ones((1, 3), dtype=np.float32),
-        hst_err=np.ones((1, 3), dtype=np.float32),
-        has_hst=np.array([True]),
+    bad_hst = _write_test_hst_npz(
+        tmp_path / "wrong_ids_hst.npz",
+        sid="nonexistent_0",
+        flux3=np.ones(3, dtype=np.float32),
+        err_val=1.0,
     )
     bl_a = _blind_archive(16, seed=32)
     bl_a = replace(bl_a, ra_deg=bl_a.ra_deg + 40.0)
@@ -5897,10 +5888,7 @@ def test_r4_t01_phys_ref_hst_alignment_guard(tmp_path: Path) -> None:
 
 def test_r4_t02_fisher_exp_neg1_and_quota() -> None:
     """Verify finite-span p=exp(-1) fusion, empty stratum safety, and quotas."""
-    from jwst_peculiar import triage
-    from jwst_peculiar.triage import PHENOMENON_QUEUE_SHARES
-
-    allocate_quotas = vars(triage)["_allocate_subqueue_quotas"]
+    allocate_quotas = vars(triage_mod)["_allocate_subqueue_quotas"]
 
     rng = np.random.default_rng(102)
     n = 400
@@ -5957,9 +5945,6 @@ def test_r4_t02_clean_channels_and_miri_q6() -> None:
 
 def test_r4_t04_wide_snr_and_empty_sha_guard(tmp_path: Path) -> None:
     """Verify T0-04 wide MIRI SNR parity, correlated sky, and empty SHA reject."""
-    from jwst_peculiar.tierb import paired_head as ph_mod
-    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
-
     rng = np.random.default_rng(104)
     base_f = rng.normal(0.0, 1.0, size=(2, 64, 64)).astype(np.float32)
     base_w = np.ones_like(base_f)
@@ -5987,9 +5972,6 @@ def test_r4_t04_wide_snr_and_empty_sha_guard(tmp_path: Path) -> None:
 
 def test_r4_t06_hst_noise_and_nircam_dark_sed(tmp_path: Path) -> None:
     """Verify HST single noise inflation and NIRCam-dark wide-beam MIRI SED."""
-    from jwst_peculiar.tierb import hst_sidecar as hst_mod
-    from jwst_peculiar.tierb import view_run as vr_mod
-
     jw_lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
     wd_sed = 15.0 * vars(spectral_mod)["_white_dwarf_template"](
         np.concatenate([hst_mod.HST_LAM_UM, jw_lam]), 4000.0
@@ -6002,15 +5984,13 @@ def test_r4_t06_hst_noise_and_nircam_dark_sed(tmp_path: Path) -> None:
 
     phot_dark = np.full((len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float64)
     phot_dark[-1] = [25.0, 2.0]
-    pts_dark, txt_dark = vars(vr_mod)["_sed"](phot_dark)
+    pts_dark, txt_dark = vars(view_run)["_sed"](phot_dark)
     assert len(pts_dark) == 1
     assert "NIRCam-dark" in txt_dark
 
 
 def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
     """Verify chromatic offset, cross-compression companion, and sky_cluster_ids."""
-    from jwst_peculiar.tierb import view_run as vr_mod
-
     gy, gx = np.mgrid[:64, :64] - 31.5
     psf_sw = np.exp(-0.5 * (gx**2 + gy**2) / 1.0)
     psf_lw_shift = np.exp(-0.5 * ((gx - 2.7) ** 2 + gy**2) / 2.0)
@@ -6024,7 +6004,7 @@ def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
             [[math.log(1.5 / 2.0)], [math.log(4.44 / 2.0)]], dtype=torch.float32
         ),
     }
-    dr_mas, is_blend = vr_mod.chromatic_offset_mas(samp_blend)
+    dr_mas, is_blend = view_run.chromatic_offset_mas(samp_blend)
     assert dr_mas > 50.0
     assert is_blend is True
 
@@ -6042,8 +6022,6 @@ def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
 
 def test_r5_wave0_e3c_and_veto_invariance() -> None:
     """Verify sparse 2-of-16 xband, F070W 3x3 PSF support, hex spokes, and veto."""
-    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
-
     rng = np.random.default_rng(7)
     s_pt = rng.normal(0.0, 1.0, (16, 64, 64))
     s_pt[0, 32, 32] = 20.0
@@ -6060,10 +6038,10 @@ def test_r5_wave0_e3c_and_veto_invariance() -> None:
     z_pt[0, 32 - c0 : 32 + c0 + 1, 32 - c0 : 32 + c0 + 1] = (
         25.0 * k / np.sqrt(np.sum(k**2))
     )
-    assert bool(vars(residuals_mod)["_psf_support_mask"](z_pt)[0, 32, 32]) is True
+    assert bool(psf_support_mask(z_pt)[0, 32, 32]) is True
     z_cr = np.zeros((1, 64, 64), dtype=np.float64)
     z_cr[0, 32, 32] = 50.0
-    assert bool(vars(residuals_mod)["_psf_support_mask"](z_cr)[0, 32, 32]) is False
+    assert bool(psf_support_mask(z_cr)[0, 32, 32]) is False
     arch = _blind_archive(8, seed=29)
     m1 = np.ones((8, 6), dtype=np.float32)
     x1 = stage_e34.build_physical_veto_features(replace(arch, achrom_morph=m1))
@@ -6097,21 +6075,18 @@ def test_r5_wave0_hex_spokes() -> None:
 
 def test_r5_wave0_lobo_collision_and_ci() -> None:
     """Verify Schur-LOBO same-wavelength exclusion and CI alignment."""
-    from jwst_peculiar.tierb import v7_eval_gate as vg_mod
-
     rng = np.random.default_rng(19)
     lam_dup = np.array([0.810, 0.814, 1.50, 2.00, 3.56, 4.44])
     bf = np.exp(rng.normal(2.0, 0.3, size=(80, 1))) * np.linspace(1.0, 2.0, 6)
-    lobo = manifold_mod.PhotometricLOBOModel().fit(
-        bf, np.full_like(bf, 0.2), lam_um=lam_dup
-    )
-    w_mat, _, active = vars(manifold_mod.PhotometricLOBOModel)["_pattern_weights"](
-        lobo, np.arange(6, dtype=np.intp)
-    )
-    assert active[0]
-    assert active[1]
-    assert float(w_mat[0, 1]) == 0.0
-    assert float(w_mat[1, 0]) == 0.0
+    err = np.full_like(bf, 0.2)
+    lobo = manifold_mod.PhotometricLOBOModel().fit(bf, err, lam_um=lam_dup)
+    # Colliding bands (0.810, 0.814) must mutually exclude each other when scoring:
+    # spiking both 0.810 and 0.814 together must still trigger a strong outlier.
+    q_both = bf[:2].copy()
+    q_both[0, 0] *= 10.0
+    q_both[0, 1] *= 10.0
+    sc_both = lobo.score(q_both, err[:2])
+    assert float(sc_both[0]) > float(sc_both[1]) + 3.0
     pt, lo, hi = vg_mod.field_bootstrap_ci(
         np.array([10.0, 10.0, -np.inf, -np.inf]),
         ["a", "a", "b", "b"],
@@ -6146,12 +6121,8 @@ def test_r5_wave0_q3_clean_evt() -> None:
         assert np.allclose(ch_clean[key][:50], ch_pois[key][:50], atol=1e-12)
 
 
-def test_r5_wave0_head4_and_redirect_auth(tmp_path: Path) -> None:
-    """Verify 4-output PairedInjectionHead and cross-host redirect auth strip."""
-    import requests
-
-    from jwst_peculiar.tierb import paired_head as ph_mod
-
+def test_r5_wave0_head4_roundtrip(tmp_path: Path) -> None:
+    """Verify 4-output PairedInjectionHead save and load round-trip."""
     head4 = ph_mod.PairedInjectionHead(
         ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=8, num_heads=2, num_outputs=4)
     )
@@ -6161,6 +6132,10 @@ def test_r5_wave0_head4_and_redirect_auth(tmp_path: Path) -> None:
     assert ph_mod.load_paired_head(hp4, expected_backbone_sha256="sha1")(
         torch.randn(3, 5, 16)
     ).shape == (3, 4)
+
+
+def test_download_session_strips_auth_on_cross_host_redirect() -> None:
+    """Verify _download_session strips Authorization on cross-host/scheme/port."""
     sess = vars(cloud_mod)["_download_session"]()
     orig = requests.Request(
         "GET", "https://huggingface.co/f.tar", headers={"Authorization": "Bearer s"}
@@ -6181,12 +6156,10 @@ def test_r5_wave0_head4_and_redirect_auth(tmp_path: Path) -> None:
 
 def test_r5_cr_cross_arm_echo_and_chrom_mask() -> None:
     """Verify 1-px CR with opposite-sign cross-arm echo stays masked in E3C."""
-    from jwst_peculiar.tierb import residuals as res_mod
-
     z_res = np.zeros((4, 32, 32), dtype=np.float64)
     z_res[0, 16, 16] = 25.0
     z_res[1, 16, 16] = -5.0  # opposite-sign cross-arm echo must not exempt CR
-    psf_ok = vars(res_mod)["_psf_support_mask"](z_res)
+    psf_ok = psf_support_mask(z_res)
     assert not bool(psf_ok[0, 16, 16])
     maps = {
         "s_pt": z_res.astype(np.float32),
@@ -6197,10 +6170,12 @@ def test_r5_cr_cross_arm_echo_and_chrom_mask() -> None:
         "z_res": z_res.astype(np.float32),
     }
     mask_all = np.ones((32, 32), dtype=np.bool_)
-    row = res_mod.summarize_e3c_v7(maps, near_mask=mask_all, chrom_inner_mask=mask_all)
+    row = residuals_mod.summarize_e3c_v7(
+        maps, near_mask=mask_all, chrom_inner_mask=mask_all
+    )
     assert float(row[4]) == 0.0
     # Same-sign 2-band compact source (e.g. sharp SW star) stays exempt.
     z_star = np.zeros((4, 32, 32), dtype=np.float64)
     z_star[0, 16, 16] = 20.0
     z_star[1, 16, 16] = 18.0
-    assert bool(vars(res_mod)["_psf_support_mask"](z_star)[0, 16, 16])
+    assert bool(psf_support_mask(z_star)[0, 16, 16])

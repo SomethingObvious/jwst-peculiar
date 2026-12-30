@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.stats import hypergeom, norm
 from sklearn.linear_model import LogisticRegression
@@ -28,6 +29,7 @@ from jwst_peculiar.config import written
 from jwst_peculiar.tierb.harmonize import chord_from_arcsec, sky_xyz
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     import numpy.typing as npt
@@ -464,6 +466,56 @@ def _sanitize_covariates(
     return np.where(finite, arr, med[None, :]), med
 
 
+def _unit_rows(
+    arr: npt.NDArray[np.floating[Any]], *, dtype: type[np.floating[Any]]
+) -> npt.NDArray[Any]:
+    x = np.asarray(arr, dtype=dtype)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    return np.where(
+        norms > ENERGY_ZERO_TOL, x / np.maximum(norms, ENERGY_ZERO_TOL), 0.0
+    ).astype(dtype)
+
+
+def _mad_loc_scale(vals: Floats) -> tuple[float, float]:
+    med = float(np.median(vals))
+    mad = 1.4826 * float(np.median(np.abs(vals - med)))
+    return med, max(mad, SCALE_ZERO_TOL)
+
+
+def _chunked_mean(
+    arr: npt.NDArray[np.floating[Any]],
+    *,
+    chunk_size: int,
+    prep: Callable[[npt.NDArray[np.floating[Any]]], Floats] | None = None,
+) -> Floats:
+    n, dim = arr.shape
+    acc = np.zeros(dim, dtype=np.float64)
+    for st in range(0, n, chunk_size):
+        raw = arr[st : st + chunk_size]
+        blk = np.asarray(raw, dtype=np.float64) if prep is None else prep(raw)
+        acc += np.sum(blk, axis=0)
+    return np.asarray(acc / max(n, 1), dtype=np.float64)
+
+
+def _chunked_cov(
+    arr: npt.NDArray[np.floating[Any]],
+    mu: Floats,
+    *,
+    chunk_size: int,
+    ddof: int = 0,
+    prep: Callable[[npt.NDArray[np.floating[Any]]], Floats] | None = None,
+) -> Floats:
+    n, dim = arr.shape
+    cov = np.zeros((dim, dim), dtype=np.float64)
+    for st in range(0, n, chunk_size):
+        raw = arr[st : st + chunk_size]
+        blk = (np.asarray(raw, dtype=np.float64) if prep is None else prep(raw)) - mu[
+            None, :
+        ]
+        cov += blk.T @ blk
+    return np.asarray(cov / max(n - ddof, 1), dtype=np.float64)
+
+
 class DeconfoundedReferenceIndex:
     """Provide a universal reference manifold.
 
@@ -484,13 +536,8 @@ class DeconfoundedReferenceIndex:
             raise ValueError(msg)
         _validate_meta_len(meta, len(arr))
         self.unit_norm = unit_norm
-        if unit_norm:
-            norms = np.linalg.norm(arr, axis=1, keepdims=True)
-            self.z_ref = np.where(
-                norms > ENERGY_ZERO_TOL, arr / np.maximum(norms, ENERGY_ZERO_TOL), 0.0
-            ).astype(np.float32)
-        else:
-            self.z_ref = arr
+        self.cone_arcsec = float(cone_arcsec)
+        self.z_ref: Float32s = _unit_rows(arr, dtype=np.float32) if unit_norm else arr
         self.meta = meta
         self.field_ids = np.asarray(meta.field_ids, dtype=np.intp)
         self.program_masks = np.asarray(meta.program_masks, dtype=np.uint64)
@@ -568,6 +615,24 @@ class DeconfoundedReferenceIndex:
             return bool(ref_key == q_key)
         return bool((ref_key & q_key) != np.uint64(0))
 
+    def _require_query_program_ids(self, q_meta: ReferenceMetadata) -> None:
+        if self.program_ids is not None and q_meta.program_ids is None:
+            msg = (
+                "Query ReferenceMetadata must provide program_ids "
+                "when reference uses program_ids."
+            )
+            raise ValueError(msg)
+
+    def _query_prog_keys(
+        self, q_meta: ReferenceMetadata, sl: slice
+    ) -> npt.NDArray[np.uint64]:
+        self._require_query_program_ids(q_meta)
+        return (
+            np.asarray(q_meta.program_ids[sl], dtype=np.uint64)
+            if self.program_ids is not None and q_meta.program_ids is not None
+            else np.asarray(q_meta.program_masks[sl], dtype=np.uint64)
+        )
+
     def _batch_prog_neighbors(
         self, q_meta: ReferenceMetadata, *, cap: int, sl: slice
     ) -> tuple[
@@ -579,14 +644,9 @@ class DeconfoundedReferenceIndex:
     ]:
         xyz_q = sky_xyz(q_meta.ra_deg[sl], q_meta.dec_deg[sl])
         q_fields = np.asarray(q_meta.field_ids[sl], dtype=np.intp)
-        q_progs = (
-            np.asarray(q_meta.program_ids[sl], dtype=np.uint64)
-            if self.program_ids is not None and q_meta.program_ids is not None
-            else np.asarray(q_meta.program_masks[sl], dtype=np.uint64)
-        )
+        q_progs = self._query_prog_keys(q_meta, sl)
         uq_clean, _ = _sanitize_covariates(q_meta.u_obs[sl], self.u_med)
         uq_std = (uq_clean - self.u_med[None, :]) / self.u_scale[None, :]
-        n_q = len(uq_std)
         batches: list[tuple[int, Floats, Ints]] = []
         for prog_idx, (p_mask, p_rows, p_tree) in enumerate(self._prog_trees):
             has_elig = (
@@ -600,8 +660,8 @@ class DeconfoundedReferenceIndex:
             raw_d, raw_l = p_tree.query(uq_std, k=k_p, workers=-1)
             batches.append((
                 prog_idx,
-                np.asarray(raw_d, dtype=np.float64).reshape(n_q, k_p),
-                np.asarray(raw_l, dtype=np.intp).reshape(n_q, k_p),
+                np.asarray(raw_d, dtype=np.float64).reshape(len(uq_std), k_p),
+                np.asarray(raw_l, dtype=np.intp).reshape(len(uq_std), k_p),
             ))
         return xyz_q, q_fields, q_progs, uq_std, batches
 
@@ -651,9 +711,8 @@ class DeconfoundedReferenceIndex:
             ]
             / tk
         )
-        med = float(np.median(base))
-        mad = 1.4826 * float(np.median(np.abs(base - med)))
-        return (d_query - med) / max(mad, SCALE_ZERO_TOL)
+        med, scale = _mad_loc_scale(base)
+        return (d_query - med) / scale
 
     def _has_cross_program_pairs(self, prog_mask: np.uint64) -> bool:
         if self._unique_pids is not None:
@@ -759,14 +818,11 @@ class DeconfoundedReferenceIndex:
 
     def _gpu_pool_dists(
         self,
-        p_blk: Ints,
-        zq_blk: Float32s,
+        zp: torch.Tensor,
+        zq: torch.Tensor,
         *,
-        dev: torch.device,
         metric: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        zp = torch.from_numpy(self.z_ref[p_blk]).to(dev, dtype=torch.float32)
-        zq = torch.from_numpy(zq_blk).to(dev, dtype=torch.float32)
         if metric == "euclidean":
             mu_p = zp.mean(dim=1, keepdim=True)
             zp_c, zq_c = zp - mu_p, zq.unsqueeze(1) - mu_p
@@ -779,28 +835,32 @@ class DeconfoundedReferenceIndex:
                     - 2.0 * torch.bmm(zp_c, zp_c.transpose(1, 2))
                 ).clamp(min=0.0)
             )
+            dmat.diagonal(dim1=1, dim2=2).zero_()
             return d_q, dmat
         return (
             1.0 - torch.bmm(zp, zq.unsqueeze(2)).squeeze(2),
             1.0 - torch.bmm(zp, zp.transpose(1, 2)),
         )
 
-    def _gpu_pool_excl(self, p_blk: Ints, *, dev: torch.device) -> torch.Tensor:
-        f_p = torch.from_numpy(self.field_ids[p_blk]).to(dev)
+    def _gpu_pool_excl(
+        self,
+        f_p: torch.Tensor,
+        prog_p: torch.Tensor,
+        xyz_p: torch.Tensor,
+    ) -> torch.Tensor:
         if self.program_ids is not None:
-            pid_p = torch.from_numpy(self.program_ids[p_blk]).to(dev)
-            same_prog = pid_p.unsqueeze(2) == pid_p.unsqueeze(1)
+            same_prog = prog_p.unsqueeze(2) == prog_p.unsqueeze(1)
         else:
-            pm_p = torch.from_numpy(self.program_masks[p_blk].view(np.int64)).to(dev)
-            same_prog = (pm_p.unsqueeze(2) & pm_p.unsqueeze(1)) != 0
-        # Keep sky-cone chord distance in FP64 to prevent 5" FP32 cancellation.
-        xyz_p = torch.from_numpy(self.xyz_ref[p_blk]).to(dev, dtype=torch.float64)
-        diff = xyz_p.unsqueeze(2) - xyz_p.unsqueeze(1)
+            same_prog = (prog_p.unsqueeze(2) & prog_p.unsqueeze(1)) != 0
         cone_sq = self.cone_chord * self.cone_chord
+        # Keep sky-cone chord distance in FP64 to prevent 5" FP32 cancellation.
+        if self.cone_arcsec >= 1.0:
+            sq_chord = 2.0 - 2.0 * torch.bmm(xyz_p, xyz_p.transpose(1, 2))
+        else:
+            diff = xyz_p.unsqueeze(2) - xyz_p.unsqueeze(1)
+            sq_chord = (diff * diff).sum(dim=3)
         return (
-            (f_p.unsqueeze(2) == f_p.unsqueeze(1))
-            | same_prog
-            | ((diff * diff).sum(dim=3) <= cone_sq)
+            (f_p.unsqueeze(2) == f_p.unsqueeze(1)) | same_prog | (sq_chord <= cone_sq)
         )
 
     @staticmethod
@@ -816,10 +876,12 @@ class DeconfoundedReferenceIndex:
             .astype(np.float64)
         )
         n_val = torch.isfinite(dmat).sum(dim=2)
-        sorted_d = torch.sort(dmat, dim=2).values
-        csum = torch.cumsum(torch.where(torch.isfinite(sorted_d), sorted_d, 0.0), 2)
+        top_d = torch.topk(dmat, k=take, dim=2, largest=False, sorted=True).values
+        csum = torch.cumsum(torch.where(torch.isfinite(top_d), top_d, 0.0), 2)
         tk = torch.clamp(
-            torch.round(take * n_val.float() / float(n_pool)).long(), min=1
+            torch.round((take * n_val.to(torch.float64)) / float(n_pool)).long(),
+            min=1,
+            max=take,
         )
         base_np = (
             (csum.gather(2, (tk - 1).unsqueeze(2)).squeeze(2) / tk.float())
@@ -832,12 +894,67 @@ class DeconfoundedReferenceIndex:
         for j in range(len(qm_np)):
             if int(np.sum(ok_np[j])) < min(n_pool, 20):
                 continue
-            bv = base_np[j, ok_np[j]]
-            med = float(np.median(bv))
-            mad = 1.4826 * float(np.median(np.abs(bv - med)))
-            res[j] = (float(qm_np[j]) - med) / max(mad, SCALE_ZERO_TOL)
+            med, scale = _mad_loc_scale(base_np[j, ok_np[j]])
+            res[j] = (float(qm_np[j]) - med) / scale
         return res
 
+    def _try_pin_gpu_ref(
+        self, dev: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        prog_arr = (
+            self.program_ids
+            if self.program_ids is not None
+            else self.program_masks.view(np.int64)
+        )
+        ref_bytes = (
+            self.z_ref.nbytes
+            + self.field_ids.nbytes
+            + prog_arr.nbytes
+            + self.xyz_ref.nbytes
+        )
+        max_res_bytes = 512 * 1024 * 1024
+        if ref_bytes > max_res_bytes:
+            return None
+        try:
+            free_vram, _ = torch.cuda.mem_get_info(dev)
+        except RuntimeError:
+            free_vram = 0
+        if free_vram < int(2.5 * ref_bytes):
+            return None
+        return (
+            torch.from_numpy(self.z_ref).to(dev, dtype=torch.float32),
+            torch.from_numpy(self.field_ids).to(dev),
+            torch.from_numpy(prog_arr).to(dev),
+            torch.from_numpy(self.xyz_ref).to(dev, dtype=torch.float64),
+        )
+
+    def _gather_gpu_pool_block(
+        self,
+        p_blk: Ints,
+        dev: torch.device,
+        gpu_ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if gpu_ref is not None:
+            p_idx = torch.from_numpy(p_blk).to(dev, dtype=torch.long)
+            return (
+                gpu_ref[0][p_idx],
+                gpu_ref[1][p_idx],
+                gpu_ref[2][p_idx],
+                gpu_ref[3][p_idx],
+            )
+        prog_cpu = (
+            self.program_ids
+            if self.program_ids is not None
+            else self.program_masks.view(np.int64)
+        )
+        return (
+            torch.from_numpy(self.z_ref[p_blk]).to(dev, dtype=torch.float32),
+            torch.from_numpy(self.field_ids[p_blk]).to(dev),
+            torch.from_numpy(prog_cpu[p_blk]).to(dev),
+            torch.from_numpy(self.xyz_ref[p_blk]).to(dev, dtype=torch.float64),
+        )
+
+    @torch.inference_mode()
     def _score_pools_gpu(
         self,
         pools: Ints,
@@ -847,17 +964,30 @@ class DeconfoundedReferenceIndex:
         metric: str,
     ) -> Floats:
         """Score fixed-width `(N, C)` cohort pools on CUDA with FP64 sky-cone mask."""
-        n_rows, n_pool = pools.shape
-        out = np.full(n_rows, np.nan, dtype=np.float64)
-        dev = torch.device("cuda")
-        for st in range(0, n_rows, COHORT_GPU_BATCH):
-            ed = min(n_rows, st + COHORT_GPU_BATCH)
-            p_blk = pools[st:ed]
-            d_q, dmat = self._gpu_pool_dists(
-                p_blk, zq_sub[st:ed], dev=dev, metric=metric
-            )
-            dmat = dmat.masked_fill(self._gpu_pool_excl(p_blk, dev=dev), float("inf"))
-            out[st:ed] = self._gpu_pool_zscores(d_q, dmat, take=take, n_pool=n_pool)
+        n_pool = pools.shape[1]
+        out = np.full(len(pools), np.nan, dtype=np.float64)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        gpu_ref: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        try:
+            gpu_ref = self._try_pin_gpu_ref(dev)
+            for st in range(0, len(pools), COHORT_GPU_BATCH):
+                sl = slice(st, min(len(pools), st + COHORT_GPU_BATCH))
+                zq_t = torch.from_numpy(zq_sub[sl]).to(dev, dtype=torch.float32)
+                zp_t, f_p, prog_p, xyz_p = self._gather_gpu_pool_block(
+                    pools[sl], dev, gpu_ref
+                )
+                d_q, dmat = self._gpu_pool_dists(zp_t, zq_t, metric=metric)
+                dmat = dmat.masked_fill(
+                    self._gpu_pool_excl(f_p, prog_p, xyz_p), float("inf")
+                )
+                out[sl] = self._gpu_pool_zscores(d_q, dmat, take=take, n_pool=n_pool)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            del gpu_ref
         return out
 
     def _score_cohort_chunk(
@@ -925,6 +1055,10 @@ class DeconfoundedReferenceIndex:
         """Compute LOO-calibrated cross-program, sky-excluded cohort OOD z-scores."""
         zq = np.asarray(z_query, dtype=np.float32)
         _validate_meta_len(q_meta, len(zq))
+        if metric == "cosine" and not self.unit_norm:
+            msg = "metric='cosine' requires DeconfoundedReferenceIndex(unit_norm=True)."
+            raise ValueError(msg)
+        self._require_query_program_ids(q_meta)
         if len(zq) == 0:
             empty = np.zeros(0, dtype=np.float64)
             return (empty, empty.copy()) if return_u_dist else empty
@@ -932,12 +1066,7 @@ class DeconfoundedReferenceIndex:
             nans = np.full(len(zq), np.nan, dtype=np.float64)
             return (nans, nans.copy()) if return_u_dist else nans
         if self.unit_norm:
-            norms = np.linalg.norm(zq, axis=1, keepdims=True)
-            zq = np.where(
-                norms > ENERGY_ZERO_TOL,
-                zq / np.maximum(norms, ENERGY_ZERO_TOL),
-                0.0,
-            ).astype(np.float32)
+            zq = _unit_rows(zq, dtype=np.float32)
         out = np.full(len(zq), np.nan, dtype=np.float64)
         u_dist = np.full(len(zq), np.nan, dtype=np.float64)
         step = max(1, chunk_size)
@@ -975,11 +1104,7 @@ class MidPCResidualModel:
         """Estimate the mid-PC subspace and shrunk eigenvalues by chunked covariance."""
         xr = np.asarray(z_ref)
         n_ref, dim = xr.shape
-        mu = np.zeros(dim, dtype=np.float64)
-        for start in range(0, n_ref, self.chunk_size):
-            blk = np.asarray(xr[start : start + self.chunk_size], dtype=np.float64)
-            mu += np.sum(blk, axis=0)
-        mu /= max(n_ref, 1)
+        mu = _chunked_mean(xr, chunk_size=self.chunk_size)
         self.mu = mu
         max_rank = min(max(n_ref - 1, 0), dim)
         lo = min(self.pc_lo, max_rank)
@@ -988,14 +1113,7 @@ class MidPCResidualModel:
             self.vecs = np.zeros((dim, 0), dtype=np.float64)
             self.lam = np.zeros(0, dtype=np.float64)
             return self
-        cov = np.zeros((dim, dim), dtype=np.float64)
-        for start in range(0, n_ref, self.chunk_size):
-            blk = (
-                np.asarray(xr[start : start + self.chunk_size], dtype=np.float64)
-                - mu[None, :]
-            )
-            cov += blk.T @ blk
-        cov /= max(n_ref - 1, 1)
+        cov = _chunked_cov(xr, mu, chunk_size=self.chunk_size, ddof=1)
         eigvals, eigvecs = np.linalg.eigh(cov)
         var_mid = np.maximum(eigvals[::-1][lo:hi], 0.0)
         self.lam = (1.0 - self.shrink) * var_mid + self.shrink * float(np.mean(var_mid))
@@ -1066,8 +1184,7 @@ def _make_oof_splits(
 def _robust_tension_scores(diff: Floats, sed2: Floats) -> Floats:
     scale = np.maximum(np.std(sed2, axis=0), SCALE_ZERO_TOL)
     resid = np.linalg.norm(diff / scale[None, :], axis=1)
-    med = float(np.median(resid))
-    mad = max(1.4826 * float(np.median(np.abs(resid - med))), SCALE_ZERO_TOL)
+    med, mad = _mad_loc_scale(resid)
     return np.asarray((resid - med) / mad, dtype=np.float64)
 
 
@@ -1164,8 +1281,7 @@ def _calibrate_tension(
     r_std = (diff - res_med) / res_scale
     corr = _residual_corr(r_std)
     norms = _wh_chi2_z(r_std, corr=corr)
-    norm_med = float(np.median(norms))
-    norm_mad = 1.4826 * float(np.median(np.abs(norms - norm_med)))
+    norm_med, norm_mad = _mad_loc_scale(norms)
     return _TensionCalibration(
         model=model,
         cols=cols,
@@ -1176,7 +1292,7 @@ def _calibrate_tension(
         res_scale=res_scale,
         corr=corr,
         norm_med=norm_med,
-        norm_mad=max(norm_mad, SCALE_ZERO_TOL),
+        norm_mad=norm_mad,
     )
 
 
@@ -1426,12 +1542,7 @@ class NuisanceRidgeResidualizer:
         """Fit centred, [q01, q99]-clamped nuisance Ridge and outlier channel cap."""
         u_cent = self._fit_u_cent(u_ref)
         n, p = z_ref.shape
-        z_sum = np.zeros(p, dtype=np.float64)
-        for st in range(0, n, DEFAULT_COV_CHUNK):
-            z_sum += np.sum(
-                np.asarray(z_ref[st : st + DEFAULT_COV_CHUNK], dtype=np.float64), axis=0
-            )
-        z_mean = z_sum / max(n, 1)
+        z_mean = _chunked_mean(z_ref, chunk_size=DEFAULT_COV_CHUNK)
         utz = np.zeros((u_cent.shape[1], p), dtype=np.float64)
         for st in range(0, n, DEFAULT_COV_CHUNK):
             ed = min(n, st + DEFAULT_COV_CHUNK)
@@ -1484,32 +1595,18 @@ class OASMahalanobisModel:
         self.alpha_oas: float = OAS_MIN_ALPHA
 
     def _prep_block(self, blk: npt.NDArray[np.floating[Any]]) -> Floats:
-        arr = np.asarray(blk, dtype=np.float64)
         if not self.unit_norm:
-            return arr
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        return np.asarray(
-            np.where(
-                norms > ENERGY_ZERO_TOL,
-                arr / np.maximum(norms, ENERGY_ZERO_TOL),
-                0.0,
-            ),
-            dtype=np.float64,
-        )
+            return np.asarray(blk, dtype=np.float64)
+        return cast("Floats", _unit_rows(blk, dtype=np.float64))
 
     def fit(self, z_ref: npt.NDArray[np.floating[Any]]) -> OASMahalanobisModel:
         """Estimate chunked covariance and closed-form OAS shrinkage in [1e-3, 1]."""
         n, p = z_ref.shape
-        mu_sum = np.zeros(p, dtype=np.float64)
-        for st in range(0, n, self.chunk_size):
-            mu_sum += np.sum(self._prep_block(z_ref[st : st + self.chunk_size]), axis=0)
-        mu = mu_sum / max(n, 1)
+        mu = _chunked_mean(z_ref, chunk_size=self.chunk_size, prep=self._prep_block)
         self.mu = mu
-        cov = np.zeros((p, p), dtype=np.float64)
-        for st in range(0, n, self.chunk_size):
-            blk = self._prep_block(z_ref[st : st + self.chunk_size]) - mu[None, :]
-            cov += blk.T @ blk
-        cov /= max(n, 1)
+        cov = _chunked_cov(
+            z_ref, mu, chunk_size=self.chunk_size, ddof=0, prep=self._prep_block
+        )
         tr_s = float(np.trace(cov))
         tr_s2 = float(np.sum(cov * cov))
         num = (1.0 - 2.0 / p) * tr_s2 + tr_s * tr_s
@@ -1743,24 +1840,11 @@ def _sidak_two_sided_z(z_max: Floats, k_act: int) -> Floats:
 
 def _collision_clusters(lam_o: Floats) -> list[Ints]:
     """Partition observed bands into connected colliding-wavelength clusters."""
-    k = len(lam_o)
+    if len(lam_o) == 0:
+        return []
     same = np.abs(lam_o[:, None] - lam_o[None, :]) < LOBO_SAME_LAM_UM
-    seen = np.zeros(k, dtype=np.bool_)
-    clusters: list[Ints] = []
-    for j in range(k):
-        if seen[j]:
-            continue
-        stack = [j]
-        comp: list[int] = []
-        seen[j] = True
-        while stack:
-            cur = stack.pop()
-            comp.append(cur)
-            for nb in np.flatnonzero(same[cur] & ~seen).tolist():
-                seen[nb] = True
-                stack.append(nb)
-        clusters.append(np.asarray(sorted(comp), dtype=np.intp))
-    return clusters
+    n_comp, labels = connected_components(same, directed=False)
+    return [np.flatnonzero(labels == c).astype(np.intp) for c in range(n_comp)]
 
 
 class PhotometricLOBOModel:
@@ -1793,23 +1877,62 @@ class PhotometricLOBOModel:
     def _band_robust_stats(
         self, x_raw: Floats, sig_x: Floats, valid: Bools
     ) -> tuple[Floats, Floats, Floats, Bools]:
-        n, b_cnt = x_raw.shape
+        b_cnt = x_raw.shape[1]
         mu = np.zeros(b_cnt, dtype=np.float64)
         scale = np.full(b_cnt, 0.05, dtype=np.float64)
         med_var = np.zeros(b_cnt, dtype=np.float64)
         fit_ok = np.zeros(b_cnt, dtype=np.bool_)
-        min_rows = min(LOBO_MIN_REF_ROWS, max(n // 2, 10))
+        min_rows = min(LOBO_MIN_REF_ROWS, max(len(x_raw) // 2, 10))
         for b in range(b_cnt):
             vb = valid[:, b]
             if int(np.sum(vb)) < min_rows:
                 continue
             vals = x_raw[vb, b]
             m_b = float(np.median(vals))
-            mu[b] = m_b
-            scale[b] = max(1.4826 * float(np.median(np.abs(vals - m_b))), 0.05)
-            med_var[b] = float(np.median(sig_x[vb, b] ** 2))
-            fit_ok[b] = True
+            sc = max(1.4826 * float(np.median(np.abs(vals - m_b))), 0.05)
+            v2 = sig_x[vb, b] ** 2
+            in_c = np.abs(vals - m_b) <= 6.0 * sc
+            mu[b], scale[b], fit_ok[b] = m_b, sc, True
+            med_var[b] = float(
+                np.mean(np.minimum(v2[in_c] if np.any(in_c) else v2, (6.0 * sc) ** 2))
+            )
         return mu, scale, med_var, fit_ok
+
+    @staticmethod
+    def _clip_spd(cov: Floats, f2: float) -> Floats:
+        vals, vecs = np.linalg.eigh(0.5 * (cov + cov.T))
+        spd = (vecs * np.maximum(vals, f2)[None, :]) @ vecs.T
+        return np.asarray(0.5 * (spd + spd.T), dtype=np.float64)
+
+    @staticmethod
+    def _anchor_init_mu(
+        x_obs: Floats, valid: Bools, *, mu_med: Floats, fit_ok: Bools
+    ) -> Floats:
+        mu0, fit_idx = mu_med.copy(), np.flatnonzero(fit_ok)
+        if len(fit_idx) < 2:  # noqa: PLR2004 Need >= 2 bands for OLS anchor init.
+            return mu0
+        cnt = valid.sum(axis=0)
+        anchors = fit_idx[cnt[fit_idx] >= 0.8 * int(np.max(cnt[fit_idx]))]
+        anchors = (
+            anchors[np.argsort(-cnt[anchors])[:6]]
+            if len(anchors) > 6  # noqa: PLR2004 Cap anchor count.
+            else anchors
+        )
+        anchor_all = valid[:, anchors].all(axis=1)
+        if int(np.sum(anchor_all)) < len(anchors) + 2:
+            return mu0
+        mu_a = np.mean(x_obs[anchor_all][:, anchors], axis=0)
+        anchor_set = set(anchors.tolist())
+        for b in fit_idx.tolist():
+            if b in anchor_set:
+                mu0[b] = float(np.mean(x_obs[valid[:, b], b]))
+            elif int(np.sum(sb := valid[:, b] & anchor_all)) >= len(anchors) + 2:
+                xa, xb = x_obs[sb][:, anchors], x_obs[sb, b]
+                da = xa - xa.mean(axis=0)
+                reg = (da.T @ da) / len(xa) + 1e-4 * np.eye(len(anchors))
+                beta = np.linalg.solve(reg, (da.T @ (xb - float(xb.mean()))) / len(xa))
+                mu0[b] = float(xb.mean()) + float(beta @ (mu_a - xa.mean(axis=0)))
+        return mu0
 
     def _project_spd(self, cov: Floats, med_var: Floats) -> Floats:
         cov_s = 0.5 * (cov + cov.T)
@@ -1817,76 +1940,89 @@ class PhotometricLOBOModel:
         diag = np.maximum(np.diag(cov_s) - med_var, f2)
         np.fill_diagonal(cov_s, diag)
         shrunk = (1.0 - self.shrink) * cov_s + self.shrink * np.diag(diag)
-        vals_e, vecs_e = np.linalg.eigh(shrunk)
-        spd = (vecs_e * np.maximum(vals_e, f2)[None, :]) @ vecs_e.T
-        return np.asarray(0.5 * (spd + spd.T), dtype=np.float64)
+        return self._clip_spd(shrunk, f2)
 
-    @staticmethod
+    @classmethod
     def _em_cov_step(
-        centered: Floats,
+        cls,
+        x_obs: Floats,
         pat_rows: list[tuple[Ints, Ints, Ints]],
-        sigma: Floats,
+        state: tuple[Floats, Floats],
         *,
         f2: float,
-    ) -> tuple[Floats, float]:
-        s_acc = np.zeros_like(sigma)
-        for obs, mis, rows in pat_rows:
+        fit_ok: Bools,
+    ) -> tuple[Floats, Floats, float]:
+        mu, sigma = state
+        sum_x, s_acc = np.zeros_like(mu), np.zeros_like(sigma)
+        for obs, miss, rows in pat_rows:
             if len(obs) == 0:
-                s_acc += float(len(rows)) * sigma
+                sum_x += float(len(rows)) * mu
+                s_acc += float(len(rows)) * (sigma + np.outer(mu, mu))
                 continue
-            x_blk = centered[rows].copy()
-            if len(mis) > 0:
-                sig_mo = sigma[np.ix_(mis, obs)]
+            x_blk = np.broadcast_to(mu, (len(rows), len(mu))).copy()
+            x_blk[:, obs] = x_obs[rows][:, obs]
+            if len(miss) > 0:
+                sig_mo = sigma[np.ix_(miss, obs)]
                 b_mat = np.linalg.solve(sigma[np.ix_(obs, obs)], sig_mo.T).T
-                x_blk[:, mis] = x_blk[:, obs] @ b_mat.T
-                s_acc[np.ix_(mis, mis)] += float(len(rows)) * (
-                    sigma[np.ix_(mis, mis)] - b_mat @ sig_mo.T
+                x_blk[:, miss] = mu[miss] + (x_blk[:, obs] - mu[obs]) @ b_mat.T
+                s_acc[np.ix_(miss, miss)] += float(len(rows)) * (
+                    sigma[np.ix_(miss, miss)] - b_mat @ sig_mo.T
                 )
+            sum_x += x_blk.sum(axis=0)
             s_acc += x_blk.T @ x_blk
-        vals_n, vecs_n = np.linalg.eigh(0.5 * (s_acc + s_acc.T) / max(len(centered), 1))
-        nxt = (vecs_n * np.maximum(vals_n, f2)[None, :]) @ vecs_n.T
-        nxt = np.asarray(0.5 * (nxt + nxt.T), dtype=np.float64)
-        return nxt, float(np.max(np.abs(nxt - sigma)))
+        n_tot = max(len(x_obs), 1)
+        mu_n = np.where(fit_ok, sum_x / n_tot, 0.0)
+        nxt = cls._clip_spd(s_acc / n_tot - np.outer(mu_n, mu_n), f2)
+        diff = max(float(np.max(np.abs(nxt - sigma))), float(np.max(np.abs(mu_n - mu))))
+        return mu_n, nxt, diff
 
-    def _init_damped_cov(
-        self, centered: Floats, valid: Bools, med_var: Floats
-    ) -> Floats:
+    def _init_damped_cov(self, centered: Floats, valid: Bools) -> Floats:
         vf = valid.astype(np.float64)
         n_ij = vf.T @ vf
-        # Dampen sparse/disjoint off-diagonals before pattern-batched Gaussian EM.
+        # Dampen sparse/disjoint off-diagonals without pre-subtracting EIV noise.
         damp = np.where(
             np.eye(centered.shape[1], dtype=bool), 1.0, n_ij / (n_ij + 50.0)
         )
         cov0 = ((centered.T @ centered) / np.maximum(n_ij - 1.0, 1.0)) * damp
-        return self._project_spd(cov0, med_var)
+        return self._clip_spd(cov0, self.floor_std**2)
 
     def _fit_spd_cov(
-        self, x_raw: Floats, valid: Bools, stats: tuple[Floats, Floats, Floats]
-    ) -> Floats:
-        mu, scale, med_var = stats
-        centered = np.where(
-            valid,
-            np.clip(x_raw - mu[None, :], -6.0 * scale[None, :], 6.0 * scale[None, :]),
-            0.0,
+        self,
+        x_raw: Floats,
+        valid: Bools,
+        *,
+        stats: tuple[Floats, Floats, Floats],
+        fit_ok: Bools,
+    ) -> tuple[Floats, Floats]:
+        mu_med, scale, med_var = stats
+        f2 = self.floor_std**2
+        if len(x_raw) == 0 or not np.any(fit_ok):
+            return mu_med, np.eye(x_raw.shape[1], dtype=np.float64) * f2
+        # Pre-clip observed values around observed-subset medians before OLS/EM.
+        half = 6.0 * scale[None]
+        x_obs = np.where(
+            valid, np.clip(x_raw, mu_med[None] - half, mu_med[None] + half), 0.0
         )
-        sigma = self._init_damped_cov(centered, valid, med_var)
-        if bool(valid.all()) or len(centered) == 0:
-            return sigma
+        mu = self._anchor_init_mu(x_obs, valid, mu_med=mu_med, fit_ok=fit_ok)
+        sigma = self._init_damped_cov(np.where(valid, x_obs - mu[None], 0.0), valid)
+        if bool(valid[:, fit_ok].all()):
+            return mu, self._project_spd(sigma, med_var)
         pats, inv = np.unique(valid, axis=0, return_inverse=True)
         pat_rows = [
             (
                 np.flatnonzero(pats[p]),
-                np.flatnonzero(~pats[p]),
+                np.flatnonzero(fit_ok & ~pats[p]),
                 np.flatnonzero(inv == p),
             )
             for p in range(len(pats))
         ]
-        f2 = self.floor_std**2
         for _ in range(LOBO_EM_MAX_ITERS):
-            sigma, diff = self._em_cov_step(centered, pat_rows, sigma, f2=f2)
+            mu, sigma, diff = self._em_cov_step(
+                x_obs, pat_rows, (mu, sigma), f2=f2, fit_ok=fit_ok
+            )
             if diff < LOBO_EM_TOL:
                 break
-        return self._project_spd(sigma, med_var)
+        return mu, self._project_spd(sigma, med_var)
 
     def fit(
         self,
@@ -1902,37 +2038,11 @@ class PhotometricLOBOModel:
             np.where(valid, f64, 0.0), np.where(valid, e64, 0.0)
         )
         mu, scale, med_var, fit_ok = self._band_robust_stats(x_raw, sig_x, valid)
-        self._mu = mu
-        self._sigma = self._fit_spd_cov(x_raw, valid, (mu, scale, med_var))
+        self._mu, self._sigma = self._fit_spd_cov(
+            x_raw, valid & fit_ok[None, :], stats=(mu, scale, med_var), fit_ok=fit_ok
+        )
         self._lam_um, self._fit_ok = np.asarray(lam_um, dtype=np.float64), fit_ok
         return self
-
-    def _pattern_weights(self, obs: Ints) -> tuple[Floats, Floats, Bools]:
-        if self._sigma is None or self._lam_um is None:
-            msg = "PhotometricLOBOModel must be fitted before _pattern_weights()."
-            raise RuntimeError(msg)
-        k = len(obs)
-        lam_o = self._lam_um[obs]
-        sig_oo = self._sigma[np.ix_(obs, obs)]
-        same = np.abs(lam_o[:, None] - lam_o[None, :]) < LOBO_SAME_LAM_UM
-        same[np.arange(k), np.arange(k)] = False
-        if not np.any(same):
-            prec = np.linalg.inv(sig_oo)
-            d_p = np.maximum(np.diag(prec), 1e-12)
-            return prec / d_p[:, None], 1.0 / d_p, np.ones(k, dtype=np.bool_)
-        # Block-Schur exclusion preserves exact 0.0 weight on colliding wavelengths.
-        w_mat = np.zeros((k, k), dtype=np.float64)
-        v_cond = np.ones(k, dtype=np.float64)
-        active = np.zeros(k, dtype=np.bool_)
-        for j in range(k):
-            rem = np.flatnonzero((np.arange(k) != j) & ~same[j])
-            if len(rem) < 2:  # noqa: PLR2004 Need >= 2 non-colliding predictors.
-                continue
-            w_r = np.linalg.solve(sig_oo[np.ix_(rem, rem)], sig_oo[rem, j])
-            w_mat[j, j], w_mat[j, rem] = 1.0, -w_r
-            v_cond[j] = max(float(sig_oo[j, j] - sig_oo[j, rem] @ w_r), 1e-6)
-            active[j] = True
-        return w_mat, v_cond, active
 
     @staticmethod
     def _block_schur_zmax(

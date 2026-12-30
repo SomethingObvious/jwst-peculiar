@@ -7,14 +7,23 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import math
+import tarfile
 import threading
+import time
 from typing import TYPE_CHECKING, cast
 import warnings
 
+from astropy.io import fits
 import numpy as np
 import pytest
+import requests
+from safetensors.torch import save_file
 import torch
 
+from jwst_peculiar.config import to_mjy_sr
+from jwst_peculiar.tierb import (
+    autopilot as ap_mod,
+)
 from jwst_peculiar.tierb import (
     backbone as bb_mod,
 )
@@ -363,7 +372,17 @@ def test_f8_f12_f22_binary_spill_fifo_and_lobo_sidak(tmp_path: Path) -> None:
     assert [idx for idx, _ in got] == [0, 2]
     assert list(tmp_path.glob("*.bin")) == []
 
-    # Zero-copy file:// FIFO must never unlink local source shard on early close.
+    # Exact two-sided Mills-Newton Sidak stays finite, positive, monotone past z=7.5.
+    z_grid = np.array([1.0, 4.0, 7.49, 7.51, 12.0, 25.0], dtype=np.float64)
+    z_eq = manifold_mod._sidak_two_sided_z(z_grid, 16)
+    assert np.all(np.isfinite(z_eq))
+    assert np.all(z_eq > 0.0)
+    assert np.all(np.diff(z_eq) > 0.0)
+    assert abs(float(z_eq[3] - z_eq[2])) < 0.05
+
+
+def test_stream_shards_fifo_preserves_local_file_uri(tmp_path: Path) -> None:
+    """Zero-copy file:// FIFO must never unlink local source shard on early close."""
     src = tmp_path / "local.tar"
     src.write_bytes(b"abc")
     stop = threading.Event()
@@ -379,10 +398,448 @@ def test_f8_f12_f22_binary_spill_fifo_and_lobo_sidak(tmp_path: Path) -> None:
     assert yielded == src
     assert src.is_file()
 
-    # Exact two-sided Mills-Newton Sidak stays finite, positive, monotone past z=7.5.
-    z_grid = np.array([1.0, 4.0, 7.49, 7.51, 12.0, 25.0], dtype=np.float64)
-    z_eq = manifold_mod._sidak_two_sided_z(z_grid, 16)
-    assert np.all(np.isfinite(z_eq))
-    assert np.all(z_eq > 0.0)
-    assert np.all(np.diff(z_eq) > 0.0)
-    assert abs(float(z_eq[3] - z_eq[2])) < 0.05
+
+def _mk_r3_archive(
+    rng: np.random.Generator, n: int, *, ra0: float, prefix: str
+) -> e34.ExtractedArchive:
+    bp = np.full((n, len(e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    for c in range(6):
+        bp[:, c, 0] = rng.uniform(5.0, 40.0, size=n).astype(np.float32)
+        bp[:, c, 1] = 1.0
+    return e34.ExtractedArchive(
+        sample_ids=[f"{prefix}_{i}" for i in range(n)],
+        ra_deg=np.linspace(ra0, ra0 + 0.05, n),
+        dec_deg=np.full(n, 2.0),
+        field_names=[prefix] * n,
+        z_cls=rng.normal(size=(n, 16)).astype(np.float32),
+        z_spec=np.zeros((n, 0), dtype=np.float32),
+        u_obs=rng.normal(size=(n, manifold_mod.NUISANCE_DIM)),
+        phot_vec=rng.normal(size=(n, 4)).astype(np.float32),
+        spike=np.zeros(n, dtype=np.float32),
+        band_phot=bp,
+        e3c_scores=np.zeros((n, 5), dtype=np.float32),
+        achrom_morph=rng.normal(size=(n, 6)).astype(np.float32),
+        compact_ratio=np.full(n, 0.5, dtype=np.float32),
+    )
+
+
+def test_r3_f2_asymmetric_hst_sidecar_lobo(tmp_path: Path) -> None:
+    """Asymmetric ref-only and blind-only HST sidecars must not crash LOBO."""
+    rng = np.random.default_rng(41)
+    ref_a = _mk_r3_archive(rng, 48, ra0=10.0, prefix="ref")
+    bl_a = _mk_r3_archive(rng, 24, ra0=50.0, prefix="bl")
+    hst_ref, hst_bl = tmp_path / "hst_ref.npz", tmp_path / "hst_bl.npz"
+    for p, arch in ((hst_ref, ref_a), (hst_bl, bl_a)):
+        n_s = len(arch.sample_ids)
+        np.savez(
+            p,
+            sample_id=np.array(arch.sample_ids),
+            hst_bands=np.array(hst_mod.HST_BANDS),
+            hst_flux=rng.uniform(2.0, 15.0, size=(n_s, 3)).astype(np.float32),
+            hst_err=np.ones((n_s, 3), dtype=np.float32),
+            has_hst=np.ones(n_s, dtype=np.bool_),
+            unit_pix_arcsec=np.float32(hst_mod.JWST_REF_PIX_ARCSEC),
+            noise_inflated=np.array(1, dtype=np.bool_),
+        )
+    r_ref = e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=e34.Engine4V7Options(
+            work_dir=tmp_path / "e4_ref", hst_sidecar_ref=hst_ref
+        ),
+    )
+    r_bl = e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=e34.Engine4V7Options(
+            work_dir=tmp_path / "e4_bl", hst_sidecar_blind=hst_bl
+        ),
+    )
+    assert r_ref["n_blind"] == 24
+    assert r_bl["n_blind"] == 24
+
+
+def test_r3_f2_gpd_exp_floor_and_sed_err_mask() -> None:
+    """Light-tailed GPD clamps to exponential and err<=0 SED masks to NaN."""
+    rng = np.random.default_rng(41)
+    u_vals = np.concatenate([rng.uniform(0.0, 1.0, size=200), [1.5, 5.0, 12.0]])
+    s_u = evt_surprise(u_vals)
+    assert np.all(np.isfinite(s_u))
+    assert float(s_u[-1]) > float(s_u[-2]) > float(s_u[-3])
+
+    lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44], dtype=np.float64)
+    flx = np.full((1, len(lam)), 10.0, dtype=np.float64)
+    err = np.array([[0.0, -1.0, math.nan, 1.0, 1.0, 1.0, 1.0]], dtype=np.float64)
+    bf = spectral_mod.analytical_sed_bayes_factors(
+        flx, err, lam_um=lam, dlam_um=np.full_like(lam, 0.3)
+    )
+    assert all(not np.isinf(v).any() for v in bf.values())
+
+
+def test_r3_f2_manifold_guards() -> None:
+    """Cosine metric requires unit_norm=True and program_ids must match."""
+    rng = np.random.default_rng(42)
+    z_ref = rng.normal(size=(40, 16)).astype(np.float32)
+    z_q = rng.normal(size=(8, 16)).astype(np.float32)
+    meta_r = manifold_mod.ReferenceMetadata(
+        u_obs=rng.normal(size=(40, manifold_mod.NUISANCE_DIM)),
+        ra_deg=np.linspace(10.0, 30.0, 40),
+        dec_deg=np.zeros(40),
+        field_ids=np.arange(40) % 5,
+        program_masks=np.full(40, 1, dtype=np.uint64),
+        program_ids=np.arange(40, dtype=np.int32) % 4,
+    )
+    meta_q = manifold_mod.ReferenceMetadata(
+        u_obs=rng.normal(size=(8, manifold_mod.NUISANCE_DIM)),
+        ra_deg=np.linspace(50.0, 70.0, 8),
+        dec_deg=np.zeros(8),
+        field_ids=np.full(8, 99, dtype=np.intp),
+        program_masks=np.full(8, 2, dtype=np.uint64),
+    )
+    idx_euc = manifold_mod.DeconfoundedReferenceIndex(z_ref, meta_r, unit_norm=False)
+    with pytest.raises(ValueError, match="unit_norm=True"):
+        idx_euc.query_cohort_ood(z_q, meta_q, metric="cosine")
+    with pytest.raises(ValueError, match="program_ids"):
+        idx_euc.query_cohort_ood(z_q, meta_q, metric="euclidean")
+
+
+def test_r3_f16_cohort_cuda_cpu_parity() -> None:
+    """Cohort GPU scoring matches CPU for Euclidean and cosine and restores TF32."""
+    if not torch.cuda.is_available():
+        return
+    rng = np.random.default_rng(42)
+    z_ref = rng.normal(size=(140, 24)).astype(np.float32)
+    z_q = rng.normal(size=(68, 24)).astype(np.float32)
+    meta_r = manifold_mod.ReferenceMetadata(
+        u_obs=rng.normal(size=(140, manifold_mod.NUISANCE_DIM)),
+        ra_deg=np.linspace(10.0, 30.0, 140),
+        dec_deg=np.zeros(140),
+        field_ids=np.arange(140) % 7,
+        program_masks=np.full(140, 1, dtype=np.uint64),
+        program_ids=np.arange(140, dtype=np.int32) % 5,
+    )
+    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    pools = np.tile(np.arange(80, dtype=np.intp), (68, 1))
+    for metric, u_norm in (("euclidean", False), ("cosine", True)):
+        idx = manifold_mod.DeconfoundedReferenceIndex(z_ref, meta_r, unit_norm=u_norm)
+        zq_u = manifold_mod._unit_rows(z_q, dtype=np.float32) if u_norm else z_q
+        cpu_s = np.array([
+            idx._score_one_cohort_row(pools[i], zq_u[i], take=15, metric=metric)
+            for i in range(len(pools))
+        ])
+        assert np.allclose(
+            cpu_s,
+            idx._score_pools_gpu(pools, zq_u, take=15, metric=metric),
+            atol=2e-3,
+            equal_nan=True,
+        )
+    assert bool(torch.backends.cuda.matmul.allow_tf32) == prev_tf32
+
+
+def test_r3_c6_phot_chi2_knn_cuda_cpu_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_phot_chi2_knn_raw GPU matches CPU across the n=63/64 threshold."""
+    if not torch.cuda.is_available():
+        return
+    rng = np.random.default_rng(42)
+    rf = rng.uniform(5.0, 40.0, size=(80, 6))
+    rn = np.linalg.norm(rf, axis=1, keepdims=True)
+    bank = (rf / rn, np.full_like(rf, 1.5) / rn)
+    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    for n_rows in (63, 64):
+        qf = rng.uniform(5.0, 40.0, size=(n_rows, 6))
+        qe = np.full_like(qf, 1.5)
+        got = e34._phot_chi2_knn_raw((qf, qe), bank, k=10)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_available", lambda: False)
+            want = e34._phot_chi2_knn_raw((qf, qe), bank, k=10)
+        assert np.allclose(got, want, atol=1e-4, rtol=1e-4)
+    assert bool(torch.backends.cuda.matmul.allow_tf32) == prev_tf32
+
+
+def test_r3_f5_paired_head_promoted_cols(tmp_path: Path) -> None:
+    """PairedHeadConfig validation, max-width selection, and promoted_cols work."""
+    with pytest.raises(ValueError, match="Invalid PairedHeadConfig"):
+        ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=15, num_heads=4)
+    h4 = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=8, hidden_dim=8, num_heads=2, num_outputs=4)
+    )
+    h1 = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=8, hidden_dim=8, num_heads=2, num_outputs=1)
+    )
+    p4 = ph_mod.save_paired_head(
+        h4,
+        tmp_path / "h4.safetensors",
+        backbone_sha256="sha_a",
+        preset="tiny",
+        promoted_cols=(True, False, True, False),
+    )
+    p1 = ph_mod.save_paired_head(
+        h1, tmp_path / "h1.safetensors", backbone_sha256="sha_a", preset="tiny"
+    )
+    assert ph_mod.read_paired_head_promoted_cols(p4) == (True, False, True, False)
+    assert lw_mod._matching_paired_head_paths(
+        {"paired_heads": [str(p1), str(p4)]}, bb_sha="sha_a"
+    )[0] == [p4]
+
+    rng = np.random.default_rng(43)
+    r_arr = np.column_stack([
+        rng.normal(0.0, 1.0, 40),
+        rng.normal(0.0, 1.0, 40),
+        np.ones(40),
+        rng.normal(0.0, 1.0, 40),
+    ]).astype(np.float32)
+    empty = e34._empty_archive(4)
+    pz = lw_mod._standardize_paired_logit(
+        replace(empty, paired_logit=r_arr),
+        replace(empty, paired_logit=np.array([[5.0, 5.0, 1.0, 5.0]], dtype=np.float32)),
+        promoted_cols=(True, False, True, True),
+    )
+    assert pz is not None
+    assert float(pz[0, 0]) > 3.0
+    assert np.isnan(pz[0, 1])
+    assert np.isnan(pz[0, 2])
+
+
+def test_r3_f5_q5_compactness_and_bf16_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q5 rejects extended galaxies and _load_unets respects BF16 hardware guard."""
+    ok_q5 = lw_mod._q5_compact_ok(
+        {
+            "compact_ratio": np.array([0.85, 0.10, math.nan], dtype=np.float32),
+            "field": np.array(["f0", "f0", "f0"]),
+        },
+        np.array([10.0, 10.0, 10.0], dtype=np.float64),
+    )
+    assert ok_q5.tolist() == [True, False, True]
+
+    net = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["tiny"])
+    ck = tmp_path / "u.safetensors"
+    save_file(net.state_dict(), str(ck))
+
+    def _no_bf16(**_kw: object) -> bool:
+        return False
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", _no_bf16)
+    loaded = lw_mod._load_unets([str(ck)], torch.device("cpu"), preset="tiny")
+    assert loaded[0].stem.weight.dtype == torch.float32
+
+
+def test_r3_f6_lobo_mar_joint_em_and_outliers() -> None:
+    """MAR Joint-EM LOBO resists narrow-deep missingness and saturated stars."""
+    rng = np.random.default_rng(44)
+    lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44, 7.70])
+    base = np.exp(rng.normal(2.0, 0.4, size=(180, 1))) * np.linspace(1.0, 2.5, 8)
+    flx = base + rng.normal(0.0, 0.2, size=base.shape)
+    err = np.full_like(flx, 0.2)
+    flx[45:, 6:] = np.nan
+    err[45:, 6:] = np.nan
+    flx[:8] *= 50.0
+    lobo = manifold_mod.PhotometricLOBOModel().fit(flx, err, lam_um=lam)
+    assert lobo._mu is not None
+    assert lobo._sigma is not None
+    assert np.all(np.isfinite(lobo._mu))
+    assert np.all(np.isfinite(lobo._sigma))
+    assert float(np.min(np.linalg.eigvalsh(lobo._sigma))) > 0.0
+
+    q_clean = np.exp(rng.normal(2.0, 0.3, size=(30, 1))) * np.linspace(1.0, 2.5, 8)
+    q_err = np.full_like(q_clean, 0.2)
+    q_out = q_clean[:1].copy()
+    q_out[0, 3] *= 10.0
+    assert (
+        float(lobo.score(q_out, q_err[:1])[0])
+        > float(np.nanmax(lobo.score(q_clean, q_err))) + 3.0
+    )
+
+
+def test_r3_f7_download_band_pair_and_f10_hf_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_download_band_pair handles _rms/_i2d; hf_retry retries transient blips."""
+    calls: list[tuple[str, str]] = []
+
+    def _fake_dl(url: str, dst: Path, **_kw: object) -> Path:
+        calls.append((url, dst.name))
+        dst.write_bytes(b"ok")
+        return dst
+
+    monkeypatch.setattr(harvest_mod, "download_file", _fake_dl)
+    with harvest_mod._download_band_pair(
+        "https://example.org/tile_f444w_i2d.fits?sig=1",
+        "https://example.org/tile_f444w_i2d.fits?sig=1",
+        tmp_path,
+        prefix="f444w",
+    ) as (sci_p, wht_p):
+        assert sci_p == wht_p
+        assert len(calls) == 1
+    with harvest_mod._download_band_pair(
+        "https://example.org/canucs_f090w_sci.fits.gz?x=1",
+        "https://example.org/canucs_f090w_rms.fits.gz?x=1",
+        tmp_path,
+        prefix="f090w",
+    ) as (sci_p, wht_p):
+        assert sci_p.name.endswith("_sci.fits.gz")
+        assert wht_p.name.endswith("_rms.fits.gz")
+
+    resp_503, resp_404 = requests.Response(), requests.Response()
+    resp_503.status_code, resp_404.status_code = 503, 404
+    assert cloud_mod.is_transient_hf_error(TimeoutError("t")) is True
+    assert cloud_mod.is_transient_hf_error(requests.HTTPError(response=resp_503))
+    assert not cloud_mod.is_transient_hf_error(requests.HTTPError(response=resp_404))
+    assert cloud_mod.is_transient_hf_error(ValueError("bad")) is False
+
+    def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(time, "sleep", _no_sleep)
+    tries = {"n": 0}
+
+    def _flaky() -> int:
+        tries["n"] += 1
+        if tries["n"] < 3:
+            err_msg = "transient"
+            raise TimeoutError(err_msg)
+        return 7
+
+    assert cloud_mod.hf_retry(_flaky, label="t", max_attempts=4) == 7
+    assert tries["n"] == 3
+
+
+def test_r3_c5_c7_c8_c26_c27_guards(tmp_path: Path) -> None:
+    """Verify zero-area WCS, HST sidecar, ensemble NaN, e3c_cols, and cache guards."""
+    hdr = fits.Header({
+        "NAXIS": 2,
+        "NAXIS1": 16,
+        "NAXIS2": 16,
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": 8.0,
+        "CRPIX2": 8.0,
+        "CRVAL1": 150.0,
+        "CRVAL2": 2.0,
+        "CDELT1": 0.0,
+        "CDELT2": 0.0,
+        "BUNIT": "Jy",
+    })
+    assert to_mjy_sr(hdr) is None
+
+    for name, sids, upix, pat in (
+        ("dup.npz", ["s0", "s0"], 0.04, "duplicate"),
+        ("bad_pix.npz", ["s0"], 0.0, "unit_pix_arcsec"),
+    ):
+        p = tmp_path / name
+        n_s = len(sids)
+        np.savez(
+            p,
+            sample_id=np.array(sids),
+            hst_bands=np.array(hst_mod.HST_BANDS),
+            hst_flux=np.ones((n_s, 3), dtype=np.float32),
+            hst_err=np.ones((n_s, 3), dtype=np.float32),
+            has_hst=np.ones(n_s, dtype=np.bool_),
+            unit_pix_arcsec=np.float32(upix),
+        )
+        with pytest.raises(ValueError, match=pat):
+            hst_mod.load_hst_sidecar(p, ["s0"])
+
+    comps = np.random.default_rng(45).normal(size=(2, 7, 30))
+    comps[0, 1, 0] = math.nan
+    comb, ood, z_out = lw_mod.ensemble(
+        comps,
+        np.zeros((2, 30)),
+        np.zeros(30),
+        fids=np.zeros(30, dtype=np.intp),
+        strata=np.zeros(30, dtype=np.intp),
+        v7=True,
+    )
+    assert np.all(np.isfinite(comb))
+    assert np.all(np.isfinite(ood))
+    assert np.isnan(z_out[0, 1, 0])
+    with pytest.raises(ValueError, match="finite with positive scales"):
+        me_mod.estimate_fixed_aperture_dimming_mag(10.0, 2.0, aper_arcsec=0.0)
+
+    bad_u = tmp_path / "bad_u"
+    bad_u.mkdir()
+    np.savez(
+        bad_u / "00000.npz",
+        ids=np.array(["s0"]),
+        e3c_scores=np.zeros((1, 5), dtype=np.float32),
+        u_unet_mi=np.zeros(1, dtype=np.float32),
+        e3c_cols=np.array(["a", "b", "c", "d", "e"]),
+    )
+    with pytest.raises(ValueError, match="e3c_cols"):
+        lw_mod._load_unet_named_shards(bad_u, 1)
+
+    assert res_mod._cached_box_area(32, 32, 9).flags.writeable is False
+    with pytest.raises(ValueError, match="raw="):
+        res_mod.prepare_unet_inputs(
+            (torch.zeros(1, 4, 64, 64), torch.zeros(1, 6)),
+            torch.zeros(1, 64, 64, dtype=torch.bool),
+            res_mod.RESIDUAL_PRESETS["het_35m_v7"],
+        )
+
+
+def test_r3_f17_token_compaction_parity() -> None:
+    """Pass-1 token compaction matches uncompacted full-sequence eval forward."""
+    cfg = bb_mod.BACKBONE_PRESETS["tiny_v7_p8"]
+    bb = bb_mod.JWSTFoundationBackbone(cfg).eval()
+    packed = bb_mod.PackedBandInputs(
+        flux_ref=torch.randn(2, 64, 64),
+        wht_cal=torch.ones(2, 64, 64),
+        m_opt=torch.zeros(2, 6),
+        batch_idx=torch.tensor([0, 1], dtype=torch.long),
+        stream_id=torch.tensor([0, 0], dtype=torch.long),
+        band_slot=torch.tensor([0, 0], dtype=torch.long),
+        batch_size=2,
+    )
+    tok_c, ro_c, pv_c = bb.forward_tokens(packed, return_readouts=True)
+    with torch.no_grad():
+        tokens, pv_raw = bb.stem(packed)
+        rope = bb_mod._cached_axial_rope(
+            bb._rope_cache, cfg, device=tokens.device, head_dim=bb.head_dim
+        )
+        h_ref = tokens
+        ro_ref: dict[int, torch.Tensor] = {}
+        for idx, blk in enumerate(bb.blocks, start=1):
+            h_ref = blk(h_ref, rope, attn_mask=pv_raw[:, None, None, :])
+            if idx in cfg.readout_layers:
+                ro_ref[idx] = h_ref
+        tok_ref = bb.norm(h_ref) * pv_raw.to(dtype=h_ref.dtype).unsqueeze(-1)
+    assert torch.equal(pv_c, pv_raw)
+    assert torch.allclose(tok_c, tok_ref, atol=1e-5)
+    for layer_i, r_ref in ro_ref.items():
+        assert torch.allclose(ro_c[layer_i][pv_raw], r_ref[pv_raw], atol=1e-5)
+
+
+def test_r3_p16_f23_and_view_run_val_shards(tmp_path: Path) -> None:
+    """One-sided affine leverage, bounded autopilot tail, and val manifest shards."""
+    rng = np.random.default_rng(46)
+    xy_edge = np.column_stack([
+        rng.uniform(10.0, 40.0, size=20),
+        rng.uniform(-10.0, 10.0, size=20),
+    ])
+    tie_edge = me_mod.tie_local_anchors(
+        rng.normal(0.0, 2.0, size=(20, 2)), xy_edge, affine=True, min_anchors=8
+    )
+    assert tie_edge.intercept_leverage > 4.0 / max(tie_edge.n_used, 1)
+
+    rc, tail, _ = ap_mod._run_job_subprocess(
+        ["-c", "print('\\n'.join(str(i) for i in range(50)))"],
+        cwd=tmp_path,
+        on_heartbeat=lambda _t: None,
+    )
+    assert rc == 0
+    assert tail.strip().endswith("49")
+
+    tar_p = tmp_path / "val_shard.tar"
+    val_npz = tmp_path / "val_0.npz"
+    np.savez(val_npz, dummy=np.array([1]))
+    with tarfile.open(tar_p, "w") as tf:
+        tf.add(val_npz, arcname="val_0.npz")
+    man_p = tmp_path / "man.json"
+    man_p.write_text(
+        json.dumps({"train": [], "val": [tar_p.as_uri()]}), encoding="utf-8"
+    )
+    chrom = vr_mod.export_queue_viewer_bundle(
+        man_p, tmp_path / "missing_s0.npz", keep_sids={"val_0"}, out_dir=tmp_path / "b"
+    )
+    assert "val_0" in chrom

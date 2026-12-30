@@ -19,7 +19,8 @@ from scipy.ndimage import shift as ndi_shift
 from scipy.signal import fftconvolve
 from sklearn.metrics import roc_auc_score
 
-from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
+from jwst_peculiar.config import MIRI_MIN_UM
+from jwst_peculiar.tierb.harmonize import BAND_REGISTRY, radius_grid
 from jwst_peculiar.tierb.harvest import STREAM_LW_PIX, STREAM_WIDE_PIX
 
 if TYPE_CHECKING:
@@ -52,7 +53,6 @@ EELG_LO_UM = 2.4
 EELG_HI_UM = 4.5
 POP3_LO_UM = 1.3
 POP3_HI_UM = 2.3
-MIRI_MIN_UM = 5.0
 SKY_RHO_DEFAULT = 0.48
 SKY_RHO_LO = 0.25
 SKY_RHO_HI = 0.70
@@ -136,7 +136,9 @@ def _jwst_pupil_mask() -> Floats:
         along = xx * math.cos(ang) + yy * math.sin(ang)
         perp = np.abs(-xx * math.sin(ang) + yy * math.cos(ang))
         pupil &= ~((along > 0.0) & (perp <= STRUT_HALF_WIDTH_M))
-    return pupil.astype(np.float64)
+    out = pupil.astype(np.float64)
+    out.setflags(write=False)
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -189,7 +191,11 @@ def psf_fwhm_arcsec(kernel: Floats, *, pix_arcsec: float = CORE_REF_PIX) -> floa
 
 def area_scale_for_pixel(pix_arcsec: float) -> float:
     """Return surface-brightness pixel-area scaling `(0.03 / pix)^2`."""
-    return float((CORE_REF_PIX / max(float(pix_arcsec), 1e-4)) ** 2)
+    pix = float(pix_arcsec)
+    if not (math.isfinite(pix) and pix > 0.0):
+        msg = f"pix_arcsec must be finite and positive, got {pix_arcsec!r}."
+        raise ValueError(msg)
+    return float((CORE_REF_PIX / pix) ** 2)
 
 
 def clean_isolated_core(flux: Floats, wht: Floats) -> bool:
@@ -197,8 +203,11 @@ def clean_isolated_core(flux: Floats, wht: Floats) -> bool:
     if flux.ndim != 3 or flux.shape[0] == 0:  # noqa: PLR2004 (K, H, W) tensor.
         return False
     n = flux.shape[-1]
-    gy, gx = np.mgrid[:n, :n] - (n - 1) / 2.0
-    rad = np.hypot(gx, gy)
+    if flux.shape[-2] != n:
+        gy, gx = np.mgrid[: flux.shape[-2], :n] - (n - 1) / 2.0
+        rad = np.hypot(gx, gy)
+    else:
+        rad = radius_grid(n)
     valid = (wht > 0.0) & np.isfinite(flux)
     if float(np.mean(valid)) < CLEAN_CORE_MIN_VALID_FRAC:
         return False
@@ -232,19 +241,39 @@ def _sed_lrd(lam_um: Floats, rng: np.random.Generator) -> Floats:
     )
 
 
-def _sed_eelg(lam_um: Floats, rng: np.random.Generator) -> Floats:
-    boost = 1.0 + float(rng.uniform(500.0, 2500.0)) / 400.0
+def _sed_line_boost(
+    lam_um: Floats,
+    rng: np.random.Generator,
+    *,
+    band_range: tuple[float, float],
+    ew_range: tuple[float, float],
+    scale_cont: tuple[float, float],
+) -> Floats:
+    ew_scale, cont = scale_cont
+    boost = 1.0 + float(rng.uniform(ew_range[0], ew_range[1])) / ew_scale
     return np.asarray(
-        np.where((lam_um > EELG_LO_UM) & (lam_um < EELG_HI_UM), boost, 0.5),
+        np.where((lam_um > band_range[0]) & (lam_um < band_range[1]), boost, cont),
         dtype=np.float64,
     )
 
 
+def _sed_eelg(lam_um: Floats, rng: np.random.Generator) -> Floats:
+    return _sed_line_boost(
+        lam_um,
+        rng,
+        band_range=(EELG_LO_UM, EELG_HI_UM),
+        ew_range=(500.0, 2500.0),
+        scale_cont=(400.0, 0.5),
+    )
+
+
 def _sed_pop3(lam_um: Floats, rng: np.random.Generator) -> Floats:
-    boost = 1.0 + float(rng.uniform(20.0, 180.0)) / 80.0
-    return np.asarray(
-        np.where((lam_um > POP3_LO_UM) & (lam_um < POP3_HI_UM), boost, 0.6),
-        dtype=np.float64,
+    return _sed_line_boost(
+        lam_um,
+        rng,
+        band_range=(POP3_LO_UM, POP3_HI_UM),
+        ew_range=(20.0, 180.0),
+        scale_cont=(80.0, 0.6),
     )
 
 
@@ -341,9 +370,9 @@ def _tpl_sersic_null(
         float(rng.uniform(0.50, 1.0)), float(rng.uniform(0.0, math.pi))
     )
     r_e = float(rng.uniform(2.5, 8.0)) * (CORE_REF_PIX / max(pix_arcsec, 1e-4))
-    n_ser = float(rng.uniform(0.8, 3.0))
-    b_n = 1.9992 * n_ser - 0.3271
-    prof = np.exp(-b_n * (np.maximum(r_ell / max(r_e, 0.5), 1e-4) ** (1.0 / n_ser)))
+    n_set = float(rng.uniform(0.8, 3.0))
+    b_n = 1.9992 * n_set - 0.3271
+    prof = np.exp(-b_n * (np.maximum(r_ell / max(r_e, 0.5), 1e-4) ** (1.0 / n_set)))
     return _convolve_psf(prof, lam_um, pix_arcsec=pix_arcsec)
 
 
@@ -411,8 +440,17 @@ def _resolve_sed(
 
 
 def _outer_sky_rho1(plane: Float32s, ok: npt.NDArray[np.bool_]) -> float:
-    gy, gx = np.mgrid[: plane.shape[0], : plane.shape[1]] - (plane.shape[0] - 1) / 2.0
-    sky = ok & (np.hypot(gx, gy) > SKY_ANNULUS_MIN_PX)
+    rad = (
+        radius_grid(plane.shape[0])
+        if plane.shape[0] == plane.shape[1]
+        else np.hypot(
+            *(
+                c - (plane.shape[0] - 1) / 2.0
+                for c in np.mgrid[: plane.shape[0], : plane.shape[1]]
+            )
+        )
+    )
+    sky = ok & (rad > SKY_ANNULUS_MIN_PX)
     if int(np.sum(sky)) < SKY_MIN_PIX:
         return SKY_RHO_DEFAULT
     vals = np.asarray(plane[sky], dtype=np.float64)
@@ -462,6 +500,17 @@ def _correlated_sky_plane(
     return np.where(ok, noise * (sig_px / sd_filt), 0.0).astype(np.float32)
 
 
+def _sky_noise_plane(
+    plane: Float32s,
+    ok: npt.NDArray[np.bool_],
+    wht_b: Float32s,
+    *,
+    gen: np.random.Generator,
+) -> tuple[Float32s, float]:
+    sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+    return _correlated_sky_plane(plane, ok, sig_px=sig_px, gen=gen), sig_px
+
+
 def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     plane: Float32s,
     ok: npt.NDArray[np.bool_],
@@ -473,8 +522,11 @@ def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     add_shot_noise: bool,
     gen: np.random.Generator,
 ) -> Float32s:
-    sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
-    out = _correlated_sky_plane(plane, ok, sig_px=sig_px, gen=gen) if use_sky else plane
+    if use_sky:
+        out, sig_px = _sky_noise_plane(plane, ok, wht_b, gen=gen)
+    else:
+        sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+        out = plane
     added = (scale_snr * sig_px / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))) * tpl
     if add_shot_noise:
         # Scale Poisson variance with local depth (sig_px) rather than fixed gain.
@@ -495,10 +547,7 @@ def _inject_artefact_edge(
         for b_i in range(len(out_f)):
             ok = out_w[b_i] > 0.0
             if np.any(ok):
-                sig_px = 1.0 / math.sqrt(max(float(np.median(out_w[b_i][ok])), 1e-12))
-                out_f[b_i] = _correlated_sky_plane(
-                    out_f[b_i], ok, sig_px=sig_px, gen=gen
-                )
+                out_f[b_i], _ = _sky_noise_plane(out_f[b_i], ok, out_w[b_i], gen=gen)
     out_w[:, :, :16] = 0.0
     out_f[:, :, :16] = 0.0
     return out_f, out_w
@@ -566,13 +615,20 @@ def split_dev_final_hosts(sample_ids: Sequence[str]) -> tuple[list[int], list[in
     return dev_idx, fin_idx
 
 
+def _sanitize_gate_scores(
+    pos_scores: Floats, clean_bg_scores: Floats
+) -> tuple[Floats, Floats, npt.NDArray[np.bool_]]:
+    bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
+    # Keep -inf quarantined positives in the denominator to match field_bootstrap_ci.
+    keep = ~np.isnan(pos_scores)
+    return pos_scores[keep], bg, keep
+
+
 def clean_bg_recall_at_fpr(
     pos_scores: Floats, clean_bg_scores: Floats, *, fpr: float = 0.01
 ) -> float:
     """Return recall at `fpr` calibrated strictly on clean background rows alone."""
-    bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
-    # Keep -inf quarantined positives in the denominator to match field_bootstrap_ci.
-    pos = pos_scores[~np.isnan(pos_scores)]
+    pos, bg, _ = _sanitize_gate_scores(pos_scores, clean_bg_scores)
     if len(bg) == 0 or len(pos) == 0:
         return 0.0
     thr = float(np.quantile(bg, 1.0 - fpr))
@@ -589,12 +645,10 @@ def field_bootstrap_ci(  # noqa: PLR0913 Explicit scores, groups, and bootstrap 
     seed: int = 42,
 ) -> tuple[float, float, float]:
     """Compute field-grouped cluster bootstrap (point, 2.5%, 97.5%) Recall@FPR."""
-    bg = clean_bg_scores[np.isfinite(clean_bg_scores)]
-    keep = ~np.isnan(pos_scores)
-    if len(bg) == 0 or not bool(np.any(keep)):
+    pos_k, bg, keep = _sanitize_gate_scores(pos_scores, clean_bg_scores)
+    if len(bg) == 0 or len(pos_k) == 0:
         return 0.0, 0.0, 0.0
     thr = float(np.quantile(bg, 1.0 - fpr))
-    pos_k = pos_scores[keep]
     point = float(np.mean(pos_k >= thr))
     f_arr = np.asarray(pos_fields)[keep]
     by_f = [np.flatnonzero(f_arr == u) for u in sorted(set(f_arr.tolist()))]
@@ -624,15 +678,14 @@ def evaluate_class_gate(  # noqa: PLR0913 Explicit evaluation arrays and class m
     rec, lo, hi = field_bootstrap_ci(
         eff_pos, pos_fields, clean_bg_scores, fpr=fpr, n_boot=n_boot
     )
-    bg_fin = clean_bg_scores[np.isfinite(clean_bg_scores)]
-    pos_keep = eff_pos[~np.isnan(eff_pos)]
+    pos_keep, bg_fin, _ = _sanitize_gate_scores(eff_pos, clean_bg_scores)
     if len(pos_keep) > 0 and len(bg_fin) > 0:
         y_true = np.concatenate([
             np.ones(len(pos_keep), dtype=np.int8),
             np.zeros(len(bg_fin), dtype=np.int8),
         ])
         y_score = np.concatenate([
-            np.nan_to_num(pos_keep, nan=-1e9, neginf=-1e9),
+            np.nan_to_num(pos_keep, nan=-1e9, neginf=-1e9, posinf=1e9),
             bg_fin,
         ])
         auroc = float(

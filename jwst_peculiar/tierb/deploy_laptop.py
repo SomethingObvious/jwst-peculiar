@@ -18,6 +18,7 @@ from jwst_peculiar.config import written
 from jwst_peculiar.tierb.cloud import (
     configure_cuda_runtime as configure_cuda_runtime,  # noqa: PLC0414 Re-exported API.
 )
+from jwst_peculiar.tierb.cloud import file_sha256
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
 WDDM_VRAM_FRACTION = 0.88
@@ -102,6 +103,15 @@ def pending_chunks(
     return out
 
 
+def _alloc_conf_env_var() -> str:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    try:
+        ver = (int(parts[0]), int(parts[1]))
+    except (IndexError, ValueError):
+        return "PYTORCH_ALLOC_CONF"
+    return "PYTORCH_ALLOC_CONF" if ver >= (2, 9) else "PYTORCH_CUDA_ALLOC_CONF"
+
+
 def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     """Execute one deployment pass in an isolated child process to reset WDDM VRAM."""
     env = os.environ.copy()
@@ -110,7 +120,7 @@ def run_isolated_pass(module_entry: str, args: list[str]) -> int:
         if sys.platform.startswith("linux")
         else DEFAULT_ALLOC_CONF
     )
-    env.setdefault("PYTORCH_ALLOC_CONF", alloc_conf)
+    env.setdefault(_alloc_conf_env_var(), alloc_conf)
     cmd = [sys.executable, "-m", module_entry, *args]
     res = subprocess.run(cmd, env=env, check=False)  # noqa: S603 Command runs the local interpreter.
     return int(res.returncode)
@@ -143,8 +153,7 @@ def _run_key_payload(cfg: LaptopDeployConfig) -> str:
         ]
         paths += [spec[k] for k in _V2_FILE_KEYS if spec.get(k)]
         for p in paths:
-            with Path(p).open("rb") as fh:
-                digest.update(hashlib.file_digest(fh, "sha256").digest())
+            digest.update(bytes.fromhex(file_sha256(Path(p))))
         key.append(digest.hexdigest()[:16])
     return json.dumps(key)
 

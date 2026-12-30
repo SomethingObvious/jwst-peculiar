@@ -314,6 +314,12 @@ def _archives(
 
 
 @torch.inference_mode()
+def _wddm_yield(dev: torch.device) -> None:
+    """Break Windows WDDM U-Net bursts under the 2 s TDR watchdog limit."""
+    if sys.platform == "win32" and dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+
+
 def _unet_moments(
     nets: list[HeteroscedasticResidualUNet],
     masks: tuple[torch.Tensor, torch.Tensor],
@@ -363,6 +369,7 @@ def _unet_moments(
                     )
                 mu[m] = torch.where(score, a.float(), mu[m])
                 lv[m] = torch.where(score, s.float(), lv[m])
+                _wddm_yield(x4.device)
         return mu, lv
     for m, net in enumerate(nets):
         is_cbpa = net.cfg.mode == "xband_cbpa"
@@ -383,6 +390,7 @@ def _unet_moments(
                 )
             mu[m] = torch.where(score, a.float(), mu[m])
             lv[m] = torch.where(score, s.float(), lv[m])
+            _wddm_yield(x4.device)
     return mu, lv
 
 
@@ -707,8 +715,9 @@ def _score_unet_chunks(  # noqa: PLR0913 Explicit U-Net chunk scoring state.
 ) -> tuple[Float32s, Float32s]:
     dim = E3C_NUM_COLS if rt.e3c_v7 else 4
     pending: list[Future[tuple[list[list[float]], list[float]]] | tuple[int, int]] = []
+    max_b = MAX_INFER_BANDS // 2 if sys.platform == "win32" else MAX_INFER_BANDS
     try:
-        for cut in _band_budget_chunks(samples, e3c_v7=rt.e3c_v7):
+        for cut in _band_budget_chunks(samples, max_bands=max_b, e3c_v7=rt.e3c_v7):
             sub_s = samples[cut]
             sub_bp = None if band_phots is None else band_phots[cut]
             parts = _unet_chunk_gpu(

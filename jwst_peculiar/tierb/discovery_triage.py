@@ -127,6 +127,18 @@ def _match_one_catalog(
     return seps, np.asarray(idx, dtype=np.intp)
 
 
+def _isolation_ref_xyz(q_xyz: Floats, all_sky: tuple[Floats, Floats] | None) -> Floats:
+    if all_sky is None or len(all_sky[0]) == 0:
+        return q_xyz
+    a_ra = np.asarray(all_sky[0], dtype=np.float64)
+    a_dec = np.asarray(all_sky[1], dtype=np.float64)
+    if len(a_ra) != len(a_dec):
+        msg = "all_sky RA and Dec arrays must share length."
+        raise ValueError(msg)
+    fin = np.isfinite(a_ra) & np.isfinite(a_dec)
+    return sky_xyz(a_ra[fin], a_dec[fin]) if bool(np.any(fin)) else q_xyz
+
+
 def _candidate_sky_and_isolation(
     ra_deg: Floats,
     dec_deg: Floats,
@@ -143,22 +155,18 @@ def _candidate_sky_and_isolation(
         msg = "Candidate ra_deg and dec_deg must be finite."
         raise ValueError(msg)
     q_xyz = sky_xyz(ra_arr, dec_arr)
+    ref_xyz = _isolation_ref_xyz(q_xyz, all_sky)
     iso_chord = chord_from_arcsec(ISOLATION_RADIUS_ARCSEC)
-    if all_sky is not None and len(all_sky[0]) > 0:
-        a_ra = np.asarray(all_sky[0], dtype=np.float64)
-        a_dec = np.asarray(all_sky[1], dtype=np.float64)
-        if len(a_ra) != len(a_dec):
-            msg = "all_sky RA and Dec arrays must share length."
-            raise ValueError(msg)
-        fin = np.isfinite(a_ra) & np.isfinite(a_dec)
-        ref_xyz = sky_xyz(a_ra[fin], a_dec[fin]) if bool(np.any(fin)) else q_xyz
-    else:
-        ref_xyz = q_xyz
-    counts = np.asarray(
-        cKDTree(ref_xyz).query_ball_point(q_xyz, r=iso_chord, return_length=True),
-        dtype=np.intp,
-    )
-    return q_xyz, [bool(c <= 1) for c in counts.tolist()]
+    self_chord = chord_from_arcsec(0.01)
+    tree = cKDTree(ref_xyz)
+    isolated = [
+        not any(
+            float(np.linalg.norm(ref_xyz[j] - pt)) > self_chord
+            for j in tree.query_ball_point(pt, r=iso_chord)
+        )
+        for pt in q_xyz
+    ]
+    return q_xyz, isolated
 
 
 def triage_candidates(  # noqa: PLR0913 Explicit catalogue, epoch, and full-sky inputs.

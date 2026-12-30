@@ -2030,8 +2030,14 @@ def _validate_phys_null_ref_shards(spec: dict[str, Any]) -> None:
 def _validate_holdout_disjoint(spec: dict[str, Any]) -> None:
     raw_holdout = spec.get("holdout_null_ref")
     if not raw_holdout:
+        if _is_v7_spec(spec):
+            sys.stderr.write(
+                "[tierb.laptop_worker] WARNING: holdout_null_ref omitted on v7 spec; "
+                "falling back to ref.\n"
+            )
         return
-    hold_urls = json.loads(Path(raw_holdout).read_bytes()).get("train", [])
+    hold_path = Path(raw_holdout)
+    hold_urls = json.loads(hold_path.read_bytes()).get("train", [])
     ref_urls = json.loads(Path(spec["ref"]).read_bytes()).get("train", [])
     overlap = sorted(
         {url_basename(str(u)) for u in hold_urls}
@@ -2043,6 +2049,15 @@ def _validate_holdout_disjoint(spec: dict[str, Any]) -> None:
             f"(e.g. {overlap[0]})."
         )
         raise ValueError(msg)
+    hold_sha = file_sha256(hold_path)
+    for bb_raw in spec.get("backbones", []):
+        train_sha = _backbone_train_manifest_sha256(Path(bb_raw))
+        if train_sha and train_sha == hold_sha:
+            msg = (
+                f"holdout_null_ref matches training manifest SHA {hold_sha[:12]} "
+                f"of backbone {Path(bb_raw).name}."
+            )
+            raise ValueError(msg)
 
 
 def _validate_paired_and_aux(

@@ -1973,7 +1973,9 @@ class PhysicalArtifactVeto:
             )
             raise ValueError(msg)
         self.fit(x_phys[keep], y_keep, pi_tail=pi_tail)
-        self.lso_radius_arcsec = float(radius_arcsec)
+        self.lso_radius_arcsec = (
+            float(radius_arcsec) if len(survey_sky[0]) > 0 else None
+        )
         return self, excluded
 
     def predict_proba(self, x_phys: npt.NDArray[np.floating[Any]]) -> Floats:

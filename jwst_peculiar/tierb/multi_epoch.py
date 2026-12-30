@@ -33,8 +33,6 @@ MAX_STATIONARY_DRIFT_AS_HR = 0.05
 SEAM_ANGLES = 12
 SEAM_MAX_OUTLIERS = 2
 SEAM_MIN_SIDE = 5
-SEAM_MIN_SIDE_FLOOR = 3
-SEAM_SIDE_DIVISOR = 4
 SEAM_MAX_TRIM_RMS_MAS = 15.0
 SEAM_MAX_TRIM_GRAD = 0.15
 SEAM_MIN_GRAD_T = 3.0
@@ -222,7 +220,7 @@ def _trim_affine_outliers(
     xy: Floats,
     *,
     limits: _SeamLimits,
-) -> tuple[float, float, float, int, NDArray[np.bool_]]:
+) -> tuple[float, float, float, int]:
     """Drop up to SEAM_MAX_OUTLIERS isolated movers via leverage-safe PRESS."""
     design = _affine_design(xy)
     keep = np.ones(len(offs), dtype=np.bool_)
@@ -245,7 +243,7 @@ def _trim_affine_outliers(
         press = np.sum(res**2, axis=1) / np.maximum(1.0 - hat, 1e-6)
         keep[np.flatnonzero(keep)[int(np.argmax(press))]] = False
         n_drop += 1
-    return rms, grad, grad_t, n_drop, keep
+    return rms, grad, grad_t, n_drop
 
 
 def _max_halfplane_step(offs: Floats, xy: Floats, min_side: int) -> float:
@@ -286,19 +284,12 @@ def assess_local_seam(  # noqa: PLR0913 Explicit seam tolerance thresholds.
         return SeamAssessment(
             math.inf, math.inf, math.inf, math.inf, 0, n, is_clean=False
         )
-    rms, grad, grad_t, n_drop, keep = _trim_affine_outliers(
+    rms, grad, grad_t, n_drop = _trim_affine_outliers(
         offs[ok],
         xy[ok],
         limits=_SeamLimits(max_trim_rms_mas, max_trim_grad, min_grad_t),
     )
-    step = _max_halfplane_step(
-        offs[ok][keep],
-        xy[ok][keep],
-        min(
-            SEAM_MIN_SIDE,
-            max(SEAM_MIN_SIDE_FLOOR, int(keep.sum()) // SEAM_SIDE_DIVISOR),
-        ),
-    )
+    step = _max_halfplane_step(offs[ok], xy[ok], min(SEAM_MIN_SIDE, n // 2))
     shear_ok = (grad <= max_trim_grad) or (grad_t < min_grad_t)
     return SeamAssessment(
         rms,

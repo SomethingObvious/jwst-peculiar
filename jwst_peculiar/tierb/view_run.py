@@ -16,7 +16,8 @@ from astropy.coordinates import SkyCoord
 import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw
-from scipy.special import log_ndtr
+from scipy.special import log_ndtr, ndtri
+from scipy.stats import rankdata
 
 from jwst_peculiar.compact import write_compact_outputs
 from jwst_peculiar.config import MIRI_MIN_UM, SW_LW_SPLIT_UM, Config, written
@@ -556,15 +557,15 @@ def _nanmean_seeds(z_arr: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float
         mean = np.asarray(
             np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan), dtype=np.float64
         )
-    # Averaging imperfectly correlated unit-variance seed z-scores shrinks std < 1;
-    # re-standardise seed-dependent rows (0..2) so -log10 p stays calibrated.
+    # Averaging imperfectly correlated seed z-scores shrinks variance; rank-normalise
+    # seed-dependent rows (0..2) so -log10 p stays calibrated without tail overshoot.
     if arr.ndim == 3 and arr.shape[0] > 1 and mean.shape[1] >= 2:  # noqa: PLR2004 Multi-seed cube.
         for row_idx in range(min(3, mean.shape[0])):
             fin = np.isfinite(mean[row_idx])
-            if int(np.sum(fin)) >= 2:  # noqa: PLR2004 Need spread to scale.
-                sd = float(np.std(mean[row_idx, fin]))
-                if math.isfinite(sd) and sd > 1e-6:  # noqa: PLR2004 Guard degenerate row.
-                    mean[row_idx, fin] = mean[row_idx, fin] / sd
+            n_fin = int(np.sum(fin))
+            if n_fin >= 2:  # noqa: PLR2004 Need spread to rank-normalise.
+                ranks = rankdata(mean[row_idx, fin], method="average")
+                mean[row_idx, fin] = ndtri((ranks - 0.5) / float(n_fin))
     return mean
 
 

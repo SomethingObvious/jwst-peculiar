@@ -1066,7 +1066,8 @@ def test_claude1_viewer_triage_and_seed_scale() -> None:
     z_cube[0, 0] = 0.8 * shared + 0.6 * rng.standard_normal(500)
     z_cube[1, 0] = 0.8 * shared + 0.6 * rng.standard_normal(500)
     zm = vr_mod._nanmean_seeds(z_cube)
-    assert abs(float(np.std(zm[0])) - 1.0) < 1e-6
+    assert abs(float(np.std(zm[0])) - 1.0) < 0.02
+    assert float(np.max(zm[0])) <= 3.10  # Blom rank-normalised N=500 max is ~3.09
     q0_row = vr_mod._ensemble_row(
         0,
         0,
@@ -1092,9 +1093,17 @@ def test_claude1_viewer_triage_and_seed_scale() -> None:
         np.array([150.0]),
         np.array([2.0]),
         catalogs=[],
-        all_sky=(np.array([150.0, 150.0 + 0.5 / 3600.0]), np.array([2.0, 2.0])),
+        all_sky=(np.array([150.0 + 0.5 / 3600.0]), np.array([2.0])),
     )
     assert tr_iso[0]["isolated_1as"] is False
+
+    from jwst_peculiar.tierb.multi_epoch import assess_local_seam
+
+    x_s = np.r_[np.arange(-38.0, -1.0), 1.0, 2.0, 3.0]
+    xy_s = np.column_stack([x_s, np.tile([-9.0, -3.0, 3.0, 9.0], 10)])
+    offs_s = np.zeros_like(xy_s)
+    offs_s[x_s > 0.0, 0] = 75.0
+    assert not assess_local_seam(offs_s, xy_s).is_clean
 
 
 def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
@@ -1134,6 +1143,14 @@ def test_claude1_lso_veto_and_holdout_guards(tmp_path: Path) -> None:
             "veto_model": str(vp_plain),
             "require_lso_veto": True,
         })
+    v_empty, _ = PhysicalArtifactVeto().fit_leave_survey_out(
+        x_v,
+        y_v,
+        label_sky=sky_l,
+        survey_sky=(np.array([]), np.array([])),
+        radius_arcsec=60.0,
+    )
+    assert v_empty.lso_radius_arcsec is None
     ref_m, hold_m = tmp_path / "ref.json", tmp_path / "hold.json"
     ref_m.write_text(json.dumps({"train": ["https://x/a.tar"]}), encoding="utf-8")
     hold_m.write_text(json.dumps({"train": ["https://y/a.tar"]}), encoding="utf-8")

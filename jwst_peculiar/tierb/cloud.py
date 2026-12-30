@@ -214,18 +214,26 @@ def move_packed(packed: PackedBandInputs, device: torch.device) -> PackedBandInp
     return packed.map_tensors(lambda t: t.to(device=device, non_blocking=nb))
 
 
+_SHA256_CACHE_MIN_BYTES = 65_536
+
+
 @lru_cache(maxsize=256)
-def _file_sha256_cached(resolved: str, size: int, mtime_ns: int) -> str:
-    _ = (size, mtime_ns)
+def _file_sha256_cached(resolved: str, stat_key: tuple[int, int, int, int]) -> str:
+    _ = stat_key
     with Path(resolved).open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def file_sha256(path: Path) -> str:
-    """Return the hex SHA-256 digest of a local file, cached by stat metadata."""
+    """Return the hex SHA-256 digest of a local file, caching large files by stat."""
     resolved = path.resolve()
     st = resolved.stat()
-    return _file_sha256_cached(str(resolved), st.st_size, st.st_mtime_ns)
+    if st.st_size < _SHA256_CACHE_MIN_BYTES:
+        with resolved.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    return _file_sha256_cached(
+        str(resolved), (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    )
 
 
 def git_sha() -> str:

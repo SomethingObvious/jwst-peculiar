@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import math
+import os
 import tarfile
 import threading
 import time
@@ -16,11 +17,14 @@ import warnings
 from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
+import pandas as pd
 import pytest
 import requests
 from safetensors.torch import save_file
 import torch
 
+from jwst_peculiar import verdicts as verd_mod
+from jwst_peculiar import view as view_mod
 from jwst_peculiar.config import safe_world2pix, to_mjy_sr
 from jwst_peculiar.tierb import (
     autopilot as ap_mod,
@@ -991,3 +995,50 @@ def test_r4_f25_lazy_e3c_and_f30_phases_outer_unet_parity() -> None:
             ),
             floor_mas=-1.0,
         )
+
+
+def test_f24_prepilot_viewer_axes_lru_and_readonly_fastfail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F24: exact -log10 p axes (no SAE clamp), lane/triage plumbing, locked close."""
+    # 1. Exact -log10 p calibration and retired z_m[6] gate on v7
+    z_arr = np.zeros((2, 7, 1), dtype=np.float64)
+    z_arr[:, 0, 0] = 3.0902323
+    z_arr[:, 5, 0] = -1.5
+    z_arr[:, 6, 0] = 0.0
+    ens = {
+        "ids": ["src_0"],
+        "fields": ["f1"],
+        "ra": np.array([150.0]),
+        "dec": np.array([2.0]),
+        "comb": np.array([4.0]),
+        "ranks": np.array([1]),
+        "rho": np.array([0.1]),
+        "quar": np.array([False]),
+        "z_mean": z_arr.mean(axis=0),
+        "is_v7": True,
+        "report": {"n_blind": 100, "quarantined": 0, "ax3_gallery": "none"},
+    }
+    row = vr_mod._ensemble_row(0, 0, "Q1_lens_arc", ens=ens, phot={})
+    assert abs(float(row["axis_E1_embedding"]) - 3.0) < 0.02
+    assert float(row["axis_E4_tension"]) < 0.05  # negative z=-1.5 not clamped by z[6]=0
+
+    # 2. _evidence plumbs lane/triage only when present (0 extra keys on Tier A)
+    ev_v7 = view_mod._evidence(
+        pd.Series({"lane": "Q4_miri_obscured", "triage_status": "no match found"})
+    )
+    assert ev_v7["lane"] == "Q4_miri_obscured"
+    assert ev_v7["triage"] == "no match found"
+    ev_a = view_mod._evidence(pd.Series({"score": 1.0}))
+    assert "lane" not in ev_a
+    assert "triage" not in ev_a
+
+    # 3. Read-only verdicts fast-fail (< 0.5 s instead of 20 s spin)
+    def _deny_open(*_args: object, **_kwargs: object) -> int:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "open", _deny_open)
+    t0 = time.monotonic()
+    with pytest.raises(OSError, match="read-only"):
+        verd_mod.save_verdict(tmp_path, "src_0", "interesting")
+    assert time.monotonic() - t0 < 0.5

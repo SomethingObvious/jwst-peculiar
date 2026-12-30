@@ -7,6 +7,7 @@ mix both kinds, and a `description` column shows in the viewer beside each objec
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -17,6 +18,7 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import TYPE_CHECKING, Any
 
 from astropy.wcs import WCS
@@ -95,10 +97,22 @@ def _evidence(row: pd.Series[Any]) -> dict[str, Any]:
     }
     sed = _sed_points(row.get("sed"))
     flagged = row.get("flagged")
+    lane_raw = row.get("lane")
+    lane = (
+        str(lane_raw).strip() if isinstance(lane_raw, str) and lane_raw.strip() else ""
+    )
+    triage_raw = row.get("triage_status")
+    triage = (
+        str(triage_raw).strip()
+        if isinstance(triage_raw, str) and triage_raw.strip()
+        else ""
+    )
     return {
         **nums,
         **({"axes": axes} if axes else {}),
         **({"sed": sed} if sed is not None else {}),
+        **({"lane": lane} if lane else {}),
+        **({"triage": triage} if triage else {}),
         **(
             {"flagged": True}
             if pd.notna(flagged) and str(flagged).strip().lower() in TRUTHY
@@ -411,6 +425,9 @@ class ObjectBundle:
             raise SystemExit(msg)
         self._compact = np.load(stamps_path, mmap_mode="r") if small.any() else None
         self._stamps: dict[str, Any] = {}
+        self._io_lock = threading.RLock()
+        self._png_cache: OrderedDict[int, bytes] = OrderedDict()
+        self._closed = False
         self._cat_stamps = _field_cat_stamps(self.root, sorted(set(shown.field)))
         try:
             cat = _load_bundle_fields(
@@ -428,7 +445,20 @@ class ObjectBundle:
         except BaseException:
             self.close()
             raise
-        mosaics = cat.mosaics
+        self._init_index(
+            cfg, listing, shown, small=small, mosaics=cat.mosaics, writable=writable
+        )
+
+    def _init_index(  # noqa: PLR0913 Internal init helper.
+        self,
+        cfg: Config,
+        listing: Path,
+        shown: pd.DataFrame,
+        *,
+        small: npt.NDArray[np.bool_],
+        mosaics: dict[str, dict[str, Any]],
+        writable: bool,
+    ) -> None:
         wcs_by_field = {f: WCS(m["wcs"]) for f, m in mosaics.items()}
         self.tile_keys = frozenset(t.key for t in self.tiles)
         self._field_by_key = {t.key: t.field for t in self.tiles}
@@ -481,24 +511,39 @@ class ObjectBundle:
 
     def close(self) -> None:
         """Close any memory-mapped stamp arrays opened for this list."""
-        arrays = [*self._stamps.values(), self._compact]
-        self._stamps.clear()
-        self._compact = None
-        for arr in arrays:
-            mm = getattr(arr, "_mmap", None)
-            if mm is not None:
-                mm.close()
+        with self._io_lock:
+            self._closed = True
+            self._png_cache.clear()
+            arrays = [*self._stamps.values(), self._compact]
+            self._stamps.clear()
+            self._compact = None
+            for arr in arrays:
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    mm.close()
 
     def _png(self, i: int) -> bytes:
-        tile = self.tiles[i]
-        if tile.compact and self._compact is not None:
-            stamp = self._compact[tile.row]
-        else:
-            stamp = self._stamps[tile.field][tile.row]
-        # The stamp's first row is its lowest, and the viewer wants the top row first.
-        out = io.BytesIO()
-        Image.fromarray(np.asarray(stamp[::-1])).save(out, "png")
-        return out.getvalue()
+        with self._io_lock:
+            if self._closed:
+                msg = f"tiles/{i:06d}.png"
+                raise FileNotFoundError(msg)
+            cached = self._png_cache.get(i)
+            if cached is not None:
+                self._png_cache.move_to_end(i)
+                return cached
+            tile = self.tiles[i]
+            if tile.compact and self._compact is not None:
+                stamp = self._compact[tile.row]
+            else:
+                stamp = self._stamps[tile.field][tile.row]
+            # The stamp's first row is lowest; the viewer wants top row first.
+            out = io.BytesIO()
+            Image.fromarray(np.asarray(stamp[::-1])).save(out, "png")
+            data = out.getvalue()
+            self._png_cache[i] = data
+            if len(self._png_cache) > 64:  # noqa: PLR2004 Bounded LRU keeps RAM tiny.
+                self._png_cache.popitem(last=False)
+            return data
 
     def read(self, path: str) -> tuple[bytes, str]:
         """Read one viewer path."""

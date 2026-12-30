@@ -48,6 +48,10 @@ export interface TileInfo {
   sed?: [number, number, number][];
   /** This is how many panels a band sheet has along each side. */
   panels?: number;
+  /** Optional Tier B sub-queue lane (e.g. Q1_lens_arc..Q6_unimagined_ood). */
+  lane?: string;
+  /** Optional compact triage match status string. */
+  triage?: string;
 }
 
 export interface Bundle {
@@ -82,6 +86,7 @@ export interface Filters {
   text: string;
   verdict: VerdictFilter;
   mosaic: string;
+  lane: string;
 }
 
 export function tileId(index: number): string {

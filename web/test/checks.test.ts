@@ -65,6 +65,7 @@ describe('passesReview', () => {
     text: '',
     verdict,
     mosaic: '',
+    lane: '',
   });
   const ring: VerdictRecord = {
     verdict: 'interesting',

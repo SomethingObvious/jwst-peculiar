@@ -67,6 +67,14 @@
     }),
   );
   const mosaicNames = $derived(Object.keys(bundle.mosaics));
+  const laneNames = $derived(
+    [
+      ...new Set(
+        bundle.tiles.map((t) => t.lane).filter((ln): ln is string => Boolean(ln)),
+      ),
+    ].sort(),
+  );
+  const shortLane = (name: string) => name.split('_', 1)[0] ?? name;
   // This keeps the current row in view without animating, so stepping never waits
   // on a scroll.
   $effect(() => {
@@ -112,6 +120,14 @@
           <option value={m}>{shortMosaic(m)}</option>
         {/each}
       </select>
+      {#if laneNames.length > 0}
+        <select class="ctl" bind:value={filters.lane} aria-label="Lane filter">
+          <option value="">All Lanes</option>
+          {#each laneNames as ln (ln)}
+            <option value={ln}>{ln}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
     <div class="counts">
       <span><b class="num">{order.length.toLocaleString('en-CA')}</b> shown</span>
@@ -144,6 +160,7 @@
               text: '',
               verdict: 'all',
               mosaic: '',
+              lane: '',
             })}
         >
           Show Every Object
@@ -194,6 +211,7 @@
             {t.score === null ? 'unscored' : t.score.toFixed(4)}
           </span>
           <span class="line2">
+            {#if t.lane}<span class="lane num">{shortLane(t.lane)}</span>{/if}
             <span class="mname name">{shortMosaic(t.mosaic)}</span>
             <span class="coord num">
               {#if t.flagged}quarantined{:else}{raHms(t.ra, 1)} {decDms(t.dec, 0)}{/if}
@@ -337,6 +355,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .lane {
+    flex: none;
+    font-size: 9.5px;
+    color: var(--anno);
+    border: 1px solid var(--rule-strong);
+    padding: 0 3px;
+    border-radius: 2px;
   }
   .coord {
     flex: none;

@@ -111,9 +111,12 @@
       .sort((a, b) => a - b);
     const typErr = errs[Math.floor(errs.length / 2)] ?? 0;
     const cap = typErr > 0 ? 2 * typErr : Infinity;
-    const hi = Math.max(0, ...valid.map(([, f, e]) => f + Math.min(e, cap)));
-    const lo = Math.min(0, ...valid.map(([, f, e]) => f - Math.min(e, cap)));
-    const y = (v: number) => 104 - ((v - lo) / (hi - lo || 1)) * 98;
+    const maxAbs = Math.max(1e-6, ...valid.map(([, f]) => Math.abs(f)));
+    const scale = typErr > 0 ? Math.max(typErr, 1e-6) : Math.max(0.1 * maxAbs, 1e-6);
+    const sy = (v: number) => Math.asinh(v / scale);
+    const hi = Math.max(0, ...valid.map(([, f, e]) => sy(f + Math.min(e, cap))));
+    const lo = Math.min(0, ...valid.map(([, f, e]) => sy(f - Math.min(e, cap))));
+    const y = (v: number) => 104 - ((sy(v) - lo) / (hi - lo || 1)) * 98;
     const clampY = (v: number) => Math.max(2, Math.min(106, y(v)));
     const pts = valid.map(([um, f, e]) => ({
       x: sedX(um),
@@ -236,6 +239,10 @@
       {
         label: 'MAST Portal',
         href: `https://mast.stsci.edu/portal/Mashup/Clients/Mast/Portal.html?searchQuery=${pos}`,
+      },
+      {
+        label: 'Legacy DR10',
+        href: `https://www.legacysurvey.org/viewer?ra=${ra}&dec=${dec}&layer=ls-dr10&zoom=16`,
       },
     ];
   });
@@ -363,6 +370,14 @@
       {/if}
       <dt>Field</dt>
       <dd class="name mosaic" title={tile.mosaic}>{tile.mosaic}</dd>
+      {#if tile.lane}
+        <dt>Lane</dt>
+        <dd class="num">{tile.lane}</dd>
+      {/if}
+      {#if tile.triage}
+        <dt>Triage</dt>
+        <dd class="num">{tile.triage}</dd>
+      {/if}
       <dt>Centre</dt>
       <dd class="num">
         <b>{raHms(tile.ra)}</b> <b>{decDms(tile.dec)}</b><span class="sub">

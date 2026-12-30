@@ -60,10 +60,18 @@ def _reap_stale(lock: Path) -> bool:
 
 def _take(lock: Path) -> int:
     start = time.monotonic()
+    perm_misses = 0
     while True:
         try:
             return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):
+        except (FileExistsError, PermissionError) as exc:
+            if isinstance(exc, PermissionError) and not lock.exists():
+                perm_misses += 1
+                if perm_misses > 3:  # noqa: PLR2004 Fail fast after transient retries.
+                    msg = f"{lock.parent} is read-only or not writable."
+                    raise OSError(msg) from None
+            else:
+                perm_misses = 0
             if _reap_stale(lock):
                 continue
             if time.monotonic() - start > 2 * STALE_LOCK:

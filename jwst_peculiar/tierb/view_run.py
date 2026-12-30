@@ -16,10 +16,12 @@ from astropy.coordinates import SkyCoord
 import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw
+from scipy.special import log_ndtr
 
 from jwst_peculiar.compact import write_compact_outputs
-from jwst_peculiar.config import MIRI_MIN_UM, written
+from jwst_peculiar.config import MIRI_MIN_UM, Config, written
 from jwst_peculiar.cut import asinh_to_uint8
+from jwst_peculiar.server import serve
 from jwst_peculiar.tierb.backbone import NUM_CORE_STREAMS
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
 from jwst_peculiar.tierb.harmonize import BAND_REGISTRY, radius_grid
@@ -47,6 +49,7 @@ from jwst_peculiar.tierb.stage_e34 import (
     read_shard_digests,
 )
 from jwst_peculiar.verdicts import read_verdicts
+from jwst_peculiar.view import ObjectBundle
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -563,6 +566,12 @@ def _nanmax_pair(a: float, b: float) -> float:
     return max(fa, fb)
 
 
+def _gauss_z_to_neg_log10_p(val: float) -> float:
+    if not math.isfinite(val):
+        return math.nan
+    return float(-log_ndtr(-val) / math.log(10.0))
+
+
 def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
     n: int,
     i: int,
@@ -573,11 +582,16 @@ def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
     hst_map: dict[str, tuple[Floats, Floats]] | None = None,
 ) -> dict[str, Any]:
     z_m = ens["z_mean"]
+    ax4_z = (
+        float(z_m[5, i])
+        if ens.get("is_v7")
+        else _nanmax_pair(float(z_m[5, i]), float(z_m[6, i]))
+    )
     axes = [
-        _nanmax_pair(float(z_m[0, i]), float(z_m[1, i])),
-        float(z_m[3, i]),
-        float(z_m[4, i]),
-        _nanmax_pair(float(z_m[5, i]), float(z_m[6, i])),
+        _gauss_z_to_neg_log10_p(_nanmax_pair(float(z_m[0, i]), float(z_m[1, i]))),
+        _gauss_z_to_neg_log10_p(float(z_m[3, i])),
+        _gauss_z_to_neg_log10_p(float(z_m[4, i])),
+        _gauss_z_to_neg_log10_p(ax4_z),
     ]
     rec: dict[str, Any] = {
         "sample_id": ens["ids"][i],
@@ -587,7 +601,7 @@ def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
         "combined": float(ens["comb"][i]),
         "combined_rank": int(ens["ranks"][i]),
         "axes": axes,
-        "ax_patch": float(z_m[2, i]),
+        "ax_patch": _gauss_z_to_neg_log10_p(float(z_m[2, i])),
         "rho_art": float(ens["rho"][i]),
         "quarantine": bool(ens["quar"][i]),
     }
@@ -663,6 +677,7 @@ def _ensemble_listing(
                 else None
             ),
             "z_mean": _nanmean_seeds(z["z"]),
+            "is_v7": "veto_proba" in z.files,
             "report": {
                 "n_blind": len(ids),
                 "quarantined": int(np.sum(quar)),
@@ -1333,6 +1348,13 @@ def _parse_view_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         help="Optional HST sidecar .npz to include scaled optical points on SED plots",
     )
+    p.add_argument(
+        "--serve",
+        action="store_true",
+        help="Launch the interactive web viewer on --out immediately after building",
+    )
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", dest="browser", action="store_false")
     return p.parse_args(argv)
 
 
@@ -1371,6 +1393,43 @@ def _auto_companion_paths(
     return hst_p, triage_p, l2_p
 
 
+def _serve_view_dir(out: Path, *, port: int, browser: bool) -> None:
+    cfg = Config(name=out.resolve().name, out=out, pattern="{field}_{band}.fits")
+    bundle = ObjectBundle(cfg, out / "rank.csv", writable=True)
+    try:
+        serve(bundle, port=port, browser=browser)
+    finally:
+        bundle.close()
+
+
+def _write_view_bundle(
+    out: Path,
+    t: pd.DataFrame,
+    *,
+    got: dict[str, Sample],
+    kept_sky: dict[str, tuple[float, float]],
+) -> None:
+    ids = [str(v) for v in t["id"].tolist()]
+    side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
+    out.mkdir(parents=True, exist_ok=True)
+    if kept_sky:
+        with written(out / VERDICT_SKY_FILE) as tmp:
+            tmp.write_text(
+                json.dumps({k: [v[0], v[1]] for k, v in sorted(kept_sky.items())}),
+                encoding="utf-8",
+            )
+    with written(out / "view.yaml") as tmp:
+        tmp.write_text(
+            f"name: {json.dumps(out.resolve().name)}\nout: .\n"
+            "pattern: '{field}_{band}.fits'\n",
+            encoding="utf-8",
+        )
+    for name, part in t.groupby("field"):
+        _write_field(out / "fields" / str(name), part)
+    tiles = np.stack([_sheet(got[i], side) for i in ids])
+    write_compact_outputs(out, t.assign(panels=side), tiles, list_name="rank.csv")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Write view.yaml, rank.csv, and multi-band sheets for one Tier B blind run."""
     a = _parse_view_args(argv)
@@ -1390,29 +1449,12 @@ def main(argv: list[str] | None = None) -> int:
         t["z_phot"] = _redshifts(t, a.redshifts)
     if triage_p is not None or l2_p is not None:
         t = _merge_triage(t, triage_p, l2_path=l2_p)
-    ids = [str(v) for v in t["id"].tolist()]
     got = _load_view_samples(a, _sky_map(t))
-    side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
     # Re-check verdicts right before writing outputs so saves made during the shard
     # stream are also checked and preserved across dropped-out reruns.
-    kept_sky = _check_verdicts(a.out, t)
-    a.out.mkdir(parents=True, exist_ok=True)
-    if kept_sky:
-        with written(a.out / VERDICT_SKY_FILE) as tmp:
-            tmp.write_text(
-                json.dumps({k: [v[0], v[1]] for k, v in sorted(kept_sky.items())}),
-                encoding="utf-8",
-            )
-    with written(a.out / "view.yaml") as tmp:
-        tmp.write_text(
-            f"name: {json.dumps(a.out.resolve().name)}\nout: .\n"
-            "pattern: '{field}_{band}.fits'\n",
-            encoding="utf-8",
-        )
-    for name, part in t.groupby("field"):
-        _write_field(a.out / "fields" / str(name), part)
-    tiles = np.stack([_sheet(got[i], side) for i in ids])
-    write_compact_outputs(a.out, t.assign(panels=side), tiles, list_name="rank.csv")
+    _write_view_bundle(a.out, t, got=got, kept_sky=_check_verdicts(a.out, t))
+    if a.serve:
+        _serve_view_dir(a.out, port=a.port, browser=a.browser)
     return 0
 
 

@@ -8,7 +8,7 @@ host splits, clean-BG-only Recall@1%, and field-grouped bootstrap 95% CIs.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import math
 from typing import TYPE_CHECKING, Any
@@ -157,16 +157,26 @@ def jwst_hex_psf_kernel(
     lam_um: float, *, pix_arcsec: float = CORE_REF_PIX, size: int = 33
 ) -> Floats:
     """Compute a unit-sum 18-hex JWST FFT PSF with 0.015-arcsec WFE/drizzle blur."""
-    dtheta_as = (max(float(lam_um), 0.3) * 1e-6 / PUPIL_U_SPAN_M) * ARCSEC_PER_RAD
+    lam_f, pix_f = float(lam_um), float(pix_arcsec)
+    if not (math.isfinite(lam_f) and lam_f > 0.0):
+        msg = f"lam_um must be finite and positive, got {lam_um!r}."
+        raise ValueError(msg)
+    if not (math.isfinite(pix_f) and pix_f > 0.0):
+        msg = f"pix_arcsec must be finite and positive, got {pix_arcsec!r}."
+        raise ValueError(msg)
+    if size < 3 or size % 2 == 0:  # noqa: PLR2004 Odd centred kernel >= 3 px.
+        msg = f"size must be an odd integer >= 3, got {size!r}."
+        raise ValueError(msg)
+    dtheta_as = (max(lam_f, 0.3) * 1e-6 / PUPIL_U_SPAN_M) * ARCSEC_PER_RAD
     psf_nat = _jwst_pupil_psf()
 
     half = size // 2
-    g = np.arange(-half, half + 1, dtype=np.float64) * (pix_arcsec / dtheta_as)
+    g = np.arange(-half, half + 1, dtype=np.float64) * (pix_f / dtheta_as)
     gy, gx = np.meshgrid(g + PUPIL_N / 2.0, g + PUPIL_N / 2.0, indexing="ij")
     kernel = np.asarray(
         map_coordinates(psf_nat, [gy, gx], order=1, mode="constant"), dtype=np.float64
     )
-    wfe_px = WFE_DRIZZLE_SIGMA_ARCSEC / max(pix_arcsec, 1e-4)
+    wfe_px = WFE_DRIZZLE_SIGMA_ARCSEC / max(pix_f, 1e-4)
     if wfe_px > 0.0:
         kernel = np.asarray(gaussian_filter(kernel, sigma=wfe_px), dtype=np.float64)
     out = np.asarray(kernel / max(float(np.sum(kernel)), 1e-30), dtype=np.float64)
@@ -202,18 +212,15 @@ def clean_isolated_core(flux: Floats, wht: Floats) -> bool:
     """Check whether a host stamp has an unmasked, detected central core."""
     if flux.ndim != 3 or flux.shape[0] == 0:  # noqa: PLR2004 (K, H, W) tensor.
         return False
-    n = flux.shape[-1]
-    if flux.shape[-2] != n:
-        gy, gx = np.mgrid[: flux.shape[-2], :n] - (n - 1) / 2.0
-        rad = np.hypot(gx, gy)
-    else:
-        rad = radius_grid(n)
-    valid = (wht > 0.0) & np.isfinite(flux)
+    rad = radius_grid(flux.shape[-2], flux.shape[-1])
+    valid = (wht > 0.0) & np.isfinite(flux) & np.isfinite(wht)
     if float(np.mean(valid)) < CLEAN_CORE_MIN_VALID_FRAC:
         return False
     if not bool(np.all(np.any(valid, axis=0)[rad <= CLEAN_CORE_MASK_PX])):
         return False
-    snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), 0.0)
+    safe_f = np.where(valid, flux, 0.0)
+    safe_w = np.where(valid, np.maximum(wht, 0.0), 0.0)
+    snr = safe_f * np.sqrt(safe_w)
     return float(np.max(snr[:, rad <= CLEAN_CORE_SNR_PX])) >= CLEAN_CORE_MIN_SNR
 
 
@@ -257,26 +264,6 @@ def _sed_line_boost(
     )
 
 
-def _sed_eelg(lam_um: Floats, rng: np.random.Generator) -> Floats:
-    return _sed_line_boost(
-        lam_um,
-        rng,
-        band_range=(EELG_LO_UM, EELG_HI_UM),
-        ew_range=(500.0, 2500.0),
-        scale_cont=(400.0, 0.5),
-    )
-
-
-def _sed_pop3(lam_um: Floats, rng: np.random.Generator) -> Floats:
-    return _sed_line_boost(
-        lam_um,
-        rng,
-        band_range=(POP3_LO_UM, POP3_HI_UM),
-        ew_range=(20.0, 180.0),
-        scale_cont=(80.0, 0.6),
-    )
-
-
 _SED_BUILDERS: dict[str, Callable[[Floats, np.random.Generator], Floats]] = {
     "nuclear_sn_chromatic": lambda lam, _: np.asarray(
         (lam / 1.5) ** (-1.4), np.float64
@@ -296,8 +283,18 @@ _SED_BUILDERS: dict[str, Callable[[Floats, np.random.Generator], Floats]] = {
         * (1.0 - 0.65 * np.exp(-0.5 * ((lam - 2.6) / 0.8) ** 2)),
         np.float64,
     ),
-    "extreme_eelg": _sed_eelg,
-    "nitrogen_pop3_emitter": _sed_pop3,
+    "extreme_eelg": partial(
+        _sed_line_boost,
+        band_range=(EELG_LO_UM, EELG_HI_UM),
+        ew_range=(500.0, 2500.0),
+        scale_cont=(400.0, 0.5),
+    ),
+    "nitrogen_pop3_emitter": partial(
+        _sed_line_boost,
+        band_range=(POP3_LO_UM, POP3_HI_UM),
+        ew_range=(20.0, 180.0),
+        scale_cont=(80.0, 0.6),
+    ),
     "miri_only_obscured": lambda lam, _: np.asarray(
         np.where(lam >= MIRI_MIN_UM, 4.0, 0.05), np.float64
     ),
@@ -317,17 +314,17 @@ def _convolve_psf(img: Floats, lam_um: float, *, pix_arcsec: float) -> Floats:
     return np.asarray(conv / max(float(np.sum(conv)), 1e-12), dtype=np.float64)
 
 
-def _elliptical_coords(q: float, pa_rad: float) -> tuple[Floats, Floats, Floats]:
+def _elliptical_coords(q: float, pa_rad: float) -> tuple[Floats, Floats]:
     gy, gx = np.mgrid[:STAMP_PX, :STAMP_PX] - (STAMP_PX / 2.0)
     ca, sa = math.cos(pa_rad), math.sin(pa_rad)
     xr = gx * ca + gy * sa
     yr = (-gx * sa + gy * ca) / max(q, 0.3)
-    return np.hypot(xr, yr), np.arctan2(yr, xr), np.hypot(gx, gy)
+    return np.hypot(xr, yr), np.arctan2(yr, xr)
 
 
 def _tpl_ring(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> Floats:
     scale = CORE_REF_PIX / max(pix_arcsec, 1e-4)
-    r_ell, _, _ = _elliptical_coords(
+    r_ell, _ = _elliptical_coords(
         float(rng.uniform(0.65, 1.0)), float(rng.uniform(0.0, math.pi))
     )
     r_ring = float(rng.uniform(4.5, 11.0)) * scale
@@ -337,7 +334,7 @@ def _tpl_ring(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> 
 
 def _tpl_arc(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> Floats:
     scale = CORE_REF_PIX / max(pix_arcsec, 1e-4)
-    r_ell, phi, _ = _elliptical_coords(
+    r_ell, phi = _elliptical_coords(
         float(rng.uniform(0.70, 1.0)), float(rng.uniform(0.0, math.pi))
     )
     r_arc = float(rng.uniform(5.0, 13.0)) * scale
@@ -366,7 +363,7 @@ def _tpl_quad(lam_um: float, *, pix_arcsec: float, rng: np.random.Generator) -> 
 def _tpl_sersic_null(
     lam_um: float, *, pix_arcsec: float, rng: np.random.Generator
 ) -> Floats:
-    r_ell, _, _ = _elliptical_coords(
+    r_ell, _ = _elliptical_coords(
         float(rng.uniform(0.50, 1.0)), float(rng.uniform(0.0, math.pi))
     )
     r_e = float(rng.uniform(2.5, 8.0)) * (CORE_REF_PIX / max(pix_arcsec, 1e-4))
@@ -440,16 +437,7 @@ def _resolve_sed(
 
 
 def _outer_sky_rho1(plane: Float32s, ok: npt.NDArray[np.bool_]) -> float:
-    rad = (
-        radius_grid(plane.shape[0])
-        if plane.shape[0] == plane.shape[1]
-        else np.hypot(
-            *(
-                c - (plane.shape[0] - 1) / 2.0
-                for c in np.mgrid[: plane.shape[0], : plane.shape[1]]
-            )
-        )
-    )
+    rad = radius_grid(plane.shape[0], plane.shape[1])
     sky = ok & (rad > SKY_ANNULUS_MIN_PX)
     if int(np.sum(sky)) < SKY_MIN_PIX:
         return SKY_RHO_DEFAULT
@@ -500,6 +488,10 @@ def _correlated_sky_plane(
     return np.where(ok, noise * (sig_px / sd_filt), 0.0).astype(np.float32)
 
 
+def _band_sig_px(wht_b: Float32s, ok: npt.NDArray[np.bool_]) -> float:
+    return 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+
+
 def _sky_noise_plane(
     plane: Float32s,
     ok: npt.NDArray[np.bool_],
@@ -507,7 +499,7 @@ def _sky_noise_plane(
     *,
     gen: np.random.Generator,
 ) -> tuple[Float32s, float]:
-    sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+    sig_px = _band_sig_px(wht_b, ok)
     return _correlated_sky_plane(plane, ok, sig_px=sig_px, gen=gen), sig_px
 
 
@@ -525,7 +517,7 @@ def _apply_band_injection(  # noqa: PLR0913 Explicit per-band injection inputs.
     if use_sky:
         out, sig_px = _sky_noise_plane(plane, ok, wht_b, gen=gen)
     else:
-        sig_px = 1.0 / math.sqrt(max(float(np.median(wht_b[ok])), 1e-12))
+        sig_px = _band_sig_px(wht_b, ok)
         out = plane
     added = (scale_snr * sig_px / math.sqrt(max(float(np.sum(tpl * tpl)), 1e-12))) * tpl
     if add_shot_noise:
@@ -582,21 +574,32 @@ def inject_v7_object(  # noqa: PLR0913 Explicit flux/wht/band/class injection in
     geo_seed = int(gen.integers(0, 2**31 - 1))
     for b_i in range(len(lam_um)):
         ok = out_w[b_i] > 0.0
-        if (cr_band >= 0 and b_i != cr_band) or not np.any(ok):
+        if not np.any(ok):
             continue
-        pix_b = float(pix_arcsec[b_i])
-        tpl = _spatial_template(
-            cls_name,
-            float(lam_um[b_i]),
-            pix_arcsec=pix_b,
-            offset=(dy * CORE_REF_PIX / pix_b, dx * CORE_REF_PIX / pix_b),
-            rng=np.random.default_rng(geo_seed),
-        )
+        if cr_band >= 0 and b_i != cr_band:
+            if use_sky:
+                out_f[b_i], _ = _sky_noise_plane(out_f[b_i], ok, out_w[b_i], gen=gen)
+            continue
+        if not (math.isfinite(float(pix_arcsec[b_i])) and float(pix_arcsec[b_i]) > 0.0):
+            msg = (
+                f"pix_arcsec[{b_i}] must be finite and positive, "
+                f"got {pix_arcsec[b_i]!r}."
+            )
+            raise ValueError(msg)
         out_f[b_i] = _apply_band_injection(
             out_f[b_i],
             ok,
             out_w[b_i],
-            tpl=tpl,
+            tpl=_spatial_template(
+                cls_name,
+                float(lam_um[b_i]),
+                pix_arcsec=float(pix_arcsec[b_i]),
+                offset=(
+                    dy * CORE_REF_PIX / float(pix_arcsec[b_i]),
+                    dx * CORE_REF_PIX / float(pix_arcsec[b_i]),
+                ),
+                rng=np.random.default_rng(geo_seed),
+            ),
             scale_snr=target_snr * float(sed[b_i]),
             use_sky=use_sky,
             add_shot_noise=add_shot_noise,

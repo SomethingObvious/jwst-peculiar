@@ -1,4 +1,5 @@
 """This verification suite covers the Tier B modules and core hardening fixes."""
+# pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
@@ -972,9 +973,11 @@ def test_laptop_worker_guards(tmp_path: Path) -> None:
         metadata={"flux_unit": "nJy", "c1_gate": "fail"},
     )
     validate = vars(lw_mod)["_validate_spec"]
+    (tmp_path / "r.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "b.json").write_text("{}", encoding="utf-8")
     base = {
-        "ref": "r.json",
-        "blind": "b.json",
+        "ref": str(tmp_path / "r.json"),
+        "blind": str(tmp_path / "b.json"),
         "backbones": [str(b0), str(b1)],
         "unets": [str(u0)],
     }
@@ -1091,9 +1094,12 @@ def test_wave_m43_multi_seed_and_c1_gate(tmp_path: Path) -> None:
     )
     save_file({"w": torch.zeros(1)}, str(u_nogate), metadata={"flux_unit": "nJy"})
     validate = vars(lw_mod)["_validate_spec"]
+    r_man, b_man = tmp_path / "r3.json", tmp_path / "b3.json"
+    r_man.write_text("{}", encoding="utf-8")
+    b_man.write_text("{}", encoding="utf-8")
     spec3 = {
-        "ref": "r.json",
-        "blind": "b.json",
+        "ref": str(r_man),
+        "blind": str(b_man),
         "backbones": [str(p) for p in bbs],
         "unets": [str(u0)],
         "unet_preset": "het_75m",
@@ -1212,11 +1218,11 @@ def test_wide_twins_are_hidden_with_their_lw_arm() -> None:
         band_slot=torch.arange(4),
         batch_size=2,
     )
-    n_arm = cloud_mod.SW_NUM_TOKENS
+    cfg = BackboneConfig()
+    n_arm = cfg.n_core_tokens
     sp_mask = torch.zeros((2, 3 * n_arm), dtype=torch.bool)
     sp_mask[0, n_arm : 2 * n_arm] = True
     drop = vars(cloud_mod)["_drop_leaking_twins"]
-    cfg = BackboneConfig()
     # Only the F444W twin of the object with a hidden LW arm goes. MIRI stays.
     assert drop(packed, sp_mask, cfg=cfg).band_slot.tolist() == [0, 2, 3]
     kept = drop(packed, torch.zeros_like(sp_mask), cfg=cfg)
@@ -3223,8 +3229,13 @@ def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
     # When both Drive and HF are set, a Drive failure must not kill a working HF backup.
     commits: list[list[str]] = []
     os_err = _raiser(OSError("io_err"))
+    resp_404 = requests.Response()
+    resp_404.status_code = 404
+    not_found = _raiser(
+        RemoteEntryNotFoundError("absent", response=cast("Any", resp_404))
+    )
     monkeypatch.setattr(cloud_mod, "_atomic_copy", os_err)
-    _patch_hf_api(monkeypatch, download=os_err, commits=commits)
+    _patch_hf_api(monkeypatch, download=not_found, commits=commits)
     sync_fn = vars(cloud_mod)["_make_remote_sync_fn"](tmp_path / "drv", "dummy/repo")
     assert sync_fn is not None
     sync_fn(tmp_path / "run" / "ckpts" / "ckpt_latest.pt")
@@ -4028,7 +4039,7 @@ def test_wave_m21_per_prog_cohort_search() -> None:
         geom = (uq_s[qi], xyz_q[qi], int(q_f[qi]), q_p[qi])
         got_pool = vars(DeconfoundedReferenceIndex)["_merge_prog_pool"](
             idx, qi, batches, geom, cohort=40
-        )
+        )[0]
         assert sorted(got_pool.tolist()) == sorted(
             _brute_cohort_pool(idx, geom, cohort=40, cap=20)
         )
@@ -5330,6 +5341,15 @@ def test_v7_paired_injection_head_roundtrip(tmp_path: Path) -> None:
     )
     reloaded = ph_mod.load_paired_head(hp, expected_backbone_sha256="abc123")
     assert torch.allclose(reloaded(tok, val), head(tok, val), atol=1e-6)
+    head4 = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=8, num_heads=2, num_outputs=4)
+    )
+    hp4 = ph_mod.save_paired_head(
+        head4, tmp_path / "h4.safetensors", backbone_sha256="sha1", preset="p"
+    )
+    assert ph_mod.load_paired_head(hp4, expected_backbone_sha256="sha1")(
+        torch.randn(3, 5, 16)
+    ).shape == (3, 4)
 
 
 def test_v7_manifold_ridge_oas_and_lso_veto() -> None:
@@ -6121,22 +6141,9 @@ def test_r5_wave0_q3_clean_evt() -> None:
         assert np.allclose(ch_clean[key][:50], ch_pois[key][:50], atol=1e-12)
 
 
-def test_r5_wave0_head4_roundtrip(tmp_path: Path) -> None:
-    """Verify 4-output PairedInjectionHead save and load round-trip."""
-    head4 = ph_mod.PairedInjectionHead(
-        ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=8, num_heads=2, num_outputs=4)
-    )
-    hp4 = ph_mod.save_paired_head(
-        head4, tmp_path / "h4.safetensors", backbone_sha256="sha1", preset="p"
-    )
-    assert ph_mod.load_paired_head(hp4, expected_backbone_sha256="sha1")(
-        torch.randn(3, 5, 16)
-    ).shape == (3, 4)
-
-
 def test_download_session_strips_auth_on_cross_host_redirect() -> None:
     """Verify _download_session strips Authorization on cross-host/scheme/port."""
-    sess = vars(cloud_mod)["_download_session"]()
+    sess = cloud_mod._download_session()
     orig = requests.Request(
         "GET", "https://huggingface.co/f.tar", headers={"Authorization": "Bearer s"}
     ).prepare()

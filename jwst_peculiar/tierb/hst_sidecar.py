@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from jwst_peculiar.config import written
+from jwst_peculiar.config import safe_world2pix, written
 from jwst_peculiar.tierb.harmonize import (
     MJY_SR_TO_NJY_ARCSEC2,
     ResampleSpec,
@@ -55,12 +55,16 @@ def _measure_band_column(
     flx = np.full(len(ra_deg), np.nan, dtype=np.float32)
     err = np.full(len(ra_deg), np.nan, dtype=np.float32)
     mos = load_fits_pair(sci_wht[0], sci_wht[1])
-    h_img, w_img = mos.flux.shape
-    xs, ys = mos.wcs.all_world2pix(ra_deg, dec_deg, 0)
+    xs, ys = safe_world2pix(mos.wcs, ra_deg, dec_deg)
     njy_scale = MJY_SR_TO_NJY_ARCSEC2 * (HST_DST_PIX_ARCSEC**2)
-    fwhm_a = float(HST_FWHM_ARCSEC[band_idx])
     for i, (cx, cy) in enumerate(zip(xs, ys, strict=True)):
-        if not (0.0 <= cx < w_img and 0.0 <= cy < h_img):
+        cx_f, cy_f = float(cx), float(cy)
+        if not (
+            math.isfinite(cx_f)
+            and math.isfinite(cy_f)
+            and 0.0 <= cx_f < mos.flux.shape[1]
+            and 0.0 <= cy_f < mos.flux.shape[0]
+        ):
             continue
         cf, cw, _ = resample_affine_area(
             mos.flux,
@@ -70,13 +74,13 @@ def _measure_band_column(
                 dst_pix_arcsec=HST_DST_PIX_ARCSEC,
                 dst_size=HST_STAMP_PX,
                 rot_deg=0.0,
-                center_xy=(float(cx), float(cy)),
+                center_xy=(cx_f, cy_f),
             ),
         )
         flx[i], err[i] = beam_matched_flux(
             cf.astype(np.float64) * njy_scale,
             cw.astype(np.float64) / (njy_scale**2),
-            fwhm_px=fwhm_a / HST_DST_PIX_ARCSEC,
+            fwhm_px=float(HST_FWHM_ARCSEC[band_idx]) / HST_DST_PIX_ARCSEC,
             beam_px=HST_BEAM_ARCSEC / HST_DST_PIX_ARCSEC,
             sky_radius_px=_SKY_RADIUS_PX,
         )
@@ -122,6 +126,11 @@ def extract_hst_sidecar(
             noise_inflated=np.array(1, dtype=np.bool_),
         )
     return out_path
+
+
+def validate_hst_sidecar(path: Path) -> None:
+    """Validate an HST sidecar `.npz` header and array shapes upfront."""
+    _read_hst_npz(path)
 
 
 def _read_hst_npz(

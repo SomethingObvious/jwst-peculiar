@@ -19,6 +19,8 @@ from jwst_peculiar.tierb.harmonize import arcsec_from_chord, chord_from_arcsec, 
 from jwst_peculiar.tierb.multi_epoch import (
     DEFAULT_EPOCH_FLOOR_MAS,
     MIN_AFFINE_ANCHORS,
+    MIN_SPAN_YR,
+    PAIR_DIM,
     MotionSeries,
     assess_local_seam,
     fit_proper_motion,
@@ -239,6 +241,7 @@ def _pm_preflight_reasons(cand: TargetedPMInput) -> list[str]:
         reasons.append("dirty_opposite_epoch_blink")
     if (
         not math.isfinite(cand.hst_coadd_span_yr)
+        or cand.hst_coadd_span_yr < 0.0
         or cand.hst_coadd_span_yr > PM_MAX_COADD_SPAN_YR
     ):
         reasons.append("hst_coadd_span_exceeds_3yr")
@@ -250,13 +253,20 @@ def _pm_preflight_reasons(cand: TargetedPMInput) -> list[str]:
         cand.stat_sig_mas[0],
         cand.stat_sig_mas[1],
     )
-    if not all(math.isfinite(v) for v in scalars):
+    if (
+        not all(math.isfinite(v) for v in scalars)
+        or cand.stat_sig_mas[0] <= 0.0
+        or cand.stat_sig_mas[1] <= 0.0
+        or abs(cand.jwst_epoch_yr - cand.hst_epoch_yr) <= MIN_SPAN_YR
+    ):
         reasons.append("non_finite_pm_inputs")
     offs = np.asarray(cand.anchor_offsets_mas, dtype=np.float64)
     xy = np.asarray(cand.anchor_xy_arcsec, dtype=np.float64)
     n_fin = (
         int(np.sum(np.isfinite(offs).all(axis=1) & np.isfinite(xy).all(axis=1)))
-        if offs.ndim == 2 and offs.shape[1] == 2 and xy.shape == offs.shape  # noqa: PLR2004 (N, 2) pairs.
+        if offs.ndim == PAIR_DIM
+        and offs.shape[1] == PAIR_DIM
+        and xy.shape == offs.shape
         else 0
     )
     if n_fin < MIN_AFFINE_ANCHORS:

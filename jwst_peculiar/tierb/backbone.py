@@ -61,7 +61,6 @@ class BackboneConfig:
     dec_depth: int = 4
     dec_dim: int = 384
     dec_heads: int = 6
-    patch_size: int = 8
     patch_size_core: int = 8
     patch_size_wide: int = 8
     readout_layers: tuple[int, ...] = (12, 18, 24)
@@ -117,13 +116,11 @@ class BackboneConfig:
             )
         return stream_id * n_c, n_c, self.core_grid_side, self.patch_size_core
 
-    def rope_coords(
-        self, device: torch.device, dtype: torch.dtype = torch.float32
-    ) -> torch.Tensor:
+    def rope_coords(self, device: torch.device) -> torch.Tensor:
         """Build physical axial RoPE coordinates matching this backbone geometry."""
         return unified_physical_rope_coords(
             device,
-            dtype,
+            torch.float32,
             num_band_tokens=self.num_band_tokens,
             patch_size_core=self.patch_size_core,
             patch_size_wide=self.patch_size_wide,
@@ -988,9 +985,7 @@ def _cached_axial_rope(
     rope = None if capturing else cache.get(key)
     if rope is None:
         with torch.no_grad():
-            rope = _precompute_axial_rope(
-                cfg.rope_coords(device, torch.float32), head_dim
-            )
+            rope = _precompute_axial_rope(cfg.rope_coords(device), head_dim)
         if not capturing:
             cache[key] = rope
     return rope
@@ -1019,15 +1014,17 @@ class JWSTFoundationBackbone(nn.Module):
         self.flux_unit_njy = nn.Parameter(torch.ones(()), requires_grad=False)
         self._rope_cache: dict[tuple[str, int], RopeTable] = {}
 
-    def compile_blocks(self) -> None:
-        """Compile fixed-shape Transformer blocks in place and preserve state_dict."""
+    def compile_blocks(
+        self, *, include_heads: bool = True, dynamic: bool | None = None
+    ) -> None:
+        """Compile Transformer blocks in place and preserve state_dict keys."""
         for blk in self.blocks:
-            blk.compile(mode="default")
-        if self.cfg.stem_version == "v7":
+            blk.compile(mode="default", dynamic=dynamic)
+        if include_heads and self.cfg.stem_version == "v7":
             for blk in self.jepa_predictor.blocks:
-                blk.compile(mode="default")
+                blk.compile(mode="default", dynamic=dynamic)
             for blk in self.decoder.blocks:
-                blk.compile(mode="default")
+                blk.compile(mode="default", dynamic=dynamic)
 
     def predict_jepa(
         self,
@@ -1086,6 +1083,7 @@ class JWSTFoundationBackbone(nn.Module):
         *,
         spatial_mask: torch.Tensor | None = None,
         return_readouts: bool = True,
+        compact: bool = True,
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]:
         """Encode packed inputs and return (final_tokens, readout_layers, pad_valid)."""
         tokens, pad_valid = self.stem(packed, spatial_mask=spatial_mask)
@@ -1093,7 +1091,7 @@ class JWSTFoundationBackbone(nn.Module):
             self._rope_cache, self.cfg, device=tokens.device, head_dim=self.head_dim
         )
         wanted = set(self.cfg.readout_layers) if return_readouts else set()
-        if not self.training and spatial_mask is None:
+        if compact and not self.training and spatial_mask is None:
             h, readouts = self._run_blocks_compact(
                 tokens, pad_valid, rope=rope, wanted=wanted
             )
@@ -1143,22 +1141,47 @@ def read_safetensors_metadata(path: Path) -> dict[str, str]:
     return dict(meta) if meta else {}
 
 
+def _validate_backbone_meta(path: Path, meta: dict[str, Any], *, preset: str) -> None:
+    ckpt_preset = meta.get("preset")
+    if isinstance(ckpt_preset, str) and ckpt_preset and ckpt_preset != preset:
+        msg = f"{path} was exported for preset {ckpt_preset!r}, not {preset!r}."
+        raise ValueError(msg)
+    exp = BACKBONE_PRESETS.get(preset)
+    if exp is None:
+        return
+    stem_ver = meta.get("stem_version")
+    if isinstance(stem_ver, str) and stem_ver and stem_ver != exp.stem_version:
+        msg = (
+            f"{path} records stem_version={stem_ver!r}, "
+            f"expected {exp.stem_version!r} for {preset!r}."
+        )
+        raise ValueError(msg)
+    raw_patch = meta.get("patch_size_core")
+    if raw_patch not in (None, ""):
+        try:
+            got_patch = int(raw_patch)
+        except (TypeError, ValueError) as exc:
+            msg = f"{path} has invalid patch_size_core={raw_patch!r}."
+            raise ValueError(msg) from exc
+        if got_patch != exp.patch_size_core:
+            msg = (
+                f"{path} records patch_size_core={got_patch}, "
+                f"expected {exp.patch_size_core} for {preset!r}."
+            )
+            raise ValueError(msg)
+
+
 def _extract_backbone_state(path: Path, *, preset: str) -> dict[str, torch.Tensor]:
     if path.suffix == ".safetensors":
-        ckpt_preset = read_safetensors_metadata(path).get("preset")
-        if ckpt_preset and ckpt_preset != preset:
-            msg = f"{path} was exported for preset {ckpt_preset!r}, not {preset!r}."
-            raise ValueError(msg)
-        if not ckpt_preset:
+        meta = read_safetensors_metadata(path)
+        _validate_backbone_meta(path, meta, preset=preset)
+        if not meta.get("preset"):
             sys.stderr.write(
                 f"[backbone] {path} has no preset metadata; skipping preset check.\n"
             )
         return load_file(str(path), device="cpu")
     st = cast("dict[str, Any]", torch.load(path, map_location="cpu", weights_only=True))
-    ckpt_preset = st.get("preset")
-    if isinstance(ckpt_preset, str) and ckpt_preset and ckpt_preset != preset:
-        msg = f"{path} was trained for preset {ckpt_preset!r}, not {preset!r}."
-        raise ValueError(msg)
+    _validate_backbone_meta(path, st, preset=preset)
     ema = cast("dict[str, Any]", st.get("ema_shadow", st.get("ema", {})))
     shadow = cast("dict[str, torch.Tensor]", ema.get("shadow", {}))
     student = cast("dict[str, torch.Tensor]", st.get("student", {}))

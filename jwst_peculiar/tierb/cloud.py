@@ -6,6 +6,7 @@ This module also includes the Stage 0/1/2 runner.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 from dataclasses import dataclass, replace
 from email.message import Message
@@ -23,10 +24,11 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, cast
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 
 import huggingface_hub
 from huggingface_hub import CommitOperationAdd
@@ -41,8 +43,17 @@ from typing_extensions import override
 from jwst_peculiar.config import written
 from jwst_peculiar.tierb.autopilot import (
     MAX_WALL_SECONDS,
-    SESSION_START_ENV,
     WALL_STOP_EXIT_CODE,
+    session_elapsed_sec,
+)
+from jwst_peculiar.tierb.autopilot import (
+    SESSION_START_ENV as SESSION_START_ENV,  # noqa: PLC0414 PEP 484 re-export.
+)
+from jwst_peculiar.tierb.autopilot import (
+    hf_retry as hf_retry,  # noqa: PLC0414 PEP 484 re-export.
+)
+from jwst_peculiar.tierb.autopilot import (
+    is_transient_hf_error as is_transient_hf_error,  # noqa: PLC0414 PEP 484 re-export.
 )
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
@@ -72,7 +83,7 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
 DEFAULT_FIFO_SLOTS = 8
 CKPT_INTERVAL_SECONDS = 35.0 * 60.0
@@ -82,7 +93,6 @@ FP24_REL_BAR = 1e-4
 BF16_REL_BAR = 1e-2
 SMOKE_SHARDS = 6
 SENTINEL_COUNT = 3
-SW_NUM_TOKENS = 64
 PATCH_SIDE = 8
 CROSS_ARM_SW_PROB = 0.15
 CROSS_ARM_TOTAL_PROB = 0.30
@@ -135,9 +145,15 @@ class TrainOptions:
 
 def configure_cuda_runtime() -> None:
     """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.set_float32_matmul_precision("high")
+    # PyTorch 2.9+ Inductor forbids mixing legacy allow_tf32 with fp32_precision.
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        if hasattr(torch.backends.cudnn, "fp32_precision"):
+            torch.backends.cudnn.fp32_precision = "tf32"
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     if torch.cuda.is_available():
         # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
         if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
@@ -261,20 +277,77 @@ def hf_token_for_repo(repo_id: str) -> str | None:
     return _hf_token_for_url(f"https://huggingface.co/{repo_id.strip('/')}/")
 
 
+class _NoNetrcSession(requests.Session):
+    """HTTP session that keeps proxy settings while blocking .netrc credential leaks."""
+
+    @override
+    def prepare_request(self, request: requests.Request) -> requests.PreparedRequest:
+        saved = self.trust_env
+        self.trust_env = False
+        try:
+            return super().prepare_request(request)
+        finally:
+            self.trust_env = saved
+
+    @override
+    def rebuild_auth(
+        self, prepared_request: requests.PreparedRequest, response: requests.Response
+    ) -> None:
+        headers = prepared_request.headers
+        if (
+            "Authorization" in headers
+            and response.request.url is not None
+            and prepared_request.url is not None
+            and self.should_strip_auth(response.request.url, prepared_request.url)
+        ):
+            del headers["Authorization"]
+
+
+class _SessionBox:
+    __slots__ = ("__weakref__", "session")
+
+    def __init__(self, session: requests.Session) -> None:
+        self.session = session
+
+
 _DOWNLOAD_TLS = threading.local()
+_SESS_LOCK = threading.Lock()
+_ALL_SESSIONS: set[requests.Session] = set()
+_HTTP_TIMEOUT = (15, 60)
+
+
+def _reap_session(sess: requests.Session) -> None:
+    with _SESS_LOCK:
+        _ALL_SESSIONS.discard(sess)
+    with contextlib.suppress(Exception):
+        sess.close()
+
+
+@atexit.register
+def _close_all_download_sessions() -> None:
+    with _SESS_LOCK:
+        live = list(_ALL_SESSIONS)
+        _ALL_SESSIONS.clear()
+    for sess in live:
+        with contextlib.suppress(Exception):
+            sess.close()
 
 
 def _download_session() -> requests.Session:
-    sess = getattr(_DOWNLOAD_TLS, "session", None)
-    if sess is None:
-        sess = requests.Session()
+    box = cast("_SessionBox | None", getattr(_DOWNLOAD_TLS, "box", None))
+    if box is None:
+        sess = _NoNetrcSession()
         sess.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         sess.headers.update({"User-Agent": "jwst-tierb/1.0"})
-        _DOWNLOAD_TLS.session = sess
-    return sess
+        box = _SessionBox(sess)
+        with _SESS_LOCK:
+            _ALL_SESSIONS.add(sess)
+        weakref.finalize(box, _reap_session, sess)
+        _DOWNLOAD_TLS.box = box
+    return box.session
 
 
 def _fetch_file_url(
@@ -303,7 +376,7 @@ def _fetch_http_url(
         hdrs["Authorization"] = auth
     try:
         with _download_session().get(
-            url, headers=hdrs, stream=True, timeout=120
+            url, headers=hdrs, stream=True, timeout=_HTTP_TIMEOUT
         ) as resp:
             resp.raise_for_status()
             expected = resp.headers.get("Content-Length")
@@ -323,6 +396,22 @@ def _fetch_http_url(
     return expected, encoding
 
 
+def _parse_content_length(expected: str | None) -> int | None:
+    if expected is None:
+        return None
+    parts = [p.strip() for p in expected.split(",") if p.strip()]
+    if not parts:
+        return None
+    if len(set(parts)) > 1:
+        msg = f"Conflicting Content-Length header: {expected!r}"
+        raise OSError(msg)
+    try:
+        size = int(parts[0])
+    except ValueError:
+        return None
+    return size if size >= 0 else None
+
+
 def _fetch_once(
     req: urllib.request.Request,
     tmp: Path,
@@ -339,12 +428,13 @@ def _fetch_once(
         encoding = None
     else:
         expected, encoding = _fetch_http_url(req, tmp, stop=stop)
-    if expected is not None and (encoding or "").strip().lower() in {"", "identity"}:
-        got_size = tmp.stat().st_size
-        exp_size = int(expected)
-        if got_size != exp_size:
-            msg = f"Shard download size mismatch: {got_size} != {exp_size}"
-            raise OSError(msg)
+    if (encoding or "").strip().lower() in {"", "identity"}:
+        exp_size = _parse_content_length(expected)
+        if exp_size is not None:
+            got_size = tmp.stat().st_size
+            if got_size != exp_size:
+                msg = f"Shard download size mismatch: {got_size} != {exp_size}"
+                raise OSError(msg)
     tmp.replace(dst)
 
 
@@ -373,7 +463,7 @@ def _build_download_request(url: str) -> urllib.request.Request:
 def download_file(url: str, dst: Path, *, stop: threading.Event | None = None) -> None:
     """Download `url` atomically to `dst` with retries and Content-Length checks."""
     req = _build_download_request(url)
-    tmp = dst.with_name(f"{dst.name}.tmp")
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     dst.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(8):
         try:
@@ -412,76 +502,74 @@ def bf16_autocast(device: torch.device) -> torch.amp.autocast:
     )
 
 
-_T = TypeVar("_T")
-_TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 520, 522, 524})
+def safe_symlink(src: Path, dst: Path) -> None:
+    """Replace an existing symlink or file at `dst` with a symlink to `src`."""
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    dst.symlink_to(src)
 
 
-def _httpx_transient(exc: BaseException) -> bool | None:
-    try:
-        hx = importlib.import_module("httpx")
-    except ModuleNotFoundError:
-        return None
-    if isinstance(exc, getattr(hx, "HTTPStatusError", ())):
-        resp = getattr(exc, "response", None)
-        code = getattr(resp, "status_code", None)
-        return isinstance(code, int) and code in _TRANSIENT_HTTP_CODES
-    t_types = tuple(
-        t
-        for name in ("TransportError", "TimeoutException", "RequestError")
-        if isinstance(t := getattr(hx, name, None), type)
+def _prune_xet_and_fifo(work_dir: Path) -> None:
+    xet_dirs = [
+        *(Path(v) for k in ("HF_XET_CACHE",) if (v := os.environ.get(k))),
+        *(Path(v) / "xet" for k in ("HF_HOME",) if (v := os.environ.get(k))),
+        Path.home() / ".cache" / "huggingface" / "xet",
+        work_dir / "phys_repo" / ".cache",
+    ]
+    for cache_dir in dict.fromkeys(xet_dirs):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+    for fp in work_dir.glob("fifo_*"):
+        shutil.rmtree(fp, ignore_errors=True)
+
+
+def _prune_stale_run_caches(work_dir: Path, active_run_dir: Path | None) -> None:
+    runs_dir = work_dir / "runs"
+    if not runs_dir.is_dir():
+        return
+    active_res = active_run_dir.resolve() if active_run_dir is not None else None
+    for run_sub in runs_dir.iterdir():
+        if not run_sub.is_dir():
+            continue
+        if active_res is not None and run_sub.resolve() == active_res:
+            continue
+        for pat in ("fifo_*", "phys_merged"):
+            for stale in run_sub.glob(pat):
+                shutil.rmtree(stale, ignore_errors=True)
+
+
+def ensure_disk_headroom(
+    work_dir: Path,
+    *,
+    min_free_gb: float = 45.0,
+    active_run_dir: Path | None = None,
+    label: str = "DISK",
+) -> float:
+    """Prune transient caches when free disk drops below `min_free_gb`."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(work_dir).free / 1e9
+    if free_gb >= min_free_gb:
+        return free_gb
+    _prune_xet_and_fifo(work_dir)
+    _prune_stale_run_caches(work_dir, active_run_dir)
+    free_after = shutil.disk_usage(work_dir).free / 1e9
+    inductor_dir = work_dir / "inductor_cache"
+    if free_after < 20.0 and inductor_dir.is_dir():  # noqa: PLR2004 Acute pressure only.
+        shutil.rmtree(inductor_dir, ignore_errors=True)
+        free_after = shutil.disk_usage(work_dir).free / 1e9
+    sys.stderr.write(
+        f"[{label}] Pruned caches: free {free_gb:.1f} -> {free_after:.1f} GiB\n"
     )
-    return True if (t_types and isinstance(exc, t_types)) else None
-
-
-def _http_status_transient(exc: BaseException) -> bool:
-    resp = getattr(exc, "response", None)
-    code = getattr(resp, "status_code", None)
-    return isinstance(code, int) and code in _TRANSIENT_HTTP_CODES
-
-
-def is_transient_hf_error(exc: BaseException) -> bool:
-    """Return True iff `exc` is a retryable HF Hub / httpx / hf_xet / net blip."""
-    if isinstance(exc, (HfHubHTTPError, requests.HTTPError)):
-        return _http_status_transient(exc)
-    if (hx_res := _httpx_transient(exc)) is not None:
-        return hx_res
-    net_err = (
-        requests.Timeout,
-        requests.ConnectionError,
-        TimeoutError,
-        ConnectionError,
-    )
-    if isinstance(exc, net_err):
-        return True
-    mod = type(exc).__module__.lower()
-    msg = str(exc).lower()
-    return ("hf_xet" in mod or "xet" in mod) and not any(
-        tok in msg for tok in ("401", "403", "404", "unauthorized", "forbidden")
-    )
-
-
-def hf_retry(fn: Callable[[], _T], *, label: str = "hf", max_attempts: int = 5) -> _T:
-    """Retry transient HF Hub / httpx / hf_xet operations with backoff."""
-    n_tries = max(1, int(max_attempts))
-    for attempt in range(n_tries):
-        try:
-            return fn()
-        except Exception as exc:
-            if attempt + 1 >= n_tries or not is_transient_hf_error(exc):
-                raise
-            wait_s = min(60.0, 2.0 * (2**attempt))
-            sys.stderr.write(
-                f"[tierb.cloud] {label} transient error ({type(exc).__name__}: {exc}); "
-                f"retrying in {wait_s:.0f}s ({attempt + 1}/{n_tries})\n"
-            )
-            sys.stderr.flush()
-            time.sleep(wait_s)
-    msg = f"{label} retry loop exited unexpectedly"
-    raise RuntimeError(msg)
+    sys.stderr.flush()
+    return free_after
 
 
 def download_hf_file(
-    hf_repo: str, filename: str, *, repo_type: str = "model"
+    hf_repo: str,
+    filename: str,
+    *,
+    repo_type: str = "model",
+    force_download: bool = False,
 ) -> Path | None:
     """Download one file from an HF repo, returning None when absent."""
     token = hf_token_for_repo(hf_repo)
@@ -493,6 +581,7 @@ def download_hf_file(
                     filename=filename,
                     repo_type=repo_type,
                     token=token,
+                    force_download=force_download,
                 ),
                 label=f"hf_download:{filename}",
             )
@@ -517,7 +606,12 @@ def upload_hf_files(
             raise FileNotFoundError(msg)
         ops.append(CommitOperationAdd(path_in_repo=fp.name, path_or_fileobj=str(fp)))
     api = huggingface_hub.HfApi(token=hf_token_for_repo(hf_repo))
-    api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+    hf_retry(
+        lambda: api.create_repo(
+            repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+        ),
+        label="hf_create_repo",
+    )
     hf_retry(
         lambda: api.create_commit(
             repo_id=hf_repo,
@@ -528,11 +622,21 @@ def upload_hf_files(
         label="hf_upload_files",
     )
     if squash_message is not None:
-        api.super_squash_history(
-            repo_id=hf_repo,
-            repo_type="model",
-            commit_message=squash_message,
-        )
+        try:
+            hf_retry(
+                lambda: api.super_squash_history(
+                    repo_id=hf_repo,
+                    repo_type="model",
+                    commit_message=squash_message,
+                ),
+                label="hf_squash_history",
+            )
+        except Exception as exc:  # noqa: BLE001 Non-fatal squash failure must not abort upload.
+            sys.stderr.write(
+                f"[tierb.cloud] WARNING: super_squash_history failed for {hf_repo}: "
+                f"{exc}\n"
+            )
+            sys.stderr.flush()
 
 
 FifoItem = tuple[Path, bool] | BaseException | None
@@ -593,7 +697,7 @@ def url_basename(url: str) -> str:
     local_p = local_file_url_path(url)
     if local_p is not None:
         return local_p.name
-    return urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+    return urllib.parse.unquote(urllib.parse.urlsplit(url).path).rsplit("/", 1)[-1]
 
 
 def _resolve_local_shard(url: str) -> Path | None:
@@ -686,10 +790,11 @@ def _fifo_producer(
     except BaseException as exc:  # noqa: BLE001 Propagate the worker failure.
         put_stop_aware(buf, stop, exc)
     finally:
-        if (sess := getattr(_DOWNLOAD_TLS, "session", None)) is not None:
-            _DOWNLOAD_TLS.session = None
-            with contextlib.suppress(Exception):
-                sess.close()
+        if (
+            box := cast("_SessionBox | None", getattr(_DOWNLOAD_TLS, "box", None))
+        ) is not None:
+            _DOWNLOAD_TLS.box = None
+            _reap_session(box.session)
         put_stop_aware(buf, stop, None)
 
 
@@ -700,11 +805,13 @@ def stream_shards_fifo(
     max_slots: int = DEFAULT_FIFO_SLOTS,
     downloader: Callable[[str, Path], None] | None = None,
     stop: threading.Event | None = None,
-) -> Iterator[Path]:
+) -> Generator[Path, None, None]:
     """Stream shards via a bounded FIFO, unlinking downloaded copies after yield."""
+    local_stop: threading.Event = _LinkedStop(stop)
+    if local_stop.is_set():
+        return
     fifo_dir.mkdir(parents=True, exist_ok=True)
     buf: queue.Queue[FifoItem] = queue.Queue(maxsize=max_slots)
-    local_stop: threading.Event = _LinkedStop(stop)
     fetch = (
         partial(download_file, stop=local_stop) if downloader is None else downloader
     )
@@ -738,29 +845,18 @@ def stream_shards_fifo(
         local_stop.set()
         drain_queue(buf, on_item=_unlink_fifo_item)
         worker.join(timeout=5.0)
+        if worker.is_alive():
+            sys.stderr.write(
+                f"[tierb.cloud] WARNING: FIFO producer still active for {fifo_dir} "
+                "after 5.0s join timeout\n"
+            )
+            sys.stderr.flush()
         drain_queue(buf, on_item=_unlink_fifo_item)
 
 
 def _session_start_monotonic(now_mono: float) -> float:
-    raw = os.environ.get(SESSION_START_ENV, "").strip()
-    if not raw:
-        return now_mono
-    try:
-        epoch = float(raw)
-    except ValueError:
-        sys.stderr.write(
-            f"[cloud] Ignoring invalid {SESSION_START_ENV}={raw!r}; "
-            "using per-process wall clock.\n"
-        )
-        return now_mono
-    now_wall = time.time()
-    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > now_wall:
-        sys.stderr.write(
-            f"[cloud] Ignoring out-of-range {SESSION_START_ENV}={raw!r}; "
-            "using per-process wall clock.\n"
-        )
-        return now_mono
-    return now_mono - (now_wall - epoch)
+    elapsed = session_elapsed_sec(warn_prefix="cloud")
+    return now_mono if elapsed is None else now_mono - elapsed
 
 
 class AtomicCheckpointSyncer:
@@ -809,7 +905,7 @@ class AtomicCheckpointSyncer:
     def save_atomic(self, writer: Callable[[Path], None]) -> Path:
         """Write a temporary checkpoint, replace the latest atomically, and sync."""
         self.local_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.local_dir / "ckpt_latest.tmp"
+        tmp = self.local_dir / f"ckpt_latest.{os.getpid()}.{threading.get_ident()}.tmp"
         dst = self.local_dir / "ckpt_latest.pt"
         try:
             writer(tmp)
@@ -822,20 +918,18 @@ class AtomicCheckpointSyncer:
         except Exception as exc:
             if self._thread is not None or _is_permanent_sync_error(exc):
                 # Keep the fresh local checkpoint before surfacing the error.
-                with contextlib.suppress(OSError):
-                    tmp.replace(dst)
+                _preserve_failed_replace(tmp, dst)
                 raise
             self._consecutive_failures += 1
             if self._consecutive_failures > 2:  # noqa: PLR2004 Fail after 3 consecutive sync errors.
-                with contextlib.suppress(OSError):
-                    tmp.replace(dst)
+                _preserve_failed_replace(tmp, dst)
                 raise
             sys.stderr.write(
                 f"[tierb.cloud] previous sync failed "
                 f"({self._consecutive_failures}/3): {exc}\n"
             )
             sys.stderr.flush()
-        tmp.replace(dst)
+        _preserve_failed_replace(tmp, dst, raise_on_error=True)
         self.t_last_ckpt = time.monotonic()
         if self.sync_fn is not None:
             self._sync_error = None
@@ -884,19 +978,51 @@ def _is_permanent_sync_error(exc: BaseException) -> bool:
     return False
 
 
+def _preserve_failed_replace(
+    tmp: Path, dst: Path, *, raise_on_error: bool = False
+) -> None:
+    try:
+        tmp.replace(dst)
+    except OSError as replace_exc:
+        rec = dst.with_name(
+            f"{dst.stem}.recovery.{os.getpid()}.{threading.get_ident()}{dst.suffix}"
+        )
+        try:
+            tmp.replace(rec)
+            sys.stderr.write(
+                f"[tierb.cloud] WARNING: could not replace {dst} ({replace_exc}); "
+                f"preserved checkpoint at {rec}\n"
+            )
+        except OSError as rec_exc:
+            sys.stderr.write(
+                f"[tierb.cloud] WARNING: could not replace {dst} ({replace_exc}) "
+                f"or preserve {tmp} at {rec} ({rec_exc})\n"
+            )
+        sys.stderr.flush()
+        if raise_on_error:
+            raise
+
+
 def _remote_ckpt_step(hf_repo: str, token: str | None) -> int | None:
     try:
         meta_path = Path(
-            huggingface_hub.hf_hub_download(
-                repo_id=hf_repo,
-                filename="ckpt_step.json",
-                repo_type="model",
-                token=token,
+            hf_retry(
+                lambda: huggingface_hub.hf_hub_download(
+                    repo_id=hf_repo,
+                    filename="ckpt_step.json",
+                    repo_type="model",
+                    token=token,
+                    force_download=True,
+                ),
+                label="hf_ckpt_step",
             )
         )
+    except RemoteEntryNotFoundError:
+        return None
+    try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
         return int(data["step"]) if isinstance(data, dict) and "step" in data else None
-    except (OSError, ValueError, TypeError):
+    except (ValueError, TypeError):
         return None
 
 
@@ -904,7 +1030,12 @@ def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
     token = hf_token_for_repo(hf_repo)
     api = huggingface_hub.HfApi(token=token)
     if hf_repo not in created:
-        api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+        hf_retry(
+            lambda: api.create_repo(
+                repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+            ),
+            label="hf_create_repo",
+        )
         created.add(hf_repo)
     local_step = (
         _ckpt_step(src) if src.name == "ckpt_latest.pt" and src.is_file() else -1
@@ -918,30 +1049,39 @@ def _upload_to_hf(src: Path, hf_repo: str, created: set[str]) -> None:
             )
             raise _PermanentSyncError(msg)
         step_bytes = json.dumps({"step": local_step}).encode("utf-8")
-        api.create_commit(
-            repo_id=hf_repo,
-            repo_type="model",
-            commit_message=f"Checkpoint step {local_step}",
-            operations=[
-                CommitOperationAdd(path_in_repo=src.name, path_or_fileobj=str(src)),
-                CommitOperationAdd(
-                    path_in_repo="ckpt_step.json", path_or_fileobj=step_bytes
-                ),
-            ],
+        hf_retry(
+            lambda: api.create_commit(
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message=f"Checkpoint step {local_step}",
+                operations=[
+                    CommitOperationAdd(path_in_repo=src.name, path_or_fileobj=str(src)),
+                    CommitOperationAdd(
+                        path_in_repo="ckpt_step.json", path_or_fileobj=step_bytes
+                    ),
+                ],
+            ),
+            label="hf_ckpt_commit",
         )
     else:
-        api.upload_file(
-            path_or_fileobj=str(src),
-            path_in_repo=src.name,
-            repo_id=hf_repo,
-            repo_type="model",
+        hf_retry(
+            lambda: api.upload_file(
+                path_or_fileobj=str(src),
+                path_in_repo=src.name,
+                repo_id=hf_repo,
+                repo_type="model",
+            ),
+            label=f"hf_upload:{src.name}",
         )
     if src.name == "ckpt_latest.pt":
         try:
-            api.super_squash_history(
-                repo_id=hf_repo,
-                repo_type="model",
-                commit_message="Squash rolling checkpoint LFS history",
+            hf_retry(
+                lambda: api.super_squash_history(
+                    repo_id=hf_repo,
+                    repo_type="model",
+                    commit_message="Squash rolling checkpoint LFS history",
+                ),
+                label="hf_squash_ckpt",
             )
         except Exception as exc:  # noqa: BLE001 Non-fatal squash failure must still be visible.
             sys.stderr.write(
@@ -1001,8 +1141,11 @@ def _ckpt_step(path: Path) -> int:
 
 def _hf_restore_candidate(hf_repo: str, local_step: int) -> Path | None:
     token = hf_token_for_repo(hf_repo)
-    huggingface_hub.HfApi(token=token).create_repo(
-        repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+    hf_retry(
+        lambda: huggingface_hub.HfApi(token=token).create_repo(
+            repo_id=hf_repo, repo_type="model", private=True, exist_ok=True
+        ),
+        label="hf_restore_create_repo",
     )
     if local_step >= 0:
         remote_step = _remote_ckpt_step(hf_repo, token)
@@ -1010,11 +1153,15 @@ def _hf_restore_candidate(hf_repo: str, local_step: int) -> Path | None:
             return None
     with contextlib.suppress(RemoteEntryNotFoundError):
         return Path(
-            huggingface_hub.hf_hub_download(
-                repo_id=hf_repo,
-                filename="ckpt_latest.pt",
-                repo_type="model",
-                token=token,
+            hf_retry(
+                lambda: huggingface_hub.hf_hub_download(
+                    repo_id=hf_repo,
+                    filename="ckpt_latest.pt",
+                    repo_type="model",
+                    token=token,
+                    force_download=True,
+                ),
+                label="hf_restore_ckpt",
             )
         )
     return None
@@ -1464,14 +1611,14 @@ def _forward_engine1_loss(  # noqa: PLR0913, PLR0914 Engine 1 forward collects e
     sp_mask = _sample_jepa_spatial_mask(s_packed, device, cfg=cfg)
     s_packed = _drop_leaking_twins(s_packed, sp_mask, cfg=cfg)
     tgt_stream, tgt_idx = _select_recon_stream(s_packed, packed)
-    coords = cfg.rope_coords(device, torch.float32)
+    coords = cfg.rope_coords(device)
     with bf16_autocast(device):
         s_tok, _, pad_valid = student.forward_tokens(
             s_packed, spatial_mask=sp_mask, return_readouts=False
         )
         with torch.no_grad():
             t_tok, _, t_pad_valid = teacher.forward_tokens(
-                packed, spatial_mask=None, return_readouts=False
+                packed, spatial_mask=None, return_readouts=False, compact=False
             )
         u_pred = student.decoder.decode_band(
             student.decoder.encode_tokens(s_tok, coords, pad_valid=pad_valid),
@@ -2164,7 +2311,7 @@ def train_steps(
         )
         if opts.compile_trunk and device.type == "cuda":
             state.student.compile_blocks()
-            state.teacher.compile_blocks()
+            state.teacher.compile_blocks(include_heads=False)
         completed, last_loss, wall_stopped = _run_training_loop(
             state, syncer, max_steps=max_steps, device=device, opts=opts
         )
@@ -2206,11 +2353,15 @@ def _resolve_shard_manifest(
     if manifest is not None or not hf_shard_repo:
         return manifest
     return Path(
-        huggingface_hub.hf_hub_download(
-            repo_id=hf_shard_repo,
-            filename="shard_manifest.json",
-            repo_type="dataset",
-            token=hf_token_for_repo(hf_shard_repo),
+        hf_retry(
+            lambda: huggingface_hub.hf_hub_download(
+                repo_id=hf_shard_repo,
+                filename="shard_manifest.json",
+                repo_type="dataset",
+                token=hf_token_for_repo(hf_shard_repo),
+                force_download=True,
+            ),
+            label="hf_shard_manifest",
         )
     )
 

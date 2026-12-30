@@ -28,6 +28,8 @@ from jwst_peculiar.tierb.harmonize import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import numpy.typing as npt
 
     Floats = npt.NDArray[np.float64]
@@ -69,8 +71,8 @@ _MIN_COINC_BANDS = 2
 _CR_Z_THRESH = 2.5
 _CR_PEAK_Z_THRESH = 3.5
 _CR_MIN_CHI2_PIX = 3.0
-_CR_SUPPORT_SIZE = 3
 _CR_SUPPORT_FRAC = 0.12
+PSF_MASK_THRESH = 0.5
 _SATTERTHWAITE_MIN_STD = 1e-6
 
 
@@ -168,6 +170,13 @@ class _BandFilterCache:
     arc_std: float
     curved_mean: float
     curved_std: float
+    eta_corr: float
+
+
+class _ArcGateOpts(NamedTuple):
+    iso_ratio: float
+    pt_mask_size: int
+    has_core: bool | Callable[[], bool]
 
 
 @lru_cache(maxsize=16)
@@ -810,10 +819,6 @@ def _border_sigma_table(w_pt: Floats, r_mat: Floats) -> Floats:
     return table
 
 
-def _psd_from_autocorr(rk: Floats) -> Floats:
-    return np.maximum(np.real(np.fft.rfft2(_centered_fft_pad(rk))), PREWHITEN_PSD_FLOOR)
-
-
 def _bartlett_taper_autocorr(rk: Floats) -> Floats:
     """Apply a 2D Bartlett taper so sky pedestals do not distort the PSD."""
     kh, kw = rk.shape
@@ -866,7 +871,14 @@ def _cached_band_filters(
 ) -> _BandFilterCache:
     rk_raw = np.frombuffer(rk_bytes, dtype=np.float64).reshape(rk_shape)
     # Taper only for PSD design. Raw rk gives the true correlated variance.
-    psd = _psd_from_autocorr(floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw)))
+    psd = np.maximum(
+        np.real(
+            np.fft.rfft2(
+                _centered_fft_pad(floor_autocorr_psd(_bartlett_taper_autocorr(rk_raw)))
+            )
+        ),
+        PREWHITEN_PSD_FLOOR,
+    )
     r_mat = _build_autocorr_matrix(rk_raw, PREWHITEN_KERNEL_SIZE)
     pk = _gaussian_psf_kernel(fwhm_q)
     w_pt = _prewhiten_kernel(pk, psd)
@@ -890,6 +902,7 @@ def _cached_band_filters(
         arc_std=arc[2],
         curved_mean=curved[1],
         curved_std=curved[2],
+        eta_corr=_bartlett_eta_corr(rk_raw),
     )
 
 
@@ -951,6 +964,20 @@ def _box_sum_sat(arr: Floats, size: int) -> Floats:
     )
 
 
+def _box_sum_sat_3d(arr: Floats, size: int) -> Floats:
+    _, h, w = arr.shape
+    half = size // 2
+    padded = np.pad(arr, ((0, 0), (half + 1, half), (half + 1, half)), mode="constant")
+    sat = np.cumsum(np.cumsum(padded, axis=1), axis=2)
+    return np.asarray(
+        sat[:, size : size + h, size : size + w]
+        - sat[:, :h, size : size + w]
+        - sat[:, size : size + h, :w]
+        + sat[:, :h, :w],
+        dtype=np.float64,
+    )
+
+
 def _bartlett_eta_corr(r_k: Floats) -> float:
     rk = np.asarray(r_k, dtype=np.float64)
     kh, kw = rk.shape
@@ -962,14 +989,20 @@ def _bartlett_eta_corr(r_k: Floats) -> float:
     return max(1.0, float(np.sum(bart * (rk**2))))
 
 
-def _satterthwaite_chi2_z(
-    z_band: Floats, valid: npt.NDArray[np.bool_], r_k: Floats
+def _satterthwaite_chi2_z_3d(
+    z_clean: Floats,
+    valid: npt.NDArray[np.bool_],
+    eta_arr: Floats,
 ) -> Floats:
-    """Compute a Bartlett-weighted Satterthwaite Wilson-Hilferty patch chi2 Z-map."""
-    eta_corr = _bartlett_eta_corr(r_k)
-    sum_z2 = _box_sum_sat(np.where(valid, z_band**2, 0.0), PATCH_CHI2_SIZE)
-    cnt = _box_sum_sat(valid.astype(np.float64), PATCH_CHI2_SIZE)
-    nu_eff = np.maximum(cnt / eta_corr, 1.0)
+    """Vectorised 3D Satterthwaite Wilson-Hilferty patch chi2 Z-map (bit-exact)."""
+    _, h, w = z_clean.shape
+    sum_z2 = _box_sum_sat_3d(z_clean * z_clean, PATCH_CHI2_SIZE)
+    cnt = (
+        np.broadcast_to(_cached_box_area(h, w, PATCH_CHI2_SIZE), z_clean.shape)
+        if bool(valid.all())
+        else _box_sum_sat_3d(valid.astype(np.float64), PATCH_CHI2_SIZE)
+    )
+    nu_eff = np.maximum(cnt / eta_arr[:, None, None], 1.0)
     x_ratio = np.maximum(sum_z2 / np.maximum(cnt, 1.0), 1e-9)
     two_over_9nu = 2.0 / (9.0 * nu_eff)
     wh = (np.cbrt(x_ratio) - (1.0 - two_over_9nu)) / np.sqrt(two_over_9nu)
@@ -1096,16 +1129,24 @@ def _cached_all_valid_masks(
     ones_b = np.ones((h, w), dtype=bool)
     ones_f = np.ones((h, w), dtype=np.float64)
     pk_size = _gaussian_psf_kernel(fwhm_q).shape[0]
-    pt_ok = _pt_coverage_mask(ones_b, ones_f, fwhm_q=fwhm_q, pk_size=pk_size)
-    box_area = _cached_box_area(h, w, PREWHITEN_KERNEL_SIZE)
-    kw_area = float(PREWHITEN_KERNEL_SIZE * PREWHITEN_KERNEL_SIZE)
-    small = h < PREWHITEN_KERNEL_SIZE or w < PREWHITEN_KERNEL_SIZE
-    border_only = np.asarray(pt_ok & (not small) & (box_area < kw_area - 0.5), bool)
-    hole_mask = np.asarray(pt_ok & small, bool)
-    full_ok = np.asarray(pt_ok & ~border_only & ~hole_mask, bool)
-    for arr in (pt_ok, border_only, hole_mask, full_ok):
+    masks = _partial_valid_pt_masks(ones_b, ones_f, fwhm_q=fwhm_q, pk_size=pk_size)
+    for arr in masks:
         arr.setflags(write=False)
-    return pt_ok, border_only, hole_mask, full_ok
+    return masks
+
+
+def clear_e3c_caches() -> None:
+    """Free cached E3C FFT filter banks and geometry grids at stage boundaries."""
+    for cached_fn in (
+        _cached_band_filters,
+        _cached_bank_fft,
+        _cached_pk_fft,
+        _cached_box_area,
+        _cached_all_valid_masks,
+        _radial_ring_groups,
+        _arc_mc_normals,
+    ):
+        cached_fn.cache_clear()
 
 
 def _partial_valid_pt_masks(
@@ -1196,7 +1237,7 @@ def _band_whitened_maps(
     rk: Floats,
     fwhm_px: float,
     curved_arcs: bool = False,
-) -> tuple[Floats, Floats, Floats, Floats, npt.NDArray[np.bool_], float]:
+) -> tuple[Floats, Floats, Floats, npt.NDArray[np.bool_], float, float]:
     rk64 = np.ascontiguousarray(rk, dtype=np.float64)
     rk_key = (rk64.tobytes(), (rk64.shape[0], rk64.shape[1]), round(fwhm_px, 4))
     filt = _cached_band_filters(*rk_key)
@@ -1220,9 +1261,9 @@ def _band_whitened_maps(
         s_pt,
         s_arc,
         s_arc_iso,
-        _satterthwaite_chi2_z(z_clean, valid_band, rk64),
         full_ok,
         float(np.sum(filt.w_pt[pad:-pad, pad:-pad] * filt.pk)) / filt.sig_pt,
+        filt.eta_corr,
     )
 
 
@@ -1244,18 +1285,27 @@ def _compute_z_res(
         valid &= np.isfinite(ve)
         var_tot = var_tot + np.where(np.isfinite(ve), np.maximum(ve, 0.0), 0.0)
     sig = np.sqrt(np.maximum(var_tot, MIN_VALID_VAR))
-    return np.where(valid, (f_arr - fh_arr) / sig, 0.0), valid, sig
+    safe_diff = np.where(valid, f_arr, 0.0) - np.where(valid, fh_arr, 0.0)
+    return np.where(valid, safe_diff / sig, 0.0), valid, sig
 
 
 def _peak_chromatic_excess(s_pt: Floats, gain: Floats, fwhm_arr: Floats) -> Float32s:
     # Gate chromatic excess to local point-source peaks so wavelength-dependent
     # PSF wings of achromatic stars do not fake off-centre colour anomalies.
-    # Unsubtracted companions within 5-6 px of a much brighter star can be masked.
+    # Evaluating chromatic_excess strictly on the sparse peak pixels is bit-exact.
     tot = np.sum(s_pt**2, axis=0)
     peak = (tot > 0.0) & (tot == maximum_filter(tot, size=5))
-    return np.where(peak, chromatic_excess(s_pt, gain, np.log(fwhm_arr)), 0.0).astype(
-        np.float32
-    )
+    ys, xs = np.nonzero(peak)
+    out = np.zeros(tot.shape, dtype=np.float32)
+    if ys.size == 0:
+        return out
+    vals = chromatic_excess(
+        s_pt[:, ys, xs][:, None, :],
+        gain[:, ys, xs][:, None, :],
+        np.log(fwhm_arr),
+    )[0]
+    out[ys, xs] = vals.astype(np.float32)
+    return out
 
 
 def _masked_peak_chrom(
@@ -1284,17 +1334,23 @@ def _run_band_whitening_loop(
 ) -> tuple[Floats, Floats, Floats, Floats, Floats]:
     rk_arr = np.asarray(ctx.autocorr_9x9, dtype=np.float64)
     fwhm_arr = np.asarray(ctx.fwhm_px, dtype=np.float64)
-    s_pt, s_arc, s_arc_iso, z_chi2, gain = (np.zeros_like(z_res) for _ in range(5))
-    for b in range(z_res.shape[0]):
-        s_pt[b], s_arc[b], s_arc_iso[b], z_chi2[b], full_ok, unit = _band_whitened_maps(
-            z_res[b],
-            valid[b],
-            rk=rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr,
-            fwhm_px=float(fwhm_arr[b]),
-            curved_arcs=ctx.curved_arcs,
+    k = z_res.shape[0]
+    s_pt, s_arc, s_arc_iso, gain = (np.zeros_like(z_res) for _ in range(4))
+    eta_arr = np.ones(k, dtype=np.float64)
+    for b in range(k):
+        s_pt[b], s_arc[b], s_arc_iso[b], full_ok, unit, eta_arr[b] = (
+            _band_whitened_maps(
+                z_res[b],
+                valid[b],
+                rk=rk_arr[b] if rk_arr.ndim == NDIM_3D else rk_arr,
+                fwhm_px=float(fwhm_arr[b]),
+                curved_arcs=ctx.curved_arcs,
+            )
         )
         # Skip border and hole-adjacent pixels whose clipped PSF would fake a trough.
         gain[b] = np.where(full_ok, unit / sig[b], 0.0)
+    z_clean = np.where(valid, z_res, 0.0)
+    z_chi2 = _satterthwaite_chi2_z_3d(z_clean, valid, eta_arr)
     return s_pt, s_arc, s_arc_iso, z_chi2, gain
 
 
@@ -1391,6 +1447,50 @@ def psf_support_mask(
     return np.asarray(~cr_halo, dtype=bool)
 
 
+def _second_same_sign(arr: Floats) -> Floats:
+    return np.asarray(
+        np.maximum(
+            np.sort(np.maximum(arr, 0.0), axis=0)[-2],
+            np.sort(np.maximum(-arr, 0.0), axis=0)[-2],
+        ),
+        dtype=np.float64,
+    )
+
+
+def gate_arc_map(
+    s_arc: Floats,
+    s_arc_iso: Floats,
+    *,
+    iso_ratio: float,
+    pt_mask_size: int,
+) -> Floats:
+    """Suppress isotropic point-source leakage in a 3D arc response stack."""
+    return np.asarray(
+        np.where(
+            s_arc
+            > iso_ratio
+            * maximum_filter(s_arc_iso, size=(1, pt_mask_size, pt_mask_size)),
+            s_arc,
+            0.0,
+        ),
+        dtype=np.float64,
+    )
+
+
+def resolve_psf_ok_mask(
+    maps: dict[str, Float32s],
+    *,
+    fwhm_px: npt.NDArray[np.floating[Any]] | None = None,
+) -> tuple[npt.NDArray[np.bool_], bool]:
+    """Return `(psf_ok, has_premasked)` from an Engine 3C map bundle."""
+    if "psf_ok" in maps:
+        return np.asarray(maps["psf_ok"] > PSF_MASK_THRESH, dtype=bool), True
+    return (
+        psf_support_mask(np.asarray(maps["z_res"], dtype=np.float64), fwhm_px=fwhm_px),
+        False,
+    )
+
+
 def _satterthwaite_m_eff(s_pt: Floats, mask_2d: npt.NDArray[np.bool_]) -> float:
     k = s_pt.shape[0]
     if k <= 1:
@@ -1401,10 +1501,7 @@ def _satterthwaite_m_eff(s_pt: Floats, mask_2d: npt.NDArray[np.bool_]) -> float:
     # Trim strong multi-band coincidence peaks (coinc > 3.0) so bright arcs/SNe
     # do not self-correlate bands and artificially deflate m_eff.
     if k >= _MIN_COINC_BANDS:
-        coinc = np.maximum(
-            np.sort(np.maximum(flat, 0.0), axis=0)[-2],
-            np.sort(np.maximum(-flat, 0.0), axis=0)[-2],
-        )
+        coinc = _second_same_sign(flat)
         bg = flat[:, coinc <= 3.0]  # noqa: PLR2004 Trim >=3-sigma multi-band peaks.
         if bg.shape[1] >= MIN_RING_PIX:
             flat = bg
@@ -1430,10 +1527,7 @@ def _xband_coinc_score(
     near = s_pt[:, near_mask]
     if near.shape[1] == 0:
         return 0.0
-    coinc = np.maximum(
-        np.sort(np.maximum(near, 0.0), axis=0)[-2],
-        np.sort(np.maximum(-near, 0.0), axis=0)[-2],
-    )
+    coinc = _second_same_sign(near)
     n_act = int(np.sum(np.std(near, axis=1) > _SATTERTHWAITE_MIN_STD))
     if n_act < _MIN_COINC_BANDS:
         return 0.0
@@ -1452,40 +1546,48 @@ def _cr_proof_arc_and_chi2(
     psf_ok: npt.NDArray[np.bool_],
     *,
     near_mask: npt.NDArray[np.bool_],
-    arc_opts: tuple[float, int, bool],
+    arc_opts: _ArcGateOpts,
 ) -> tuple[float, float]:
-    s_arc = np.asarray(maps["s_arc"], dtype=np.float64)
-    s_arc_iso = np.asarray(maps["s_arc_iso"], dtype=np.float64)
-    z_chi2_psf = np.where(psf_ok, np.asarray(maps["z_chi2"], dtype=np.float64), 0.0)
-    z_res = np.asarray(maps["z_res"], dtype=np.float64)
-    k = s_arc.shape[0]
-    arc_gated = np.where(
-        s_arc
-        > arc_opts[0] * maximum_filter(s_arc_iso, size=(1, arc_opts[1], arc_opts[1])),
-        s_arc,
-        0.0,
+    arc_gated = gate_arc_map(
+        np.asarray(maps["s_arc"], dtype=np.float64),
+        np.asarray(maps["s_arc_iso"], dtype=np.float64),
+        iso_ratio=arc_opts.iso_ratio,
+        pt_mask_size=arc_opts.pt_mask_size,
     )
+    k = arc_gated.shape[0]
+    has_near = bool(np.any(near_mask))
     arc_clean = np.where(
         psf_ok
         | (np.sum(arc_gated > _CR_Z_THRESH, axis=0) >= _MIN_COINC_BANDS)[None, :, :],
         arc_gated,
         0.0,
     )
-    chi2_pix = np.stack([
-        _box_sum_sat(
-            (np.abs(z_res[b]) > _CR_Z_THRESH).astype(np.float64), PATCH_CHI2_SIZE
+    arc_in = float(np.max(arc_clean[:, near_mask])) if has_near else 0.0
+    arc_all = float(np.max(arc_clean)) if arc_clean.size > 0 else 0.0
+    if arc_all > arc_in:
+        core_ok = (
+            bool(arc_opts.has_core())
+            if callable(arc_opts.has_core)
+            else bool(arc_opts.has_core)
         )
-        for b in range(k)
-    ])
+        arc_peak = arc_all if core_ok else arc_in
+    else:
+        arc_peak = arc_in
+    if not has_near:
+        return _ev_deflate(arc_peak, float(k)), 0.0
+    z_chi2_psf = np.where(psf_ok, np.asarray(maps["z_chi2"], dtype=np.float64), 0.0)
+    chi2_pix = _box_sum_sat_3d(
+        (np.abs(np.asarray(maps["z_res"], dtype=np.float64)) > _CR_Z_THRESH).astype(
+            np.float64
+        ),
+        PATCH_CHI2_SIZE,
+    )
     chi2_ok = psf_ok & (
         (chi2_pix >= _CR_MIN_CHI2_PIX)
         | (np.sum(z_chi2_psf > _CR_Z_THRESH, axis=0) >= _MIN_COINC_BANDS)[None, :, :]
     )
     return (
-        _ev_deflate(
-            float(np.max(arc_clean if arc_opts[2] else arc_clean[:, near_mask])),
-            float(k),
-        ),
+        _ev_deflate(arc_peak, float(k)),
         _ev_deflate(
             float(np.max(np.where(chi2_ok, z_chi2_psf, 0.0)[:, near_mask])), float(k)
         ),
@@ -1499,7 +1601,7 @@ def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundl
     chrom_inner_mask: npt.NDArray[np.bool_],
     arc_iso_ratio: float = 1.5,
     arc_pt_mask_size: int = 21,
-    has_core: bool = True,
+    has_core: bool | Callable[[], bool] = True,
     beam_chrom: float = 0.0,
     fwhm_px: npt.NDArray[np.floating[Any]] | None = None,
 ) -> Float32s:
@@ -1508,23 +1610,21 @@ def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundl
     k = s_pt.shape[0]
     if k == 0:
         return np.zeros(E3C_NUM_COLS, dtype=np.float32)
-    has_premasked = "psf_ok" in maps
-    psf_ok = (
-        np.asarray(maps["psf_ok"] > 0.5, dtype=bool)  # noqa: PLR2004 Bool mask stored as float32.
-        if has_premasked
-        else psf_support_mask(
-            np.asarray(maps["z_res"], dtype=np.float64), fwhm_px=fwhm_px
-        )
-    )
+    psf_ok, has_premasked = resolve_psf_ok_mask(maps, fwhm_px=fwhm_px)
     s_pt_clean = np.where(psf_ok, s_pt, 0.0)
-    m_eff = _satterthwaite_m_eff(s_pt_clean, near_mask)
-    s_pt_xband = _xband_coinc_score(s_pt_clean, near_mask, m_eff)
-    s_pt_intra = _ev_deflate(float(np.max(np.abs(s_pt_clean)[:, near_mask])), float(k))
+    s_pt_xband = _xband_coinc_score(
+        s_pt_clean, near_mask, _satterthwaite_m_eff(s_pt_clean, near_mask)
+    )
+    s_pt_intra = (
+        _ev_deflate(float(np.max(np.abs(s_pt_clean)[:, near_mask])), float(k))
+        if bool(np.any(near_mask))
+        else 0.0
+    )
     s_arc_best, z_chi2_best = _cr_proof_arc_and_chi2(
         maps,
         psf_ok,
         near_mask=near_mask,
-        arc_opts=(arc_iso_ratio, arc_pt_mask_size, has_core),
+        arc_opts=_ArcGateOpts(arc_iso_ratio, arc_pt_mask_size, has_core),
     )
     chrom_ok = (
         (np.sum(psf_ok, axis=0) >= min(k, MIN_CHROM_BANDS))
@@ -1535,8 +1635,16 @@ def summarize_e3c_v7(  # noqa: PLR0913 Summary inputs mirror Engine 3C map bundl
         chrom_ok &= np.take_along_axis(
             psf_ok, np.argmax(np.abs(s_pt), axis=0)[None], axis=0
         )[0]
-    off_chrom = float(np.max(np.where(chrom_ok, np.abs(maps["s_chrom"]), 0.0)))
     return np.array(
-        [s_pt_xband, s_pt_intra, s_arc_best, z_chi2_best, max(off_chrom, beam_chrom)],
+        [
+            s_pt_xband,
+            s_pt_intra,
+            s_arc_best,
+            z_chi2_best,
+            max(
+                float(np.max(np.where(chrom_ok, np.abs(maps["s_chrom"]), 0.0))),
+                beam_chrom,
+            ),
+        ],
         dtype=np.float32,
     )

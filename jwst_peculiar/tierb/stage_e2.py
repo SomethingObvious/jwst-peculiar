@@ -39,7 +39,7 @@ from jwst_peculiar.tierb.cloud import (
 )
 from jwst_peculiar.tierb.harmonize import SplitManifest, chord_from_arcsec, sky_xyz
 from jwst_peculiar.tierb.harvest import (
-    DEFAULT_BLIND_HOLDOUTS,
+    ALL_BLIND_HOLDOUTS,
     collate_packed,
     iter_tar_npz,
     unpack_sample_dict,
@@ -167,7 +167,7 @@ def load_nirspec_records(
     """Load non-blind NIRSpec 1D spectrum records from a tar shard manifest."""
     urls = _shuffled_shard_urls(manifest_path, split)
     pairs = [(f"{split}_{i:04d}.tar", u) for i, u in enumerate(urls)]
-    guard = SplitManifest(list(DEFAULT_BLIND_HOLDOUTS))
+    guard = SplitManifest(list(ALL_BLIND_HOLDOUTS))
     records: list[SpecRecord] = []
     n_locked = 0
     capped = False

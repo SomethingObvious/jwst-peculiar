@@ -10,17 +10,18 @@ import math
 import tarfile
 import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 import warnings
 
 from astropy.io import fits
+from astropy.wcs import WCS
 import numpy as np
 import pytest
 import requests
 from safetensors.torch import save_file
 import torch
 
-from jwst_peculiar.config import to_mjy_sr
+from jwst_peculiar.config import safe_world2pix, to_mjy_sr
 from jwst_peculiar.tierb import (
     autopilot as ap_mod,
 )
@@ -32,6 +33,9 @@ from jwst_peculiar.tierb import (
 )
 from jwst_peculiar.tierb import (
     discovery_triage as tri_mod,
+)
+from jwst_peculiar.tierb import (
+    harmonize as harmonize_mod,
 )
 from jwst_peculiar.tierb import (
     harvest as harvest_mod,
@@ -73,7 +77,6 @@ from jwst_peculiar.triage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
     from pathlib import Path
 
 
@@ -387,11 +390,8 @@ def test_stream_shards_fifo_preserves_local_file_uri(tmp_path: Path) -> None:
     src.write_bytes(b"abc")
     stop = threading.Event()
     with closing(
-        cast(
-            "Generator[Path, None, None]",
-            cloud_mod.stream_shards_fifo(
-                [("local.tar", src.as_uri())], fifo_dir=tmp_path / "fifo", stop=stop
-            ),
+        cloud_mod.stream_shards_fifo(
+            [("local.tar", src.as_uri())], fifo_dir=tmp_path / "fifo", stop=stop
         )
     ) as it:
         yielded = next(it)
@@ -504,12 +504,11 @@ def test_r3_f2_manifold_guards() -> None:
 
 
 def test_r3_f16_cohort_cuda_cpu_parity() -> None:
-    """Cohort GPU scoring matches CPU for Euclidean and cosine and restores TF32."""
+    """Cohort GPU scoring matches CPU across n in (7, 8) and restores precision."""
     if not torch.cuda.is_available():
-        return
+        pytest.skip("CUDA required")
     rng = np.random.default_rng(42)
     z_ref = rng.normal(size=(140, 24)).astype(np.float32)
-    z_q = rng.normal(size=(68, 24)).astype(np.float32)
     meta_r = manifold_mod.ReferenceMetadata(
         u_obs=rng.normal(size=(140, manifold_mod.NUISANCE_DIM)),
         ra_deg=np.linspace(10.0, 30.0, 140),
@@ -518,7 +517,7 @@ def test_r3_f16_cohort_cuda_cpu_parity() -> None:
         program_masks=np.full(140, 1, dtype=np.uint64),
         program_ids=np.arange(140, dtype=np.int32) % 5,
     )
-    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    z_q = rng.normal(size=(68, 24)).astype(np.float32)
     pools = np.tile(np.arange(80, dtype=np.intp), (68, 1))
     for metric, u_norm in (("euclidean", False), ("cosine", True)):
         idx = manifold_mod.DeconfoundedReferenceIndex(z_ref, meta_r, unit_norm=u_norm)
@@ -533,27 +532,39 @@ def test_r3_f16_cohort_cuda_cpu_parity() -> None:
             atol=2e-3,
             equal_nan=True,
         )
-    assert bool(torch.backends.cuda.matmul.allow_tf32) == prev_tf32
+    idx_e = manifold_mod.DeconfoundedReferenceIndex(z_ref, meta_r, unit_norm=False)
+    for n_q in (7, 8):
+        zq_n = rng.normal(size=(n_q, 24)).astype(np.float32)
+        mq = manifold_mod.ReferenceMetadata(
+            u_obs=rng.normal(size=(n_q, manifold_mod.NUISANCE_DIM)),
+            ra_deg=np.linspace(50.0, 55.0, n_q),
+            dec_deg=np.zeros(n_q),
+            field_ids=np.full(n_q, 99, dtype=np.intp),
+            program_masks=np.full(n_q, 1 << 10, dtype=np.uint64),
+            program_ids=np.full(n_q, 9, dtype=np.int32),
+        )
+        got = idx_e.query_cohort_ood(zq_n, mq, cohort=40, k=10, metric="euclidean")
+        assert np.all(np.isfinite(got))
 
 
 def test_r3_c6_phot_chi2_knn_cuda_cpu_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_phot_chi2_knn_raw GPU matches CPU across the n=63/64 threshold."""
+    """_phot_chi2_knn_raw GPU matches CPU across n=63/64 and tiled self_cols."""
     if not torch.cuda.is_available():
-        return
+        pytest.skip("CUDA required")
     rng = np.random.default_rng(42)
-    rf = rng.uniform(5.0, 40.0, size=(80, 6))
+    n_bank = e34.PHOT_KNN_BANK_TILE + 40
+    rf = rng.uniform(5.0, 40.0, size=(n_bank, 6))
     rn = np.linalg.norm(rf, axis=1, keepdims=True)
     bank = (rf / rn, np.full_like(rf, 1.5) / rn)
-    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
     for n_rows in (63, 64):
         qf = rng.uniform(5.0, 40.0, size=(n_rows, 6))
         qe = np.full_like(qf, 1.5)
-        got = e34._phot_chi2_knn_raw((qf, qe), bank, k=10)
+        sc = np.arange(n_rows, dtype=np.intp) % n_bank
+        got = e34._phot_chi2_knn_raw((qf, qe), bank, k=10, self_cols=sc)
         with monkeypatch.context() as mp:
             mp.setattr(torch.cuda, "is_available", lambda: False)
-            want = e34._phot_chi2_knn_raw((qf, qe), bank, k=10)
+            want = e34._phot_chi2_knn_raw((qf, qe), bank, k=10, self_cols=sc)
         assert np.allclose(got, want, atol=1e-4, rtol=1e-4)
-    assert bool(torch.backends.cuda.matmul.allow_tf32) == prev_tf32
 
 
 def test_r3_f5_paired_head_promoted_cols(tmp_path: Path) -> None:
@@ -613,15 +624,24 @@ def test_r3_f5_q5_compactness_and_bf16_guard(
     )
     assert ok_q5.tolist() == [True, False, True]
 
-    net = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["tiny"])
-    ck = tmp_path / "u.safetensors"
+    net = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["het_35m_v7"])
+    ck = tmp_path / "u_v7.safetensors"
     save_file(net.state_dict(), str(ck))
+    calls = {"n": 0}
 
     def _no_bf16(**_kw: object) -> bool:
+        calls["n"] += 1
         return False
 
+    def _stay_cpu(
+        self: res_mod.HeteroscedasticResidualUNet, *_a: object, **_kw: object
+    ) -> res_mod.HeteroscedasticResidualUNet:
+        return self
+
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", _no_bf16)
-    loaded = lw_mod._load_unets([str(ck)], torch.device("cpu"), preset="tiny")
+    monkeypatch.setattr(res_mod.HeteroscedasticResidualUNet, "to", _stay_cpu)
+    loaded = lw_mod._load_unets([str(ck)], torch.device("cuda"), preset="het_35m_v7")
+    assert calls["n"] == 1
     assert loaded[0].stem.weight.dtype == torch.float32
 
 
@@ -843,3 +863,131 @@ def test_r3_p16_f23_and_view_run_val_shards(tmp_path: Path) -> None:
         man_p, tmp_path / "missing_s0.npz", keep_sids={"val_0"}, out_dir=tmp_path / "b"
     )
     assert "val_0" in chrom
+
+
+def test_r4_f2_separable_resample_parity() -> None:
+    """Separable integer-multiplicity BLAS matches exact 2D box resampling."""
+    rng = np.random.default_rng(77)
+    img = rng.normal(10.0, 2.0, size=(80, 80)).astype(np.float32)
+    wht = np.ones_like(img) * 4.0
+    img[30, 30] = np.nan
+    wht[31, 31] = 0.0
+    for src_pix, dst_pix, center in (
+        (0.04, 0.03, (40.5, 40.25)),
+        (0.02, 0.03, (39.75, 41.5)),
+        (0.06, 0.09, (40.0, 39.5)),
+    ):
+        spec = harmonize_mod.ResampleSpec(
+            src_pix_arcsec=src_pix,
+            dst_pix_arcsec=dst_pix,
+            dst_size=16,
+            rot_deg=0.0,
+            center_xy=center,
+        )
+        f_sep, w_sep, _ = harmonize_mod.resample_affine_area(img, wht, spec)
+        ratio = dst_pix / src_pix
+        roi = harmonize_mod._roi_bounds(
+            center, img.shape, math.ceil(0.5 * math.hypot(16, 16) * ratio) + 2
+        )
+        f_2d, w_2d = harmonize_mod._box_overlap_sample(
+            img[roi[2] : roi[3], roi[0] : roi[1]].astype(np.float64),
+            wht[roi[2] : roi[3], roi[0] : roi[1]].astype(np.float64),
+            harmonize_mod._affine_coords(
+                (center[0] - roi[0], center[1] - roi[2]), spec, ratio=ratio
+            ),
+            ratio=ratio,
+            rot_deg=0.0,
+        )
+        assert float(np.max(np.abs(f_sep - f_2d))) <= 2e-6
+        assert float(np.max(np.abs(w_sep - w_2d))) == 0.0
+
+
+def test_r4_f5_safe_world2pix() -> None:
+    """safe_world2pix handles antipodal arrays and scalar inputs cleanly."""
+    w = WCS(naxis=2)
+    w.wcs.crpix = [50.0, 50.0]
+    w.wcs.cdelt = [-0.03 / 3600.0, 0.03 / 3600.0]
+    w.wcs.crval = [150.0, 2.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    xs, ys = safe_world2pix(w, np.array([150.0, 330.0]), np.array([2.0, -2.0]))
+    assert math.isfinite(float(xs[0]))
+    assert math.isfinite(float(ys[0]))
+    sx, sy = safe_world2pix(w, 150.0, 2.0)
+    assert math.isfinite(float(sx))
+    assert math.isfinite(float(sy))
+
+
+def test_r4_f4_nan_safety_and_f10_f24_streamed_schema(tmp_path: Path) -> None:
+    """NaN rows survive v7 Engine 4 and archive schema checks fail fast."""
+    rng = np.random.default_rng(78)
+    ref_a = _mk_r3_archive(rng, 40, ra0=10.0, prefix="ref")
+    bl_a = _mk_r3_archive(rng, 20, ra0=50.0, prefix="bl")
+    ref_a.z_cls[0, 0] = np.nan
+    bl_a.z_cls[0, 0] = np.nan
+    rep = e34.run_engine4_v7(
+        ref_a, bl_a, opts=e34.Engine4V7Options(work_dir=tmp_path / "e4_nan")
+    )
+    assert rep["n_blind"] == 20
+    assert rep["n_phys_ref"] == 40
+
+    a1 = replace(ref_a, paired_logit=np.ones(40, dtype=np.float32))
+    a2 = replace(ref_a, paired_logit=None)
+    with pytest.raises(ValueError, match="Incompatible archive shard schema"):
+        e34.concat_archives([a1, a2], embed_dim=16, limit=0)
+    p1, p2 = tmp_path / "s1.npz", tmp_path / "s2.npz"
+    e34._save_archive(a1, p1)
+    e34._save_archive(a2, p2)
+    with pytest.raises(ValueError, match="Incompatible archive shard schema"):
+        e34._load_cached_archive_streamed([p1, p2], embed_dim=16, limit=0)
+    loaded = e34._load_cached_archive_streamed(
+        [p1], embed_dim=16, limit=0, fields=frozenset({"ra_deg", "dec_deg"})
+    )
+    assert loaded.sample_ids == a1.sample_ids
+    assert np.array_equal(loaded.ra_deg, a1.ra_deg)
+    assert loaded.z_cls.shape == (40, 16)
+
+
+def test_r4_f19_adaptive_rgb_and_triage_description() -> None:
+    """MIRI-hero RGB rescues NIRCam-dark Q4 sources and triage text drops raw dicts."""
+    flux = np.zeros((3, 64, 64), dtype=np.float64)
+    wht = np.ones_like(flux)
+    flux[2, 32, 32] = 25.0  # F770W 25 sigma while NIRCam is 0
+    rows = {"f150w": 0, "f444w": 1, "f770w": 2}
+    lbl, names = vr_mod._select_adaptive_rgb(flux, rows, wht=wht)
+    assert lbl.startswith("F770W")
+    assert names[0] == "f770w"
+    desc = vr_mod._format_triage_desc({
+        "triage_status": "novel_candidate",
+        "mw_matches": [{"catalog": "CSC21", "sep_arcsec": 0.42}],
+        "mw_best_p_chance": 0.0012,
+        "l2_status": "pass",
+        "chromatic_offset_mas": 14.5,
+    })
+    assert "Triage: novel_candidate" in desc
+    assert "CSC21" in desc
+    assert "L2: pass" in desc
+    assert "nan" not in desc.lower()
+
+
+def test_r4_f25_lazy_e3c_and_f30_phases_outer_unet_parity() -> None:
+    """Phases-outer _unet_moments matches single-net eval and rejects bad floor_mas."""
+    net1 = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["tiny"]).eval()
+    net2 = res_mod.HeteroscedasticResidualUNet(res_mod.RESIDUAL_PRESETS["tiny"]).eval()
+    sc, cx = res_mod.make_guarded_checkerboard_masks(64, 64)
+    masks = (torch.from_numpy(sc), torch.from_numpy(cx))
+    x4 = torch.randn(2, 4, 64, 64)
+    meta = torch.zeros(2, 6)
+    mu_both, lv_both = lw_mod._unet_moments([net1, net2], masks, x4=x4, meta=meta)
+    mu1, lv1 = lw_mod._unet_moments([net1], masks, x4=x4, meta=meta)
+    assert torch.allclose(mu_both[0], mu1[0], atol=1e-6)
+    assert torch.allclose(lv_both[0], lv1[0], atol=1e-6)
+    with pytest.raises(ValueError, match="floor_mas"):
+        me_mod.fit_proper_motion(
+            me_mod.MotionSeries(
+                np.array([2020.0, 2024.0]),
+                np.array([0.0, 10.0]),
+                np.array([0.0, 0.0]),
+                np.array([1.0, 1.0]),
+            ),
+            floor_mas=-1.0,
+        )

@@ -412,6 +412,94 @@ def _affine_coords(
     return sx, sy
 
 
+_SEP_ROT_TOL = 1e-9
+
+
+def _separable_axis_weights(
+    center_rel: float,
+    *,
+    dst_size: int,
+    ratio: float,
+    roi_len: int,
+    sub_n: int,
+) -> tuple[int, int, Floats] | None:
+    offs = (np.arange(sub_n, dtype=np.float64) + 0.5) / sub_n - 0.5
+    grid = np.arange(dst_size, dtype=np.float64) - (dst_size / 2.0) + 0.5
+    # Compute ROI-relative rounded indices before trimming so odd x0/y0 shifts
+    # preserve exact IEEE-754 half-integer round-to-even ties.
+    idx = np.rint(
+        (center_rel + ratio * grid)[:, None] + (ratio * offs)[None, :]
+    ).astype(np.intp)
+    ok = (idx >= 0) & (idx < roi_len)
+    if not np.any(ok):
+        return None
+    idx_ok = idx[ok]
+    lo, hi = int(np.min(idx_ok)), int(np.max(idx_ok)) + 1
+    mat = np.zeros((dst_size, hi - lo), dtype=np.float64)
+    rows, _ = np.nonzero(ok)
+    np.add.at(mat, (rows, idx_ok - lo), 1.0)
+    return lo, hi, mat
+
+
+def _separable_reduce(
+    a_mat: Floats,
+    b_mat: Floats,
+    *,
+    img_s: Floats,
+    wht_s: Floats,
+    sub_n: int,
+) -> tuple[Float32s, Float32s]:
+    valid = np.isfinite(img_s) & np.isfinite(wht_s) & (wht_s > 0.0)
+    cnt = (a_mat @ valid.astype(np.float64)) @ b_mat.T
+    keep = cnt >= COVERAGE_THRESHOLD * float(sub_n * sub_n)
+    out_f = np.where(
+        keep,
+        ((a_mat @ np.where(valid, img_s, 0.0)) @ b_mat.T) / np.maximum(cnt, 1e-12),
+        0.0,
+    ).astype(np.float32)
+    safe_var = np.where(valid, 1.0 / np.maximum(wht_s, MIN_VALID_WHT), 0.0)
+    eff_var = (((a_mat * a_mat) @ safe_var) @ (b_mat * b_mat).T) / np.maximum(
+        cnt * cnt, 1e-12
+    )
+    out_w = np.where(
+        keep & (eff_var > 0.0),
+        np.clip(1.0 / np.maximum(eff_var, 1e-30), MIN_VALID_WHT, MAX_FINITE_FLUX),
+        0.0,
+    ).astype(np.float32)
+    return out_f, out_w
+
+
+def _box_overlap_separable(
+    img: npt.NDArray[np.floating[Any]],
+    wht: npt.NDArray[np.floating[Any]],
+    *,
+    roi: tuple[int, int, int, int],
+    center_rel: tuple[float, float],
+    spec: tuple[int, float],
+) -> tuple[Float32s, Float32s]:
+    x0, x1, y0, y1 = roi
+    dst_size, ratio = spec
+    sub_n = _choose_sub_n(ratio, 0.0)
+    ax_x = _separable_axis_weights(
+        center_rel[0], dst_size=dst_size, ratio=ratio, roi_len=x1 - x0, sub_n=sub_n
+    )
+    ax_y = _separable_axis_weights(
+        center_rel[1], dst_size=dst_size, ratio=ratio, roi_len=y1 - y0, sub_n=sub_n
+    )
+    if ax_x is None or ax_y is None:
+        z = np.zeros((dst_size, dst_size), dtype=np.float32)
+        return z, z.copy()
+    ys = slice(y0 + ax_y[0], y0 + ax_y[1])
+    xs = slice(x0 + ax_x[0], x0 + ax_x[1])
+    return _separable_reduce(
+        ax_y[2],
+        ax_x[2],
+        img_s=np.asarray(img[ys, xs], dtype=np.float64),
+        wht_s=np.asarray(wht[ys, xs], dtype=np.float64),
+        sub_n=sub_n,
+    )
+
+
 def resample_affine_area(
     img: npt.NDArray[np.floating[Any]],
     wht: npt.NDArray[np.floating[Any]],
@@ -431,6 +519,15 @@ def resample_affine_area(
     if x1 <= x0 or y1 <= y0:
         z = np.zeros((spec.dst_size, spec.dst_size), dtype=np.float32)
         return z, z.copy(), (0.0, 0.0)
+    if abs(spec.rot_deg) < _SEP_ROT_TOL:
+        out_f, out_w = _box_overlap_separable(
+            img,
+            wht,
+            roi=(x0, x1, y0, y1),
+            center_rel=(center[0] - x0, center[1] - y0),
+            spec=(spec.dst_size, ratio),
+        )
+        return out_f, out_w, (0.0, 0.0)
     coords = _affine_coords((center[0] - x0, center[1] - y0), spec, ratio=ratio)
     out_f, out_w = _box_overlap_sample(
         np.asarray(img[y0:y1, x0:x1], dtype=np.float64),
@@ -615,6 +712,7 @@ def calibrate_sky_noise(
     wht_diag: npt.NDArray[np.floating[Any]],
     *,
     inplace: bool = False,
+    compute_autocorr: bool = True,
 ) -> tuple[Float32s, float, Float32s]:
     """Calibrate sky-only W_cal via standardised blank-sky MAD and measure 9x9 R_k."""
     stride = max(1, math.ceil(math.sqrt(img.size / _CALIB_MAX_SAMPLE_PIX)))
@@ -632,13 +730,22 @@ def calibrate_sky_noise(
             1.0,
             identity_autocorr(),
         )
-    z_sub = np.where(sky_sub, f_sub * np.sqrt(np.maximum(w_sub, 0.0)), 0.0)
+    z_sub = np.where(
+        sky_sub,
+        np.where(sky_sub, f_sub, 0.0)
+        * np.sqrt(np.where(sky_sub, np.maximum(w_sub, 0.0), 0.0)),
+        0.0,
+    )
     inner_edges, lut, alpha = _quartile_alpha_params(z_sub, w_sub, sky_sub)
-    autocorr = _measure_crop_autocorr(
-        img,
-        wht_diag,
-        bounds=_autocorr_crop_bounds((img.shape[0], img.shape[1]), sky_sub, stride),
-        calib=(inner_edges, lut),
+    autocorr = (
+        _measure_crop_autocorr(
+            img,
+            wht_diag,
+            bounds=_autocorr_crop_bounds((img.shape[0], img.shape[1]), sky_sub, stride),
+            calib=(inner_edges, lut),
+        )
+        if compute_autocorr
+        else identity_autocorr()
     )
     return (
         _apply_wht_calibration_chunked(wht_diag, inner_edges, lut, inplace=inplace),
@@ -731,11 +838,13 @@ def arcsec_from_chord(chord: float | Floats) -> float | Floats:
     return np.asarray(np.degrees(2.0 * np.arcsin(half)) * 3600.0, dtype=np.float64)
 
 
-@lru_cache(maxsize=8)
-def radius_grid(size: int) -> Floats:
-    """Return a cached read-only radial pixel grid centred on a square stamp."""
-    gy, gx = np.mgrid[:size, :size] - (size - 1) / 2.0
-    rad = np.asarray(np.hypot(gx, gy), dtype=np.float64)
+@lru_cache(maxsize=16)
+def radius_grid(size: int, width: int | None = None) -> Floats:
+    """Return a cached read-only radial grid centred on a `(size, width)` stamp."""
+    w = size if width is None else width
+    gy = np.arange(size, dtype=np.float64) - (size - 1) / 2.0
+    gx = np.arange(w, dtype=np.float64) - (w - 1) / 2.0
+    rad = np.asarray(np.hypot(gx[None, :], gy[:, None]), dtype=np.float64)
     rad.setflags(write=False)
     return rad
 

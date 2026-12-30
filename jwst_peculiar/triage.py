@@ -10,7 +10,7 @@ MAP determinantal point processes.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 import warnings
 
 import numpy as np
@@ -180,14 +180,13 @@ def _fit_gpd_unit(u: Floats) -> tuple[float, float] | None:
             if clamped == 0.0 and shape <= 0.0:
                 shape, scale = 0.0, float(np.mean(u))
             elif clamped != shape:
-                init_scale = max(float(np.mean(u)), -clamped * 1.05 + 1e-3)
+                init_scale = max(float(np.mean(u)), 1e-3)
                 shape, _, scale = genpareto.fit(
                     u, fc=clamped, floc=0.0, scale=init_scale
                 )
         except (ValueError, RuntimeError):
             return None
-    bad_support = shape < 0.0 and -scale / shape <= 1.0
-    if not (np.isfinite(shape) and np.isfinite(scale) and scale > 0.0) or bad_support:
+    if not (np.isfinite(shape) and np.isfinite(scale) and scale > 0.0):
         return None
     return float(shape), float(scale)
 
@@ -658,22 +657,31 @@ def _allocate_subqueue_quotas(
     return [(name, quotas[name]) for name, _ in active if quotas[name] > 0]
 
 
+class _DppCtx(NamedTuple):
+    emb: npt.NDArray[np.floating[Any]]
+    quality_weight: float
+    group_ids: npt.NDArray[np.integer[Any]] | None
+
+
 def _pick_unseen_dpp(
     scores: Floats,
     taken: set[int],
     *,
     k: int,
-    dpp_ctx: tuple[
-        npt.NDArray[np.floating[Any]], float, npt.NDArray[np.integer[Any]] | None
-    ],
+    dpp_ctx: _DppCtx,
 ) -> list[int]:
     if k <= 0:
         return []
-    emb, qw, group_ids = dpp_ctx
     sc = scores.copy()
     if taken:
         sc[list(taken)] = -np.inf
-    picks = greedy_dpp(sc, emb, k=k, quality_weight=qw, group_ids=group_ids)
+    picks = greedy_dpp(
+        sc,
+        dpp_ctx.emb,
+        k=k,
+        quality_weight=dpp_ctx.quality_weight,
+        group_ids=dpp_ctx.group_ids,
+    )
     taken.update(picks)
     return picks
 
@@ -699,19 +707,16 @@ def _backfill_subqueues(
     *,
     taken: set[int],
     shortfall: int,
-    dpp_ctx: tuple[
-        npt.NDArray[np.floating[Any]], float, npt.NDArray[np.integer[Any]] | None
-    ],
+    dpp_ctx: _DppCtx,
 ) -> None:
     if shortfall <= 0 or not lanes:
         return
-    for i, (name, picks, _) in enumerate(lanes):
+    for name, picks, _ in lanes:
         if shortfall <= 0:
             break
         extra = _pick_unseen_dpp(clean_map[name], taken, k=shortfall, dpp_ctx=dpp_ctx)
         if extra:
             picks.extend(extra)
-            lanes[i] = (name, picks, clean_map[name])
             shortfall -= len(extra)
 
 
@@ -734,7 +739,23 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
 
     Returns:
         DataFrame with columns `index`, `lane`, `score`, and `rank`.
+
+    Raises:
+        ValueError: If `audit_frac` is outside `[0, 1]` or mask lengths mismatch.
     """
+    if not (math.isfinite(audit_frac) and 0.0 <= audit_frac <= 1.0):
+        msg = f"audit_frac must be finite in [0, 1], got {audit_frac!r}."
+        raise ValueError(msg)
+    n_rows = len(emb)
+    if quarantine is not None and len(quarantine) != n_rows:
+        msg = f"quarantine length {len(quarantine)} does not match emb length {n_rows}."
+        raise ValueError(msg)
+    if audit_scores is not None and len(audit_scores) != n_rows:
+        msg = (
+            f"audit_scores length {len(audit_scores)} does not match "
+            f"emb length {n_rows}."
+        )
+        raise ValueError(msg)
     clean_map = {
         name: np.asarray(vals, dtype=np.float64)
         for name, vals in channel_scores.items()
@@ -755,7 +776,7 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
         n_audit_target = min(len(flagged), total, max(1, round(total * audit_frac)))
     clean_budget = max(0, total - n_audit_target)
     taken: set[int] = set()
-    dpp_ctx = (emb, quality_weight, group_ids)
+    dpp_ctx = _DppCtx(emb=emb, quality_weight=quality_weight, group_ids=group_ids)
     lanes: list[tuple[str, list[int], Floats]] = []
     for name, quota in _allocate_subqueue_quotas(
         clean_map, clean_budget, PHENOMENON_QUEUE_SHARES

@@ -176,13 +176,17 @@ def read_paired_head_promoted_cols(path: Path) -> tuple[bool, ...] | None:
         return None
     n_out = int(meta.get("num_outputs", "1"))
     vals = json.loads(raw)
-    if not isinstance(vals, list) or len(vals) != n_out:
+    if (
+        not isinstance(vals, list)
+        or len(vals) != n_out
+        or not all(isinstance(v, bool) for v in vals)
+    ):
         msg = (
             f"{path} has malformed promoted_cols metadata {raw!r} "
             f"for num_outputs={n_out}."
         )
         raise ValueError(msg)
-    return tuple(bool(v) for v in vals)
+    return tuple(vals)
 
 
 def load_paired_head(

@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import contextlib
 from contextlib import closing
+import ctypes
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 import hashlib
@@ -20,15 +21,17 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import warnings
 import zipfile
 import zlib
 
 import numpy as np
+from numpy.lib import format as np_format
 from safetensors.torch import save_file
-from scipy.ndimage import gaussian_filter, label, maximum_filter
+from scipy.ndimage import gaussian_filter, label
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from scipy.stats import binom, chi2, norm, rankdata
@@ -81,6 +84,7 @@ from jwst_peculiar.tierb.harmonize import (
     sky_xyz,
 )
 from jwst_peculiar.tierb.harvest import (
+    MIN_MULTIBAND_COUNT,
     STREAM_LW_PIX,
     STREAM_WIDE_PIX,
     SW_MAX_UM,
@@ -93,6 +97,7 @@ from jwst_peculiar.tierb.hst_sidecar import (
     HST_BANDS,
     load_hst_sidecar,
     merge_hst_with_jwst_sed,
+    validate_hst_sidecar,
 )
 from jwst_peculiar.tierb.manifold import (
     NUISANCE_DIM,
@@ -108,6 +113,7 @@ from jwst_peculiar.tierb.manifold import (
     ReferenceMetadata,
     SAESteerResult,
     complete_sed_subset,
+    cuda_exact_fp32_matmul,
 )
 from jwst_peculiar.tierb.residuals import (
     E3C_COLS,
@@ -116,12 +122,15 @@ from jwst_peculiar.tierb.residuals import (
     RESIDUAL_PRESETS,
     HeteroscedasticResidualUNet,
     LocalizationContext,
+    UnetRawBatch,
     azimuthal_host_subtract,
     chromatic_excess,
+    clear_e3c_caches,
     direct_heteroscedastic_nll,
+    gate_arc_map,
     make_guarded_checkerboard_masks,
     prepare_unet_inputs,
-    psf_support_mask,
+    resolve_psf_ok_mask,
     summarize_e3c_v7,
     unet_aleatoric_variance,
     whitened_localization_maps,
@@ -140,7 +149,6 @@ from jwst_peculiar.triage import evt_surprise, split_budget_queue
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Generator,
         Iterable,
         Iterator,
         Mapping,
@@ -348,6 +356,7 @@ TENSION_SPLITS = 3
 TENSION_MAX_REF_ROWS = 50_000
 MIRI_MIN_REF_ROWS = 100
 MIRI_MIN_REF_FIELDS = 2
+NIRCAM_DARK_MIN_BANDS = 2
 TOP_SHORTLIST = 200
 FLAGGED_PREVIEW = 50
 COMPONENT_NAMES = (
@@ -435,6 +444,41 @@ class ExtractOptions:
     model_loader: (
         Callable[[], tuple[JWSTFoundationBackbone, tuple[Any, ...]]] | None
     ) = None
+    load_fields: frozenset[str] | None = None
+
+
+def _field_from_sample_id(sid: str) -> str:
+    return sid.rsplit("_", 1)[0].removesuffix("_gold")
+
+
+def _survey_prefix(name: str) -> str:
+    return name.removesuffix("_v6").split("-", 1)[0]
+
+
+def _system_ram_gib() -> float:
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    return float(line.split()[1]) / (1024.0 * 1024.0)
+        except (OSError, ValueError, IndexError):
+            return 0.0
+    if sys.platform == "win32":
+        buf = ctypes.create_string_buffer(64)
+        struct.pack_into("<I", buf, 0, 64)
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None and windll.kernel32.GlobalMemoryStatusEx(buf):
+            return float(struct.unpack_from("<Q", buf, 8)[0]) / float(1024**3)
+    return 0.0
+
+
+def _is_valid_npz(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if zipfile.is_zipfile(path):
+        return True
+    path.unlink(missing_ok=True)
+    return False
 
 
 @dataclass(frozen=True)
@@ -511,7 +555,7 @@ def _build_het_step_inputs(
         (x4, meta),
         cx_m[None, None, :, :],
         model_cfg,
-        raw=(flux, wht, b_idx, s_id),
+        raw=UnetRawBatch(flux, wht, b_idx, s_id),
         ctx_opts=(None, E3_SHIFT_AUG_MAX_PX),
     )
     return _HetStepBatch(
@@ -584,7 +628,7 @@ def _restore_e3_ckpt(
 ) -> tuple[int, float]:
     src = ckpt.path if ckpt.path.is_file() else None
     if src is None and ckpt.hf_repo:
-        src = download_hf_file(ckpt.hf_repo, ckpt.path.name)
+        src = download_hf_file(ckpt.hf_repo, ckpt.path.name, force_download=True)
     if src is None:
         return 0, float("nan")
     raw = torch.load(src, map_location="cpu", weights_only=True)
@@ -775,17 +819,14 @@ def train_engine3_het(  # noqa: PLR0913 Training controls are keyword-only.
     run_seed = resume_seed(seed, start_step)
     torch.manual_seed(run_seed)
     cb_masks = make_guarded_checkerboard_masks(64, 64)
-    b_iter = cast(
-        "Generator[PackedBandInputs, None, None]",
-        iter_packed_shard_batches(
-            manifest_path,
-            fifo_dir=work_dir / "fifo_e3",
-            batch_size=(
-                batch_size if batch_size is not None else (2 if preset == "tiny" else 8)
-            ),
-            split="train",
-            seed=run_seed,
+    b_iter = iter_packed_shard_batches(
+        manifest_path,
+        fifo_dir=work_dir / "fifo_e3",
+        batch_size=(
+            batch_size if batch_size is not None else (2 if preset == "tiny" else 8)
         ),
+        split="train",
+        seed=run_seed,
     )
     with closing(b_iter):
         last_loss, last_good, wall_stopped = _run_e3_loop(
@@ -1011,7 +1052,9 @@ def _spike_anisotropy(
     # A saturated core has zero weight in every band, so its S/N cannot be tested.
     if not np.all(cover[radius_grid(len(cover)) <= 2.0]):  # noqa: PLR2004 2-px core radius.
         return 1.0
-    band_snr = np.where(valid, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
+    band_snr = np.where(
+        valid, np.where(valid, flux, 0.0) * np.sqrt(np.where(valid, wht, 0.0)), -np.inf
+    )
     snr = np.where(cover, np.max(band_snr, axis=0), 0.0)
     base_art = max(
         _mosaic_edge_score(cover),
@@ -1403,7 +1446,9 @@ def _center_het_host(flux: AnyFloats, host: AnyFloats, wht: AnyFloats) -> Floats
 
 def _has_core_flux(flux: AnyFloats, wht: AnyFloats) -> bool:
     valid_c = (wht > 0.0) & np.isfinite(flux)
-    band_snr = np.where(valid_c, flux * np.sqrt(np.maximum(wht, 0.0)), -np.inf)
+    safe_f = np.where(valid_c, flux, 0.0)
+    safe_w = np.where(valid_c, wht, 0.0)
+    band_snr = np.where(valid_c, safe_f * np.sqrt(safe_w), -np.inf)
     return (
         _min_band_empty_score(
             band_snr,
@@ -1424,11 +1469,7 @@ def _clean_beam_chrom(
 ) -> float:
     """Drop bands with a central 5x5 CR flag before computing beam chromatic excess."""
     bp_clean = np.array(bp, dtype=np.float64, copy=True)
-    psf_ok = (
-        maps["psf_ok"] > 0.5  # noqa: PLR2004 Precomputed boolean mask stored as float32.
-        if "psf_ok" in maps
-        else psf_support_mask(np.asarray(maps["z_res"], dtype=np.float64), fwhm_px=fwhm)
-    )
+    psf_ok, _ = resolve_psf_ok_mask(maps, fwhm_px=fwhm)
     psf_ok_c = psf_ok[:, 30:35, 30:35]
     for b_i, lam_b in enumerate(lam_um.tolist()):
         if not bool(np.all(psf_ok_c[b_i])):
@@ -1449,26 +1490,83 @@ def _summarize_e3c_legacy(
     off_chrom = float(
         np.max(np.abs(maps["s_chrom"][near & (rad >= E3C_CHROM_INNER_PX)]))
     )
-    arc_gated = np.where(
-        maps["s_arc"]
-        > ARC_ISO_RATIO
-        * maximum_filter(
-            maps["s_arc_iso"],
-            size=(1, ARC_PT_MASK_SIZE, ARC_PT_MASK_SIZE),
-        ),
-        maps["s_arc"],
-        0.0,
+    arc_gated = gate_arc_map(
+        np.asarray(maps["s_arc"], dtype=np.float64),
+        np.asarray(maps["s_arc_iso"], dtype=np.float64),
+        iso_ratio=ARC_ISO_RATIO,
+        pt_mask_size=ARC_PT_MASK_SIZE,
     )
+    arc_in = float(np.max(arc_gated[:, near]))
+    arc_all = float(np.max(arc_gated))
+    arc_peak = arc_all if arc_all > arc_in and _has_core_flux(flux, wht) else arc_in
     return np.array(
         [
             float(np.max(np.abs(maps["s_pt"][:, near]))),
-            float(
-                np.max(arc_gated if _has_core_flux(flux, wht) else arc_gated[:, near])
-            ),
+            arc_peak,
             float(np.max(maps["z_chi2"][:, near])),
             max(off_chrom, _beam_chromatic_excess(bp)),
         ],
         dtype=np.float32,
+    )
+
+
+def _score_e3c_from_core_arrays(  # noqa: PLR0913 Pure-NumPy E3C worker entry point.
+    flux: Float32s,
+    wht: Float32s,
+    streams: Ints,
+    *,
+    fwhm: Floats,
+    lam_um: Floats,
+    band_phot: AnyFloats,
+    autocorr_9x9: Floats | None = None,
+    host: tuple[AnyFloats, AnyFloats] | None = None,
+    sky_alpha: Floats | None = None,
+    e3c_v7: bool = False,
+) -> Float32s:
+    """Compute 4-D legacy or 5-D v7 E3C scores strictly from NumPy arrays."""
+    if len(flux) == 0:
+        return np.zeros(E3C_NUM_COLS if e3c_v7 else 4, dtype=np.float32)
+    if host is not None and (
+        host[0].shape != flux.shape or host[1].shape != flux.shape
+    ):
+        msg = (
+            f"Expected host arrays of shape {flux.shape}, "
+            f"got {host[0].shape} and {host[1].shape}."
+        )
+        raise ValueError(msg)
+    wht_s = _scale_wht_by_alpha(wht, streams, sky_alpha)
+    rk = (
+        identity_autocorr().astype(np.float64) if autocorr_9x9 is None else autocorr_9x9
+    )
+    if rk.ndim == 3:  # noqa: PLR2004 A 3D stack holds one kernel per stream.
+        rk = rk[streams]
+    maps = whitened_localization_maps(
+        flux,
+        azimuthal_host_subtract(flux, wht_s)
+        if host is None
+        else _center_het_host(flux, host[0], wht_s),
+        wht_s,
+        ctx=LocalizationContext(
+            autocorr_9x9=rk,
+            fwhm_px=np.clip(fwhm, E3C_FWHM_MIN_PX, E3C_FWHM_MAX_PX),
+            var_epi=None if host is None else host[1],
+            lam_um=lam_um if e3c_v7 else None,
+            curved_arcs=e3c_v7,
+            support_fwhm_px=fwhm if e3c_v7 else None,
+        ),
+    )
+    if not e3c_v7:
+        return _summarize_e3c_legacy(maps, flux, wht_s, bp=band_phot)
+    rad = radius_grid(STAMP_PX)
+    return summarize_e3c_v7(
+        maps,
+        near_mask=rad <= E3C_TARGET_RADIUS_PX,
+        chrom_inner_mask=rad >= E3C_CHROM_INNER_PX,
+        arc_iso_ratio=ARC_ISO_RATIO,
+        arc_pt_mask_size=ARC_PT_MASK_SIZE,
+        has_core=lambda: _has_core_flux(flux, wht_s),
+        beam_chrom=_clean_beam_chrom(band_phot, maps, lam_um=lam_um, fwhm=fwhm),
+        fwhm_px=fwhm,
     )
 
 
@@ -1493,52 +1591,18 @@ def _quick_e3c_max_scores(  # noqa: PLR0913 Explicit E3C scoring options.
     )
     if len(sel) == 0:
         return np.zeros(E3C_NUM_COLS if e3c_v7 else 4, dtype=np.float32)
-    flux, wht = sample["flux"].numpy()[sel], sample["wht"].numpy()[sel]
-    if host is not None and (
-        host[0].shape != flux.shape or host[1].shape != flux.shape
-    ):
-        msg = (
-            f"Expected host arrays of shape {flux.shape}, "
-            f"got {host[0].shape} and {host[1].shape}."
-        )
-        raise ValueError(msg)
-    streams = sample["stream_id"].numpy()[sel]
-    wht = _scale_wht_by_alpha(wht, streams, sky_alpha)
-    rk = (
-        identity_autocorr().astype(np.float64) if autocorr_9x9 is None else autocorr_9x9
-    )
-    if rk.ndim == 3:  # noqa: PLR2004 A 3D stack holds one kernel per stream.
-        rk = rk[streams]
-    fwhm = _core_effective_fwhm_px(sample, sel)
-    lam_um = 2.0 * np.exp(sample["m_opt"].numpy()[sel, 0].astype(np.float64))
-    maps = whitened_localization_maps(
-        flux,
-        azimuthal_host_subtract(flux, wht)
-        if host is None
-        else _center_het_host(flux, host[0], wht),
-        wht,
-        ctx=LocalizationContext(
-            autocorr_9x9=rk,
-            fwhm_px=np.clip(fwhm, E3C_FWHM_MIN_PX, E3C_FWHM_MAX_PX),
-            var_epi=None if host is None else host[1],
-            lam_um=lam_um if e3c_v7 else None,
-            curved_arcs=e3c_v7,
-            support_fwhm_px=fwhm if e3c_v7 else None,
-        ),
-    )
     bp = _band_photometry(sample) if band_phot is None else band_phot
-    if not e3c_v7:
-        return _summarize_e3c_legacy(maps, flux, wht, bp=bp)
-    rad = radius_grid(STAMP_PX)
-    return summarize_e3c_v7(
-        maps,
-        near_mask=rad <= E3C_TARGET_RADIUS_PX,
-        chrom_inner_mask=rad >= E3C_CHROM_INNER_PX,
-        arc_iso_ratio=ARC_ISO_RATIO,
-        arc_pt_mask_size=ARC_PT_MASK_SIZE,
-        has_core=_has_core_flux(flux, wht),
-        beam_chrom=_clean_beam_chrom(bp, maps, lam_um=lam_um, fwhm=fwhm),
-        fwhm_px=fwhm,
+    return _score_e3c_from_core_arrays(
+        sample["flux"].numpy()[sel],
+        sample["wht"].numpy()[sel],
+        sample["stream_id"].numpy()[sel],
+        fwhm=_core_effective_fwhm_px(sample, sel),
+        lam_um=2.0 * np.exp(sample["m_opt"].numpy()[sel, 0].astype(np.float64)),
+        band_phot=bp,
+        autocorr_9x9=autocorr_9x9,
+        host=host,
+        sky_alpha=sky_alpha,
+        e3c_v7=e3c_v7,
     )
 
 
@@ -1555,12 +1619,25 @@ def _check_backbone_provenance(
         raise ValueError(msg)
 
 
+def _maybe_compile_backbone(
+    model: JWSTFoundationBackbone, dev: torch.device, *, compile_blocks: bool
+) -> None:
+    if (
+        compile_blocks
+        and dev.type == "cuda"
+        and sys.platform.startswith("linux")
+        and os.environ.get("JWST_NO_COMPILE") != "1"
+    ):
+        model.compile_blocks(include_heads=False, dynamic=True)
+
+
 def _load_backbone_and_readout(
     preset: str,
     backbone_ckpt: Path,
     *,
     e2_ckpt: Path | None,
     dev: torch.device,
+    compile_blocks: bool = False,
 ) -> tuple[JWSTFoundationBackbone, FrozenInlineSpectralReadout | None]:
     model = JWSTFoundationBackbone(BACKBONE_PRESETS[preset])
     load_backbone_checkpoint(model, backbone_ckpt, preset=preset)
@@ -1574,6 +1651,7 @@ def _load_backbone_and_readout(
             if isinstance(mod, torch.nn.Linear):
                 mod.to(dtype=torch.bfloat16)
     model = model.to(dev)
+    _maybe_compile_backbone(model, dev, compile_blocks=compile_blocks)
     if e2_ckpt is None:
         return model, None
     if not e2_ckpt.exists():
@@ -1752,7 +1830,7 @@ def _embed_view(
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _embed_batch_c4(
     models: Models,
     samples: list[Sample],
@@ -1804,9 +1882,11 @@ def _embed_batch_c4(
     }
 
 
-def _read_tar_records(tar_path: Path) -> list[tuple[str, float, float, Sample]]:
+def _read_tar_records(
+    tar_path: Path, *, threaded: bool = True
+) -> list[tuple[str, float, float, Sample]]:
     raw_items = [raw for _, raw in iter_tar_npz(tar_path)]
-    if len(raw_items) < 64:  # noqa: PLR2004 Small shards unpack sequentially.
+    if not threaded or len(raw_items) < 64:  # noqa: PLR2004 Small shards unpack sequentially.
         return [unpack_sample_with_meta(raw, d4_k=0) for raw in raw_items]
     n_w = min(8, os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=n_w) as pool:
@@ -1865,7 +1945,7 @@ def _extract_phys_records(
     sample_ids = [r[0] for r in rows]
     samples = [r[3] for r in rows]
     # Rank gold recuts against their full parent field.
-    fields = [sid.rsplit("_", 1)[0].removesuffix("_gold") for sid in sample_ids]
+    fields = [_field_from_sample_id(sid) for sid in sample_ids]
     band_phot = np.stack([_band_photometry(s) for s in samples])
     e3c_dim = E3C_NUM_COLS if e3c_v7 else 4
     e3c_scores = (
@@ -1907,8 +1987,9 @@ def _extract_phys_shard(
     *,
     field_autocorr: dict[str, tuple[Floats, Floats]] | None = None,
     e3c_v7: bool = False,
+    threaded: bool = True,
 ) -> ExtractedArchive:
-    rows = _read_tar_records(tar_path)
+    rows = _read_tar_records(tar_path, threaded=threaded)
     if not rows:
         return _empty_archive(0)
     phys = _extract_phys_records(rows, field_autocorr=field_autocorr, e3c_v7=e3c_v7)
@@ -1981,32 +2062,184 @@ def _save_archive(arch: ExtractedArchive, dst: Path) -> None:
         np.savez(fh, **payload)
 
 
-def _load_archive(src: Path) -> ExtractedArchive:
+def _empty_required_arrays(n: int, *, embed_dim: int = 0) -> dict[str, Any]:
+    return {
+        "ra_deg": np.zeros(n, dtype=np.float64),
+        "dec_deg": np.zeros(n, dtype=np.float64),
+        "z_cls": np.zeros((n, embed_dim), dtype=np.float32),
+        "z_spec": np.zeros((n, 0), dtype=np.float32),
+        "u_obs": np.zeros((n, 0), dtype=np.float64),
+        "e3c_scores": np.zeros((n, 0), dtype=np.float32),
+        "phot_vec": np.zeros((n, 0), dtype=np.float32),
+    }
+
+
+def _load_archive(
+    src: Path, *, fields: frozenset[str] | None = None
+) -> ExtractedArchive:
     with np.load(src, allow_pickle=False) as z:
-        arrays: dict[str, Any] = {k: z[k] for k in ARCHIVE_ARRAYS if k in z.files}
-        return ExtractedArchive(
-            sample_ids=[str(v) for v in z["sample_ids"]],
-            field_names=[str(v) for v in z["field_names"]],
-            **arrays,
-        )
+        sids = [str(v) for v in z["sample_ids"]]
+        fnames = [str(v) for v in z["field_names"]]
+        if fields is None:
+            arrays: dict[str, Any] = {k: z[k] for k in ARCHIVE_ARRAYS if k in z.files}
+        else:
+            arrays = _empty_required_arrays(len(sids))
+            for k in ARCHIVE_ARRAYS:
+                if k in fields and k in z.files:
+                    arrays[k] = z[k]
+        return ExtractedArchive(sample_ids=sids, field_names=fnames, **arrays)
 
 
-def _concat_archives(
+def _try_load_archive(
+    src: Path, *, fields: frozenset[str] | None = None
+) -> ExtractedArchive | None:
+    if not src.is_file():
+        return None
+    try:
+        return _load_archive(src, fields=fields)
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile, zlib.error):
+        return None
+
+
+def _archive_schema(
+    arrays: Mapping[str, Any],
+) -> dict[str, tuple[tuple[int, ...], np.dtype[Any]]]:
+    return {name: (arr.shape[1:], arr.dtype) for name, arr in arrays.items()}
+
+
+def _npz_member_header(
+    zf: zipfile.ZipFile, key: str
+) -> tuple[tuple[int, ...], np.dtype[Any]] | None:
+    member = f"{key}.npy"
+    with zf.open(member, "r") as fh:
+        major, minor = np_format.read_magic(fh)
+        if (major, minor) == (1, 0):
+            shape, _, dtype = np_format.read_array_header_1_0(fh)
+            return shape, dtype
+        if (major, minor) == (2, 0):
+            shape, _, dtype = np_format.read_array_header_2_0(fh)
+            return shape, dtype
+    return None
+
+
+def _scan_npz_shard_meta(
+    path: Path, *, fields: frozenset[str] | None
+) -> tuple[list[str], list[str], dict[str, tuple[tuple[int, ...], np.dtype[Any]]]]:
+    with np.load(path, allow_pickle=False) as z:
+        sids = [str(v) for v in z["sample_ids"]]
+        fnames = [str(v) for v in z["field_names"]]
+        if not sids:
+            return sids, fnames, {}
+        keys = [
+            k
+            for k in ARCHIVE_ARRAYS
+            if k in z.files and (fields is None or k in fields)
+        ]
+        schema: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {}
+        zf = z.zip
+        for k in keys:
+            hdr = _npz_member_header(zf, k) if zf is not None else None
+            if hdr is not None:
+                schema[k] = (hdr[0][1:], hdr[1])
+            else:
+                arr = z[k]
+                schema[k] = (arr.shape[1:], arr.dtype)
+        return sids, fnames, schema
+
+
+def _plan_cached_shards(
+    paths: Sequence[Path], *, limit: int, fields: frozenset[str] | None
+) -> tuple[
+    list[tuple[Path, int]],
+    list[str],
+    list[str],
+    dict[str, tuple[tuple[int, ...], np.dtype[Any]]] | None,
+]:
+    shard_rows: list[tuple[Path, int]] = []
+    sids: list[str] = []
+    fnames: list[str] = []
+    schema: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] | None = None
+    for p in paths:
+        sids_p, fnames_p, p_schema = _scan_npz_shard_meta(p, fields=fields)
+        if not sids_p:
+            continue
+        if schema is None:
+            schema = p_schema
+        elif p_schema != schema:
+            msg = (
+                f"Incompatible archive shard schema in {p}: "
+                f"expected {schema}, got {p_schema}."
+            )
+            raise ValueError(msg)
+        take = min(len(sids_p), limit - len(sids)) if limit > 0 else len(sids_p)
+        sids.extend(sids_p[:take])
+        fnames.extend(fnames_p[:take])
+        shard_rows.append((p, take))
+        if 0 < limit <= len(sids):
+            break
+    return shard_rows, sids, fnames, schema
+
+
+def _load_cached_archive_streamed(
+    paths: Sequence[Path],
+    *,
+    embed_dim: int,
+    limit: int,
+    readout_sha: str = "",
+    fields: frozenset[str] | None = None,
+) -> ExtractedArchive:
+    """Stream cached `.npz` shards in two passes for 1.0x peak host RAM."""
+    shard_rows, sids, fnames, schema = _plan_cached_shards(
+        paths, limit=limit, fields=fields
+    )
+    if not sids or schema is None:
+        return _empty_archive(embed_dim)
+    n_out = len(sids)
+    arrays: dict[str, Any] = (
+        _empty_required_arrays(n_out, embed_dim=embed_dim) if fields is not None else {}
+    )
+    for name, (tail, dtype) in schema.items():
+        arrays[name] = np.empty((n_out, *tail), dtype=dtype)
+    pos = 0
+    for p, take in shard_rows:
+        with np.load(p, allow_pickle=False) as z:
+            for name in schema:
+                arrays[name][pos : pos + take] = z[name][:take]
+        pos += take
+    return ExtractedArchive(
+        sample_ids=sids,
+        field_names=fnames,
+        readout_sha256=readout_sha,
+        **arrays,
+    )
+
+
+def concat_archives(
     parts: list[ExtractedArchive],
     *,
     embed_dim: int,
     limit: int,
     readout_sha: str = "",
 ) -> ExtractedArchive:
+    """Concatenate compatible non-empty `ExtractedArchive` parts up to `limit`."""
     kept = [p for p in parts if p.sample_ids]
     if not kept:
         return _empty_archive(embed_dim)
+    base_schema = _archive_schema(_archive_arrays(kept[0]))
+    for idx, part in enumerate(kept[1:], start=1):
+        p_schema = _archive_schema(_archive_arrays(part))
+        if p_schema != base_schema:
+            msg = (
+                f"Incompatible archive shard schema at index {idx}: "
+                f"expected {base_schema}, got {p_schema}."
+            )
+            raise ValueError(msg)
     total = sum(len(p.sample_ids) for p in kept)
     n_out = min(total, limit) if limit > 0 else total
     # Pre-allocate once and pop shards as copied so large archives avoid 2x RAM peaks.
     arrays: dict[str, Any] = {
-        name: np.empty((n_out, *proto.shape[1:]), dtype=proto.dtype)
-        for name, proto in _archive_arrays(kept[0]).items()
+        name: np.empty((n_out, *tail), dtype=dtype)
+        for name, (tail, dtype) in base_schema.items()
     }
     sids: list[str] = []
     fnames: list[str] = []
@@ -2026,6 +2259,9 @@ def _concat_archives(
         readout_sha256=readout_sha,
         **arrays,
     )
+
+
+_concat_archives = concat_archives
 
 
 @torch.no_grad()
@@ -2055,7 +2291,7 @@ def _select_autocorr_urls(urls: list[str]) -> list[str]:
         return ordered
     by_prefix: dict[str, list[str]] = {}
     for u in ordered:
-        stem = Path(u).stem
+        stem = Path(url_basename(u)).stem
         if "_gold" not in stem:
             by_prefix.setdefault(stem.rsplit("_", 1)[0], []).append(u)
     picked: list[str] = []
@@ -2083,13 +2319,13 @@ def _streams_present(samples: list[Sample]) -> set[int]:
     for samp in samples:
         for b_i in _core_bands(samp).tolist():
             seen.add(int(samp["stream_id"][b_i]))
-            if len(seen) == 2:  # noqa: PLR2004 SW (0) and LW (1) streams.
+            if len(seen) == NUM_CORE_STREAMS:
                 return seen
     return seen
 
 
 def _shard_field_key(url_or_stem: str) -> str:
-    base = Path(url_or_stem).stem.rsplit("_", 1)[0]
+    base = Path(url_basename(url_or_stem)).stem.rsplit("_", 1)[0]
     for suf in ("_train", "_val", "_blind"):
         if base.endswith(suf):
             return base[: -len(suf)]
@@ -2102,12 +2338,11 @@ def _collect_autocorr_stamps(
     by_field: dict[str, list[Sample]],
 ) -> None:
     prefix_counts = Counter(
-        _shard_field_key(url) for _, url in pairs if "_gold" not in url
+        _shard_field_key(url)
+        for _, url in pairs
+        if "_gold" not in Path(url_basename(url)).stem
     )
-    stream = cast(
-        "Generator[Path, None, None]",
-        stream_shards_fifo(pairs, fifo_dir=fifo_dir, max_slots=2),
-    )
+    stream = stream_shards_fifo(pairs, fifo_dir=fifo_dir, max_slots=2)
     try:
         with closing(stream):
             for tar_path in stream:
@@ -2167,11 +2402,15 @@ def _save_autocorr_cache(
         np.savez(fh, **payload)
 
 
-def _read_shard_digests(manifest_path: Path) -> dict[str, str]:
+def read_shard_digests(manifest_path: Path) -> dict[str, str]:
+    """Read filename-keyed shard SHA-256 digests from a shard manifest JSON."""
     raw = json.loads(manifest_path.read_bytes()).get("shard_sha256", {})
     if not isinstance(raw, dict):
         return {}
     return {Path(str(k)).name: str(v) for k, v in raw.items()}
+
+
+_read_shard_digests = read_shard_digests
 
 
 def _shard_digest_lookup(urls: list[str], dig: dict[str, str]) -> dict[str, str]:
@@ -2215,15 +2454,17 @@ def _measure_manifest_autocorr(
     by_field: dict[str, list[Sample]] = {}
     pairs = [(f"ac_{i:04d}.tar", u) for i, u in enumerate(selected)]
     _collect_autocorr_stamps(pairs, fifo_dir, by_field)
-    missing_stream = {k for k, v in by_field.items() if len(_streams_present(v)) < 2}  # noqa: PLR2004 Need both SW and LW streams.
+    missing_stream = {
+        k for k, v in by_field.items() if len(_streams_present(v)) < NUM_CORE_STREAMS
+    }
     if missing_stream:
         prefixes = tuple(f"{f}_" for f in missing_stream)
         extra = [
             u
             for u in sorted(urls)
             if u not in set(selected)
-            and "_gold" not in Path(u).stem
-            and Path(u).stem.startswith(prefixes)
+            and "_gold" not in (stem := Path(url_basename(u)).stem)
+            and stem.startswith(prefixes)
         ]
         if extra:
             extra_pairs = [(f"acx_{i:04d}.tar", u) for i, u in enumerate(extra)]
@@ -2231,7 +2472,7 @@ def _measure_manifest_autocorr(
         still_missing = sorted(
             k
             for k, v in by_field.items()
-            if len(_streams_present(v)) < 2  # noqa: PLR2004 Need both SW and LW streams.
+            if len(_streams_present(v)) < NUM_CORE_STREAMS
         )
         if still_missing:
             warnings.warn(
@@ -2275,7 +2516,7 @@ def _hashed_shard_paths(
     ]
 
 
-def _phys_shard_cache_paths(  # noqa: PLR0913 Explicit cache key fields.
+def phys_shard_cache_paths(  # noqa: PLR0913 Explicit cache key fields.
     urls: list[str],
     cache_dir: Path,
     *,
@@ -2284,12 +2525,16 @@ def _phys_shard_cache_paths(  # noqa: PLR0913 Explicit cache key fields.
     ac_digest: str = "none",
     shard_digests: dict[str, str] | None = None,
 ) -> list[Path]:
+    """Return content-addressed Pass-0 physics cache `.npz` paths for shard URLs."""
     return _hashed_shard_paths(
         urls,
         cache_dir,
         tag=f"phys|{CACHE_VERSION}|{compute_e3c}|{e3c_v7}|{ac_digest}",
         shard_digests=shard_digests,
     )
+
+
+_phys_shard_cache_paths = phys_shard_cache_paths
 
 
 def _prepare_manifest_scan(
@@ -2310,35 +2555,35 @@ def _prepare_manifest_scan(
     return urls, digests, field_autocorr
 
 
-def _stream_cached_shards(
+def _materialize_cached_shards(
     jobs: list[tuple[Path, bool, Path | None]],
     pending: list[tuple[str, str]],
     *,
     fifo_dir: Path,
     max_objects: int,
     extract_fn: Callable[[Path, Path | None], ExtractedArchive],
-) -> list[ExtractedArchive]:
-    stream = cast(
-        "Generator[Path, None, None]",
-        stream_shards_fifo(pending, fifo_dir=fifo_dir, max_slots=4),
-    )
-    parts: list[ExtractedArchive] = []
+) -> list[Path]:
+    if not pending:
+        return [dst for dst, _, _ in jobs]
+    stream = stream_shards_fifo(pending, fifo_dir=fifo_dir, max_slots=4)
+    used_paths: list[Path] = []
     n_rows = 0
     try:
         with closing(stream):
             for dst, hit, p_dst in jobs:
                 if hit:
-                    part = _load_archive(dst)
+                    with np.load(dst, allow_pickle=False) as z:
+                        n_rows += len(z["sample_ids"])
                 else:
                     part = extract_fn(next(stream), p_dst)
                     _save_archive(part, dst)
-                parts.append(part)
-                n_rows += len(part.sample_ids)
+                    n_rows += len(part.sample_ids)
+                used_paths.append(dst)
                 if 0 < max_objects <= n_rows:
                     break
     finally:
         shutil.rmtree(fifo_dir, ignore_errors=True)
-    return parts
+    return used_paths
 
 
 def _phys_worker_init() -> None:
@@ -2350,7 +2595,9 @@ def _phys_worker_init() -> None:
 
 def _extract_phys_file_task(args: tuple[str, str, bool]) -> None:
     tar_s, dst_s, e3c_v7 = args
-    part = _extract_phys_shard(Path(tar_s), field_autocorr=None, e3c_v7=e3c_v7)
+    part = _extract_phys_shard(
+        Path(tar_s), field_autocorr=None, e3c_v7=e3c_v7, threaded=False
+    )
     _save_archive(part, Path(dst_s))
 
 
@@ -2361,7 +2608,8 @@ def _run_local_phys_parallel(
     *,
     e3c_v7: bool,
 ) -> bool:
-    n_workers = min(len(pending_idx), max(1, min(6, os.cpu_count() or 1)))
+    cap = 12 if _system_ram_gib() >= 32.0 else 6  # noqa: PLR2004 RAM-gated cap.
+    n_workers = min(len(pending_idx), max(1, min(cap, os.cpu_count() or 1)))
     if len(pending_idx) < 4 or n_workers < 2:  # noqa: PLR2004 Amortize spawn pool.
         return False
     local_pairs = [(local_file_url_path(urls[i]), paths[i]) for i in pending_idx]
@@ -2385,6 +2633,7 @@ def extract_physics_archive(  # noqa: PLR0913 Explicit CPU physics controls.
     max_objects: int = 0,
     compute_e3c: bool = False,
     e3c_v7: bool = False,
+    load_fields: frozenset[str] | None = None,
 ) -> ExtractedArchive:
     """Extract CPU-only physics shards into `cache_phys_{split}` with zero GPU."""
     opts = ExtractOptions(
@@ -2393,37 +2642,45 @@ def extract_physics_archive(  # noqa: PLR0913 Explicit CPU physics controls.
         max_objects=max_objects,
         compute_e3c=compute_e3c,
         e3c_v7=e3c_v7,
+        load_fields=load_fields,
     )
-    urls, digests, field_autocorr = _prepare_manifest_scan(manifest_path, opts)
-    paths = _phys_shard_cache_paths(
-        urls,
-        work_dir / f"cache_phys_{split}",
-        compute_e3c=compute_e3c,
-        e3c_v7=e3c_v7,
-        ac_digest=_autocorr_digest(field_autocorr),
-        shard_digests=digests,
-    )
-    jobs: list[tuple[Path, bool, Path | None]] = [(p, p.exists(), None) for p in paths]
-    pending_idx = [i for i, (_, hit, _) in enumerate(jobs) if not hit]
-    if (
-        not compute_e3c
-        and max_objects == 0
-        and _run_local_phys_parallel(urls, paths, pending_idx, e3c_v7=e3c_v7)
-    ):
-        return _concat_archives(
-            [_load_archive(p) for p in paths], embed_dim=0, limit=max_objects
+    try:
+        urls, digests, field_autocorr = _prepare_manifest_scan(manifest_path, opts)
+        paths = _phys_shard_cache_paths(
+            urls,
+            work_dir / f"cache_phys_{split}",
+            compute_e3c=compute_e3c,
+            e3c_v7=e3c_v7,
+            ac_digest=_autocorr_digest(field_autocorr),
+            shard_digests=digests,
         )
-    pending = [(f"phys_{split}_{i:04d}.tar", urls[i]) for i in pending_idx]
-    parts = _stream_cached_shards(
-        jobs,
-        pending,
-        fifo_dir=work_dir / f"fifo_phys_{split}",
-        max_objects=max_objects,
-        extract_fn=lambda tar_p, _p: _extract_phys_shard(
-            tar_p, field_autocorr=field_autocorr, e3c_v7=e3c_v7
-        ),
-    )
-    return _concat_archives(parts, embed_dim=0, limit=max_objects)
+        jobs: list[tuple[Path, bool, Path | None]] = [
+            (p, _is_valid_npz(p), None) for p in paths
+        ]
+        pending_idx = [i for i, (_, hit, _) in enumerate(jobs) if not hit]
+        if (
+            not compute_e3c
+            and max_objects == 0
+            and _run_local_phys_parallel(urls, paths, pending_idx, e3c_v7=e3c_v7)
+        ):
+            return _load_cached_archive_streamed(
+                paths, embed_dim=0, limit=max_objects, fields=load_fields
+            )
+        pending = [(f"phys_{split}_{i:04d}.tar", urls[i]) for i in pending_idx]
+        used_paths = _materialize_cached_shards(
+            jobs,
+            pending,
+            fifo_dir=work_dir / f"fifo_phys_{split}",
+            max_objects=max_objects,
+            extract_fn=lambda tar_p, _p: _extract_phys_shard(
+                tar_p, field_autocorr=field_autocorr, e3c_v7=e3c_v7
+            ),
+        )
+        return _load_cached_archive_streamed(
+            used_paths, embed_dim=0, limit=max_objects, fields=load_fields
+        )
+    finally:
+        clear_e3c_caches()
 
 
 def _shard_cache_paths(  # noqa: PLR0913 Explicit cache key inputs.
@@ -2443,22 +2700,20 @@ def _shard_cache_paths(  # noqa: PLR0913 Explicit cache key inputs.
     eff_readout = models[1] if models is not None else readout
     if models is not None:
         base_fp = opts.backbone_sha256 or _model_fingerprint(models)
-        fp = (
-            f"{base_fp}|r={readout_sha256(eff_readout.state_dict())[:16]}"
-            if opts.backbone_sha256 and eff_readout is not None
-            else base_fp
-        )
         n_band = models[0].cfg.num_band_tokens
+        append_readout = bool(opts.backbone_sha256)
     else:
         if not opts.backbone_sha256 or opts.num_band_tokens is None:
             msg = "Lazy extraction requires backbone_sha256 and num_band_tokens."
             raise ValueError(msg)
-        fp = (
-            f"{opts.backbone_sha256}|r={readout_sha256(eff_readout.state_dict())[:16]}"
-            if eff_readout is not None
-            else opts.backbone_sha256
-        )
+        base_fp = opts.backbone_sha256
         n_band = opts.num_band_tokens
+        append_readout = True
+    fp = (
+        f"{base_fp}|r={readout_sha256(eff_readout.state_dict())[:16]}"
+        if append_readout and eff_readout is not None
+        else base_fp
+    )
     tag = f"{CACHE_VERSION}|{n_band}|{fp}|{opts.compute_e3c}|{opts.e3c_v7}|{ac_digest}"
     if opts.tta_views != NUM_C4_VIEWS:
         tag = f"{tag}|tta={opts.tta_views}"
@@ -2494,7 +2749,7 @@ def _resolve_extract_jobs(  # noqa: PLR0913 Explicit manifest job resolution inp
         else [None] * len(urls)
     )
     jobs = [
-        (p, p.exists(), pp)
+        (p, _is_valid_npz(p), pp)
         for p, pp in zip(
             _shard_cache_paths(
                 urls,
@@ -2553,49 +2808,53 @@ def extract_archive_features(
 ) -> ExtractedArchive:
     """Extract archive features shard by shard and resume from `cache_{split}`."""
     init_models: Models | None = (backbone, readout) if backbone is not None else None
-    urls, digests, field_autocorr = _prepare_manifest_scan(manifest_path, opts)
-    jobs, pending = _resolve_extract_jobs(
-        urls,
-        init_models,
-        opts,
-        readout=readout,
-        ac_digest=_autocorr_digest(field_autocorr),
-        digests=digests,
-    )
-    models, paired_heads, embed_dim = _resolve_extract_models(
-        backbone, readout, opts, need_models=bool(pending)
-    )
-
-    def _extract_one(tar_p: Path, p_dst: Path | None) -> ExtractedArchive:
-        if models is None:
-            msg = "Missing models for uncached shard extraction."
-            raise RuntimeError(msg)
-        phys_part = (
-            _load_archive(p_dst) if p_dst is not None and p_dst.exists() else None
+    try:
+        urls, digests, field_autocorr = _prepare_manifest_scan(manifest_path, opts)
+        jobs, pending = _resolve_extract_jobs(
+            urls,
+            init_models,
+            opts,
+            readout=readout,
+            ac_digest=_autocorr_digest(field_autocorr),
+            digests=digests,
         )
-        return _extract_shard(
-            tar_p,
-            models,
-            field_autocorr=field_autocorr,
-            tta_views=opts.tta_views,
-            e3c_v7=opts.e3c_v7,
-            phys_part=phys_part,
-            paired_heads=paired_heads,
+        models, paired_heads, embed_dim = _resolve_extract_models(
+            backbone, readout, opts, need_models=bool(pending)
         )
 
-    parts = _stream_cached_shards(
-        jobs,
-        pending,
-        fifo_dir=opts.work_dir / f"fifo_{opts.split}",
-        max_objects=opts.max_objects,
-        extract_fn=_extract_one,
-    )
-    return _concat_archives(
-        parts,
-        embed_dim=embed_dim,
-        limit=opts.max_objects,
-        readout_sha=readout_sha256(readout.state_dict()) if readout is not None else "",
-    )
+        def _extract_one(tar_p: Path, p_dst: Path | None) -> ExtractedArchive:
+            if models is None:
+                msg = "Missing models for uncached shard extraction."
+                raise RuntimeError(msg)
+            phys_part = _try_load_archive(p_dst) if p_dst is not None else None
+            return _extract_shard(
+                tar_p,
+                models,
+                field_autocorr=field_autocorr,
+                tta_views=opts.tta_views,
+                e3c_v7=opts.e3c_v7,
+                phys_part=phys_part,
+                paired_heads=paired_heads,
+            )
+
+        used_paths = _materialize_cached_shards(
+            jobs,
+            pending,
+            fifo_dir=opts.work_dir / f"fifo_{opts.split}",
+            max_objects=opts.max_objects,
+            extract_fn=_extract_one,
+        )
+        return _load_cached_archive_streamed(
+            used_paths,
+            embed_dim=embed_dim,
+            limit=opts.max_objects,
+            readout_sha=(
+                readout_sha256(readout.state_dict()) if readout is not None else ""
+            ),
+            fields=opts.load_fields,
+        )
+    finally:
+        clear_e3c_caches()
 
 
 def train_batchtopk_sae(
@@ -2638,7 +2897,7 @@ def _program_masks(
     names: list[str], prog_lut: dict[str, int]
 ) -> npt.NDArray[np.uint64]:
     # ponytail: DJA prefix as programme. Merged mosaics such as gds need a PID table.
-    bits = np.array([prog_lut[f.split("-", 1)[0]] for f in names], dtype=np.uint64)
+    bits = np.array([prog_lut[_survey_prefix(f)] for f in names], dtype=np.uint64)
     return np.left_shift(np.uint64(1), bits)
 
 
@@ -2882,29 +3141,29 @@ def _steer_archives(
     )
 
 
+class _CohortMetaPair(NamedTuple):
+    ref_fids: Ints
+    ref_pmasks: npt.NDArray[np.uint64]
+    ref_pids: npt.NDArray[np.int32]
+    bl_fids: Ints
+    bl_pmasks: npt.NDArray[np.uint64]
+    bl_pids: npt.NDArray[np.int32]
+
+
 def _cohort_field_masks(
     ref_names: list[str], blind_names: list[str]
-) -> tuple[
-    Ints,
-    npt.NDArray[np.uint64],
-    npt.NDArray[np.int32],
-    Ints,
-    npt.NDArray[np.uint64],
-    npt.NDArray[np.int32],
-]:
+) -> _CohortMetaPair:
     """Compute field IDs, bitmasks, and int32 programme IDs, stripping _v6 suffixes."""
     ref_f = [f.removesuffix("_v6") for f in ref_names]
     bl_f = [f.removesuffix("_v6") for f in blind_names]
     ordered = dict.fromkeys(
-        f.split("-", 1)[0] for f in (*sorted(set(bl_f)), *sorted(set(ref_f)))
+        _survey_prefix(f) for f in (*sorted(set(bl_f)), *sorted(set(ref_f)))
     )
     prog_id_lut = {p: i for i, p in enumerate(ordered)}
     prog_bit_lut = {p: min(i, 63) for p, i in prog_id_lut.items()}
-    ref_pids = np.array(
-        [prog_id_lut[f.split("-", 1)[0]] for f in ref_f], dtype=np.int32
-    )
-    bl_pids = np.array([prog_id_lut[f.split("-", 1)[0]] for f in bl_f], dtype=np.int32)
-    return (
+    ref_pids = np.array([prog_id_lut[_survey_prefix(f)] for f in ref_f], dtype=np.int32)
+    bl_pids = np.array([prog_id_lut[_survey_prefix(f)] for f in bl_f], dtype=np.int32)
+    return _CohortMetaPair(
         _field_ids(ref_f),
         _program_masks(ref_f, prog_bit_lut),
         ref_pids,
@@ -2929,20 +3188,20 @@ def _cohort_ood(  # noqa: PLR0913 Shared v6 cosine and v7 Euclidean cohort OOD s
         ReferenceMetadata(
             ref_arch.ra_deg,
             ref_arch.dec_deg,
-            masks[0],
-            masks[1],
+            masks.ref_fids,
+            masks.ref_pmasks,
             ref_arch.u_obs,
-            program_ids=masks[2],
+            program_ids=masks.ref_pids,
         ),
         unit_norm=(metric == "cosine"),
     )
     q_meta = ReferenceMetadata(
         blind_arch.ra_deg,
         blind_arch.dec_deg,
-        masks[3],
-        masks[4],
+        masks.bl_fids,
+        masks.bl_pmasks,
         blind_arch.u_obs,
-        program_ids=masks[5],
+        program_ids=masks.bl_pids,
     )
     res = index.query_cohort_ood(
         z_blind,
@@ -3293,9 +3552,7 @@ def _phot_chi2_knn_gpu(
 ) -> Floats:
     """Compute tiled FP32 profile-ML chi2 k-NN using FP64 row-normalised queries."""
     dev = torch.device("cuda", torch.cuda.current_device())
-    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
+    with cuda_exact_fp32_matmul():
         q_scale = np.maximum(np.linalg.norm(fq, axis=1, keepdims=True), 1e-12)
         fq_n = np.asarray(fq / q_scale, dtype=np.float32)
         s0_n = np.asarray(s0_sq / (q_scale * q_scale), dtype=np.float32)
@@ -3316,8 +3573,6 @@ def _phot_chi2_knn_gpu(
                 sc=None if self_cols is None else self_cols[st:ed],
             )
         return out
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
 
 def _phot_chi2_knn_raw(
@@ -3376,49 +3631,20 @@ def _empirical_tail_z(ref_sorted: Floats, query_vals: Floats) -> Floats:
 def _resolve_phot_cols(cols_in: list[int], ref: _PhotTable) -> tuple[int, ...]:
     """Return maximal subset of cols_in with enough high-SNR reference templates."""
     cols = list(cols_in)
-    n_b = ref.valid.shape[1]
-    use_bits = n_b <= 64  # noqa: PLR2004 uint64 bitmask fits <= 64 SED bands.
-    bits = (
-        np.sum(
-            ref.valid.astype(np.uint64)
-            * (np.uint64(1) << np.arange(n_b, dtype=np.uint64))[None, :],
-            axis=1,
-            dtype=np.uint64,
-        )
-        if use_bits
-        else np.zeros(0, dtype=np.uint64)
-    )
     col_counts = ref.valid.sum(axis=0)
     while len(cols) >= MIN_SED_BANDS:
-        full_m = np.uint64(0)
-        if use_bits:
-            for c in cols:
-                full_m |= np.uint64(1) << np.uint64(c)
-            has_all = (bits & full_m) == full_m
-        else:
-            has_all = ref.valid[:, cols].all(axis=1)
-        if int(np.sum(has_all)) >= PHOT_KNN_MIN_BANK:
+        sub = ref.valid[:, cols]
+        n_miss = (~sub).sum(axis=1)
+        has_all = n_miss == 0
+        n_all = int(np.sum(has_all))
+        if n_all >= PHOT_KNN_MIN_BANK:
             s_snr = _phot_signed_snr(
                 ref.flux[has_all][:, cols], ref.err[has_all][:, cols]
             )
             if int(np.sum(s_snr >= PHOT_KNN_BANK_SNR)) >= PHOT_KNN_MIN_BANK:
                 return tuple(cols)
         # Maximize joint overlap, breaking ties by dropping the rarest band.
-        if use_bits:
-            joint = np.array([
-                int(
-                    np.sum(
-                        (bits & (full_m ^ (np.uint64(1) << np.uint64(c))))
-                        == (full_m ^ (np.uint64(1) << np.uint64(c)))
-                    )
-                )
-                for c in cols
-            ])
-        else:
-            joint = np.array([
-                int(np.sum(ref.valid[:, cols[:i] + cols[i + 1 :]].all(axis=1)))
-                for i in range(len(cols))
-            ])
+        joint = n_all + (~sub[n_miss == 1]).sum(axis=0)
         counts = col_counts[cols]
         cols.pop(int(np.lexsort((counts, -joint))[0]))
     return ()
@@ -3623,7 +3849,7 @@ def _miri_pair_tension(
     if np.any(is_lim):
         # Compare NIRCam-dark limits against the training median, not noisy MLP output.
         c_lim = np.where(is_lim & (c_lim <= y_med), np.nan, c_lim)
-    dark_nircam = _n_nircam_det(blind_arch) < 2  # noqa: PLR2004 NIRCam-dark threshold.
+    dark_nircam = _n_nircam_det(blind_arch) < NIRCAM_DARK_MIN_BANDS
     return model.score_signed(m_bl, c_lim, use_median_mask=is_lim | dark_nircam)
 
 
@@ -3808,20 +4034,24 @@ def _flag_field_bursts(
     chord = chord_from_arcsec(BURST_RADIUS_ARCSEC)
     p_crit = BURST_FWER / float(len(rows))
     p_hit = max(BURST_TOP_FRAC, float(np.mean(is_top[clean_mask])))
-    rho_q75 = float(np.nanquantile(rho_art[rows[clean_mask]], 0.75))
+    clean_rho = rho_art[rows[clean_mask]]
+    fin_clean = clean_rho[np.isfinite(clean_rho)]
+    if len(fin_clean) == 0:
+        return []
+    rho_q75 = float(np.quantile(fin_clean, 0.75))
     flagged: list[int] = []
     for loc in np.flatnonzero(is_top).tolist():
         nbrs = np.asarray(tree.query_ball_point(xyz[loc], r=chord), dtype=np.intp)
         hit_nbrs = nbrs[is_top[nbrs]]
-        k_hit = len(hit_nbrs)
-        n_other = int(np.sum(clean_mask[nbrs])) - 1
         if (
-            k_hit >= BURST_MIN_HITS
-            and n_other > 0
-            and float(binom.sf(k_hit - 2, n_other, p_hit)) < p_crit
-            and float(np.nanmedian(rho_art[rows[hit_nbrs]])) > rho_q75
+            len(hit_nbrs) >= BURST_MIN_HITS
+            and (n_other := int(np.sum(clean_mask[nbrs])) - 1) > 0
+            and float(binom.sf(len(hit_nbrs) - 2, n_other, p_hit)) < p_crit
         ):
-            flagged.append(int(rows[loc]))
+            hit_rho = rho_art[rows[hit_nbrs]]
+            fin_hit = hit_rho[np.isfinite(hit_rho)]
+            if len(fin_hit) > 0 and float(np.median(fin_hit)) > rho_q75:
+                flagged.append(int(rows[loc]))
     return flagged
 
 
@@ -3927,12 +4157,20 @@ def _recovery_without_templates(
     )
 
 
+class _TensionParts(NamedTuple):
+    learned: Floats
+    phot_ood: Floats
+    opt_tension: Floats
+    miri_tension: Floats
+    tension_r2: float
+
+
 def _learned_tension_parts(
     ref_arch: ExtractedArchive,
     blind_arch: ExtractedArchive,
     *,
     fit_mask: Bools | None = None,
-) -> tuple[Floats, Floats, Floats, Floats, float]:
+) -> _TensionParts:
     n = len(blind_arch.sample_ids)
     opt_t, tension_r2 = _tension_scores(ref_arch, blind_arch)
     miri_t = _miri_tension(ref_arch, blind_arch)
@@ -3949,7 +4187,7 @@ def _learned_tension_parts(
         ),
         dtype=np.float64,
     )
-    return learned, phot_ood, opt_t, miri_t, tension_r2
+    return _TensionParts(learned, phot_ood, opt_t, miri_t, tension_r2)
 
 
 def _score_blind(
@@ -4173,6 +4411,24 @@ def _write_blind_outputs(  # noqa: PLR0913 Explicit report output controls.
     return report
 
 
+def _init_engine4_summary(
+    ref_arch: ExtractedArchive,
+    blind_arch: ExtractedArchive,
+    *,
+    seed: int,
+    min_sep: float,
+) -> dict[str, Any]:
+    return {
+        "seed": seed,
+        "n_ref": len(ref_arch.sample_ids),
+        "field_counts": {
+            "ref": dict(sorted(Counter(ref_arch.field_names).items())),
+            "blind": dict(sorted(Counter(blind_arch.field_names).items())),
+        },
+        "min_ref_blind_sep_arcsec": round(min_sep, 2),
+    }
+
+
 def run_engine4_and_blind(  # noqa: PLR0913 The public runner has optional inputs.
     ref_arch: ExtractedArchive,
     blind_arch: ExtractedArchive,
@@ -4211,13 +4467,7 @@ def run_engine4_and_blind(  # noqa: PLR0913 The public runner has optional input
         ref_arch, blind_arch, steer, nirspec_gallery_path=nirspec_gallery_path
     )
     summary: dict[str, Any] = {
-        "seed": seed,
-        "n_ref": len(ref_arch.sample_ids),
-        "field_counts": {
-            "ref": dict(sorted(Counter(ref_arch.field_names).items())),
-            "blind": dict(sorted(Counter(blind_arch.field_names).items())),
-        },
-        "min_ref_blind_sep_arcsec": round(min_sep, 2),
+        **_init_engine4_summary(ref_arch, blind_arch, seed=seed, min_sep=min_sep),
         "sae_loss": steer.sae_loss,
         "artifact_latents": int(steer.art_latents.numel()),
         **diagnostics,
@@ -4246,6 +4496,7 @@ class V7PhysBundle:
     sed_surp: Floats
     sed_lnb: Float32s
     has_hst: Bools | None
+    n_phys_ref: int = 0
 
 
 @dataclass(frozen=True)
@@ -4292,14 +4543,18 @@ def _veto_cr_band_stats(
     n_sed = min(len(SED_BANDS), band_phot.shape[1])
     bp = np.asarray(band_phot[:, :n_sed, :], dtype=np.float64)
     ok = np.isfinite(bp[..., 0]) & np.isfinite(bp[..., 1]) & (bp[..., 1] > 0.0)
-    snr = np.where(ok, np.maximum(bp[..., 0] / np.maximum(bp[..., 1], 1e-12), 0.0), 0.0)
+    snr = np.where(
+        ok,
+        np.maximum(
+            np.where(ok, bp[..., 0], 0.0)
+            / np.maximum(np.where(ok, bp[..., 1], 1.0), 1e-12),
+            0.0,
+        ),
+        0.0,
+    )
     order = np.argsort(snr, axis=1)
     snr1 = snr[np.arange(n), order[:, -1]]
-    snr2 = (
-        snr[np.arange(n), order[:, -2]]
-        if n_sed >= 2  # noqa: PLR2004 Need >= 2 bands for 2nd max.
-        else zeros
-    )
+    snr2 = snr[np.arange(n), order[:, -2]] if n_sed >= MIN_MULTIBAND_COUNT else zeros
     is_red = _uncontradicted_red_peak(bp, ok, order[:, -1], lam=SED_LAM_UM[:n_sed])
     cr_ok = (np.sum(ok, axis=1) >= 3) & (snr1 > 5.0) & ~is_red  # noqa: PLR2004 >=3 bands, >5s.
     s_tot = np.sum(snr, axis=1)
@@ -4327,7 +4582,7 @@ def build_physical_veto_features(arch: ExtractedArchive) -> Floats:
         arch.u_obs[:, U_WHT_STD],
         arch.u_obs[:, U_VALID_FRAC],
         np.zeros((n, 6), dtype=np.float64),
-        (n_det >= 2.0).astype(np.float64),  # noqa: PLR2004 Multi-band indicator.
+        (n_det >= float(MIN_MULTIBAND_COUNT)).astype(np.float64),
         np.log1p(np.minimum(n_det, 4.0)),
         c_1b,
         r_12,
@@ -4360,6 +4615,20 @@ def _unit_rows_f64(x: AnyFloats) -> Floats:
     return np.asarray(arr / np.where(norms > floor, norms, 1.0), dtype=np.float64)
 
 
+def _ridge_residualize_pair(
+    z_ref: AnyFloats,
+    z_query: AnyFloats,
+    *,
+    u_ref: Floats,
+    u_query: Floats,
+    unit_norm: bool,
+) -> tuple[Float32s, Float32s]:
+    zr_in = _unit_rows_f64(z_ref) if unit_norm else z_ref
+    zq_in = _unit_rows_f64(z_query) if unit_norm else z_query
+    ridge = NuisanceRidgeResidualizer().fit(zr_in, u_ref)
+    return ridge.transform(zr_in, u_ref), ridge.transform(zq_in, u_query)
+
+
 def _oas_surprise(  # noqa: PLR0913 Explicit deconfounded OAS inputs and clean fit mask.
     z_ref: AnyFloats | None,
     z_query: AnyFloats | None,
@@ -4368,20 +4637,29 @@ def _oas_surprise(  # noqa: PLR0913 Explicit deconfounded OAS inputs and clean f
     u_query: Floats,
     unit_norm: bool,
     fit_mask: Bools | None = None,
+    pre_res: tuple[Float32s, Float32s] | None = None,
 ) -> Floats:
     n_q = len(u_query)
     if z_ref is None or z_query is None:
         return np.zeros(n_q, dtype=np.float64)
-    ok_r, ok_q = np.any(z_ref != 0.0, axis=1), np.any(z_query != 0.0, axis=1)
+    fin_q = np.all(np.isfinite(z_query), axis=1)
+    ok_r = np.all(np.isfinite(z_ref), axis=1) & np.any(z_ref != 0.0, axis=1)
+    ok_q = fin_q & np.any(z_query != 0.0, axis=1)
     if int(np.sum(ok_r)) < 8 or not np.any(ok_q):  # noqa: PLR2004 Need >= 8 ref rows.
-        return np.zeros(n_q, dtype=np.float64)
-    # Unit-normalise before centring so Rayleigh-quotient inversion cannot occur.
-    zr_in = _unit_rows_f64(z_ref[ok_r]) if unit_norm else z_ref[ok_r]
-    zq_in = _unit_rows_f64(z_query[ok_q]) if unit_norm else z_query[ok_q]
-    ridge = NuisanceRidgeResidualizer().fit(zr_in, u_ref[ok_r])
-    zr = ridge.transform(zr_in, u_ref[ok_r])
-    zq = ridge.transform(zq_in, u_query[ok_q])
-    raw = np.zeros(n_q, dtype=np.float64)
+        return np.where(fin_q, 0.0, np.nan)
+    all_r, all_q = bool(ok_r.all()), bool(ok_q.all())
+    zr, zq = (
+        pre_res
+        if pre_res is not None and all_r and all_q
+        else _ridge_residualize_pair(
+            z_ref if all_r else z_ref[ok_r],
+            z_query if all_q else z_query[ok_q],
+            u_ref=u_ref if all_r else u_ref[ok_r],
+            u_query=u_query if all_q else u_query[ok_q],
+            unit_norm=unit_norm,
+        )
+    )
+    raw = np.where(fin_q, 0.0, np.nan)
     raw[ok_q] = OASMahalanobisModel(unit_norm=False).fit(zr).score(zq)
     return evt_surprise(raw, fit_mask=fit_mask)
 
@@ -4447,28 +4725,53 @@ def _append_audit_lane(
     return kept
 
 
+class _V7E1Axes(NamedTuple):
+    cohort: Floats
+    mahal: Floats
+    patch: Floats
+    u_dist: Floats
+    cohort_nan: int
+
+
+class _PreVeto(NamedTuple):
+    spike: Floats
+    veto_p: Floats
+    quar: Bools
+
+
+def _slice_archive(arch: ExtractedArchive, mask: Bools) -> ExtractedArchive:
+    keep = mask.tolist()
+    return ExtractedArchive(
+        sample_ids=[s for s, ok in zip(arch.sample_ids, keep, strict=True) if ok],
+        field_names=[f for f, ok in zip(arch.field_names, keep, strict=True) if ok],
+        readout_sha256=arch.readout_sha256,
+        **{k: v[mask] for k, v in _archive_arrays(arch).items()},
+    )
+
+
 def _v7_e1_axes(
     ref_use: ExtractedArchive,
     blind_arch: ExtractedArchive,
     *,
     unit_norm: bool,
     fit_mask: Bools | None = None,
-) -> tuple[Floats, Floats, Floats, Floats, int]:
-    zr_in = _unit_rows_f64(ref_use.z_cls) if unit_norm else ref_use.z_cls
-    zb_in = _unit_rows_f64(blind_arch.z_cls) if unit_norm else blind_arch.z_cls
-    ridge = NuisanceRidgeResidualizer().fit(zr_in, ref_use.u_obs)
+) -> _V7E1Axes:
+    fin_ref = np.all(np.isfinite(ref_use.z_cls), axis=1)
+    ref_clean = ref_use if bool(fin_ref.all()) else _slice_archive(ref_use, fin_ref)
+    zr_cls, zb_cls = _ridge_residualize_pair(
+        ref_clean.z_cls,
+        blind_arch.z_cls,
+        u_ref=ref_clean.u_obs,
+        u_query=blind_arch.u_obs,
+        unit_norm=unit_norm,
+    )
     cohort, u_dist_opt, cohort_nan = _cohort_ood(
-        ref_use,
+        ref_clean,
         blind_arch,
-        z_ref=ridge.transform(zr_in, ref_use.u_obs),
-        z_blind=ridge.transform(zb_in, blind_arch.u_obs),
+        z_ref=zr_cls,
+        z_blind=zb_cls,
         metric="euclidean",
         return_u_dist=True,
-    )
-    u_dist = (
-        np.zeros(len(blind_arch.sample_ids), dtype=np.float64)
-        if u_dist_opt is None
-        else u_dist_opt
     )
     oas = partial(
         _oas_surprise,
@@ -4477,28 +4780,32 @@ def _v7_e1_axes(
         unit_norm=unit_norm,
         fit_mask=fit_mask,
     )
-    mahal = np.asarray(
-        np.max(
-            [
-                oas(ref_use.z_cls, blind_arch.z_cls),
-                oas(ref_use.z_layers, blind_arch.z_layers),
-                oas(ref_use.z_band, blind_arch.z_band),
-            ],
-            axis=0,
+    mahal = np.fmax(
+        np.fmax(
+            oas(
+                ref_use.z_cls,
+                blind_arch.z_cls,
+                pre_res=(zr_cls, zb_cls) if ref_clean is ref_use else None,
+            ),
+            oas(ref_use.z_layers, blind_arch.z_layers),
         ),
-        dtype=np.float64,
+        oas(ref_use.z_band, blind_arch.z_band),
     )
     patch = oas(ref_use.z_patch, blind_arch.z_patch)
     if blind_arch.patch_peak is not None:
-        patch = np.maximum(
-            patch, evt_surprise(blind_arch.patch_peak, fit_mask=fit_mask)
-        )
-    return cohort, mahal, patch, u_dist, cohort_nan
+        patch = np.fmax(patch, evt_surprise(blind_arch.patch_peak, fit_mask=fit_mask))
+    return _V7E1Axes(
+        cohort,
+        np.asarray(mahal, dtype=np.float64),
+        np.asarray(patch, dtype=np.float64),
+        np.zeros(len(blind_arch.sample_ids), dtype=np.float64)
+        if u_dist_opt is None
+        else u_dist_opt,
+        cohort_nan,
+    )
 
 
-def _pre_quarantine(
-    blind_arch: ExtractedArchive, opts: Engine4V7Options
-) -> tuple[Floats, Floats, Bools]:
+def _pre_quarantine(blind_arch: ExtractedArchive, opts: Engine4V7Options) -> _PreVeto:
     """Compute Pass-0 physical quarantine before fitting internal EVT tails."""
     n = len(blind_arch.sample_ids)
     spike = (
@@ -4513,7 +4820,7 @@ def _pre_quarantine(
     else:
         veto_p = spike
         quar = spike >= SPIKE_FLAG_MIN
-    return spike, veto_p, quar & ~_miri_detected_clean_mask(blind_arch, spike)
+    return _PreVeto(spike, veto_p, quar & ~_miri_detected_clean_mask(blind_arch, spike))
 
 
 def compute_v7_phys_bundle(
@@ -4548,15 +4855,16 @@ def compute_v7_phys_bundle(
         fit_mask=fit_mask,
     )
     return V7PhysBundle(
-        learned_tension=t_parts[0],
-        phot_ood=t_parts[1],
-        opt_tension=t_parts[2],
-        miri_tension=t_parts[3],
-        tension_r2=t_parts[4],
+        learned_tension=t_parts.learned,
+        phot_ood=t_parts.phot_ood,
+        opt_tension=t_parts.opt_tension,
+        miri_tension=t_parts.miri_tension,
+        tension_r2=t_parts.tension_r2,
         lobo_ood=lobo_ood,
         sed_surp=sed_surp,
         sed_lnb=sed_lnb,
         has_hst=None if hst_b is None else hst_b[2],
+        n_phys_ref=len(phys_use.sample_ids),
     )
 
 
@@ -4573,9 +4881,9 @@ def _score_v7_components(
     )
     zeros = np.zeros(len(blind_arch.sample_ids), dtype=np.float64)
     components = np.stack([
-        e1[0],
-        e1[1],
-        e1[2],
+        e1.cohort,
+        e1.mahal,
+        e1.patch,
         np.max(
             [evt_surprise(c, fit_mask=fit_mask) for c in blind_arch.e3c_scores.T],
             axis=0,
@@ -4592,8 +4900,8 @@ def _score_v7_components(
         zeros,
     ])
     return components, {
-        "u_dist": e1[3],
-        "cohort_nan": e1[4],
+        "u_dist": e1.u_dist,
+        "cohort_nan": e1.cohort_nan,
         "tension_r2": phys_bundle.tension_r2,
         "sed_lnb": phys_bundle.sed_lnb,
         "phot_ood": phys_bundle.phot_ood,
@@ -4606,7 +4914,10 @@ def _score_v7_components(
 def _miri_detected_clean_mask(blind_arch: ExtractedArchive, spike: Floats) -> Bools:
     """Exempt NIRCam-dark MIRI-detected (>= 5 sigma) clean sources from quarantine."""
     n = len(blind_arch.sample_ids)
-    if blind_arch.band_phot is None or blind_arch.band_phot.shape[1] < 2:  # noqa: PLR2004 Needs MIRI column.
+    if (
+        blind_arch.band_phot is None
+        or blind_arch.band_phot.shape[1] < MIN_MULTIBAND_COUNT
+    ):
         return np.zeros(n, dtype=np.bool_)
     miri_cols = (
         [col for _, col in PHOT_MIRI_REF_PAIRS]
@@ -4619,7 +4930,7 @@ def _miri_detected_clean_mask(blind_arch: ExtractedArchive, spike: Floats) -> Bo
         np.isfinite(f_m) & np.isfinite(e_m) & (e_m > 0.0) & (f_m >= 5.0 * e_m),
         axis=1,
     )
-    dark_nircam = _n_nircam_det(blind_arch) < 2  # noqa: PLR2004 NIRCam-dark threshold.
+    dark_nircam = _n_nircam_det(blind_arch) < NIRCAM_DARK_MIN_BANDS
     valid_ok = blind_arch.u_obs[:, U_VALID_FRAC] >= ART_VALID_FRAC_MAX
     return np.asarray(
         has_miri & dark_nircam & valid_ok & (spike < SPIKE_FLAG_MIN), dtype=np.bool_
@@ -4631,7 +4942,7 @@ def _assemble_v7_scores(
     components: Floats,
     diag: dict[str, Any],
     *,
-    pre_veto: tuple[Floats, Floats, Bools],
+    pre_veto: _PreVeto,
     has_hst: Bools | None,
 ) -> _BlindScores:
     n = len(blind_arch.sample_ids)
@@ -4739,15 +5050,9 @@ def run_engine4_v7(
         blind_arch, components, diag, pre_veto=pre_veto, has_hst=phys_bundle.has_hst
     )
     summary: dict[str, Any] = {
+        **_init_engine4_summary(ref_use, blind_arch, seed=opts.seed, min_sep=min_sep),
         "engine4_version": "v7",
-        "seed": opts.seed,
-        "n_ref": len(ref_use.sample_ids),
-        "n_phys_ref": len(phys_base.sample_ids),
-        "field_counts": {
-            "ref": dict(sorted(Counter(ref_use.field_names).items())),
-            "blind": dict(sorted(Counter(blind_arch.field_names).items())),
-        },
-        "min_ref_blind_sep_arcsec": round(min_sep, 2),
+        "n_phys_ref": phys_bundle.n_phys_ref or len(phys_base.sample_ids),
         "tension_r2": round(float(diag["tension_r2"]), 4),
         "cohort_nan": int(diag["cohort_nan"]),
         "hst_bands": list(HST_BANDS) if phys_bundle.has_hst is not None else [],
@@ -4868,7 +5173,7 @@ def _run_engine3_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, f
 
 
 def _valid_cohort_surveys(field_names: list[str], *, exclude_prefixes: set[str]) -> int:
-    counts = Counter(f.split("-")[0] for f in field_names)
+    counts = Counter(_survey_prefix(f) for f in field_names)
     return sum(
         1
         for pref, cnt in counts.items()
@@ -4895,21 +5200,12 @@ def _filter_ref_overlap(
             f'{BLIND_MIN_SEP_ARCSEC:.0f}" of blind sky under strict_blind=True.'
         )
         raise RuntimeError(msg)
-    blind_prefixes = {f.split("-")[0] for f in blind_arch.field_names}
+    blind_prefixes = {_survey_prefix(f) for f in blind_arch.field_names}
     pre_rows = len(ref_arch.sample_ids)
     pre_surveys = _valid_cohort_surveys(
         ref_arch.field_names, exclude_prefixes=blind_prefixes
     )
-    keep_list = keep.tolist()
-    filtered = ExtractedArchive(
-        sample_ids=[
-            s for s, ok in zip(ref_arch.sample_ids, keep_list, strict=True) if ok
-        ],
-        field_names=[
-            f for f, ok in zip(ref_arch.field_names, keep_list, strict=True) if ok
-        ],
-        **{k: v[keep] for k, v in _archive_arrays(ref_arch).items()},
-    )
+    filtered = _slice_archive(ref_arch, keep)
     post_counts = dict(sorted(Counter(filtered.field_names).items()))
     post_surveys = _valid_cohort_surveys(
         filtered.field_names, exclude_prefixes=blind_prefixes
@@ -4949,6 +5245,7 @@ def _run_phys_only_cli(args: argparse.Namespace) -> dict[str, Any]:
         max_objects=args.max_ref,
         compute_e3c=args.compute_e3c,
         e3c_v7=args.e3c_v7,
+        load_fields=frozenset(),
     )
     return {
         "mode": "phys_only",
@@ -4959,7 +5256,36 @@ def _run_phys_only_cli(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _validate_engine4_cli_inputs(
+    args: argparse.Namespace,
+) -> PhysicalArtifactVeto | None:
+    req = [
+        ("--img-manifest", args.img_manifest),
+        ("--blind-manifest", args.blind_manifest),
+        ("--backbone-ckpt", args.backbone_ckpt),
+    ]
+    opt = [
+        ("--e2-ckpt", None if args.v7 else args.e2_ckpt),
+        ("--nirspec-gallery", None if args.v7 else args.nirspec_gallery),
+        ("--gold-catalog", args.gold_catalog),
+        ("--hst-sidecar-ref", args.hst_sidecar_ref),
+        ("--hst-sidecar-blind", args.hst_sidecar_blind),
+        ("--veto-model", args.veto_model),
+    ]
+    for flag, p in (*req, *opt):
+        if p is not None and not Path(p).is_file():
+            msg = f"{flag} file does not exist: {p}"
+            raise FileNotFoundError(msg)
+    for hst_p in (args.hst_sidecar_ref, args.hst_sidecar_blind):
+        if hst_p is not None:
+            validate_hst_sidecar(Path(hst_p))
+    if args.v7 and args.veto_model is not None:
+        return PhysicalArtifactVeto.load(args.veto_model)
+    return None
+
+
 def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, Any]:
+    veto = _validate_engine4_cli_inputs(args)
     if dev.type == "cuda":
         configure_cuda_runtime()
     backbone_sha = file_sha256(args.backbone_ckpt)
@@ -5004,11 +5330,6 @@ def _run_engine4_cli(args: argparse.Namespace, dev: torch.device) -> dict[str, A
         "blind_manifest_sha256": file_sha256(args.blind_manifest),
     }
     if args.v7:
-        veto = (
-            PhysicalArtifactVeto.load(args.veto_model)
-            if args.veto_model is not None
-            else None
-        )
         report = run_engine4_v7(
             ref_arch,
             blind_arch,

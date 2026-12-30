@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import importlib
 import itertools
 import json
 import math
@@ -13,12 +15,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import huggingface_hub
-from huggingface_hub.errors import RemoteEntryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, RemoteEntryNotFoundError
+import requests
 import torch
+
+from jwst_peculiar.config import written
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,6 +40,139 @@ DEFAULT_RETRY_WAIT_SEC = 600
 DEFAULT_POLL_SEC = 15
 DEFAULT_MAX_RETRIES = 6
 HEARTBEAT_LOG_SEC = 120.0
+GIT_TIMEOUT_SEC = 120
+_T = TypeVar("_T")
+_TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 520, 522, 524})
+_PERMANENT_HTTP_CODES = frozenset({400, 401, 403, 404, 405, 410, 422})
+_PERMANENT_XET_NAMES = frozenset({"XetAuthenticationError", "XetObjectNotFoundError"})
+_TRANSIENT_XET_NAMES = frozenset({"XetDownloadError", "XetUploadError"})
+
+
+def _http_status_code(exc: BaseException) -> int | None:
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _http_status_transient(exc: BaseException) -> bool:
+    code = _http_status_code(exc)
+    return code is not None and code in _TRANSIENT_HTTP_CODES
+
+
+def _httpx_like_transient(exc: BaseException) -> bool | None:
+    mod = type(exc).__module__.lower()
+    if not (mod.startswith(("httpx", "httpx2"))):
+        return None
+    for pkg_name in ("httpx2", "httpx"):
+        try:
+            hx = importlib.import_module(pkg_name)
+        except ModuleNotFoundError:
+            continue
+        if isinstance(exc, getattr(hx, "HTTPStatusError", ())):
+            return _http_status_transient(exc)
+        t_types = tuple(
+            t
+            for name in ("TransportError", "TimeoutException", "RequestError")
+            if isinstance(t := getattr(hx, name, None), type)
+        )
+        if t_types and isinstance(exc, t_types):
+            return True
+    return None
+
+
+def _classify_xet_exc(exc: BaseException) -> bool | None:
+    name = type(exc).__name__
+    if name in _PERMANENT_XET_NAMES:
+        return False
+    if name in _TRANSIENT_XET_NAMES:
+        return True
+    mod = type(exc).__module__.lower()
+    msg = str(exc).lower()
+    if "hf_xet" in mod or "xet" in mod or "cas service" in msg or "xet" in msg:
+        return not any(
+            tok in msg
+            for tok in ("401", "403", "404", "unauthorized", "forbidden", "not found")
+        )
+    return None
+
+
+def _classify_hf_exc(exc: BaseException) -> bool | None:
+    res = _classify_xet_exc(exc)
+    if res is None:
+        if isinstance(exc, (HfHubHTTPError, requests.HTTPError)):
+            res = _http_status_transient(exc)
+        elif (hx_res := _httpx_like_transient(exc)) is not None:
+            res = hx_res
+        elif isinstance(
+            exc,
+            (requests.Timeout, requests.ConnectionError, TimeoutError, ConnectionError),
+        ):
+            res = True
+        else:
+            code = _http_status_code(exc)
+            if code in _PERMANENT_HTTP_CODES:
+                res = False
+            elif code in _TRANSIENT_HTTP_CODES:
+                res = True
+    return res
+
+
+def is_transient_hf_error(exc: BaseException) -> bool:
+    """Return True iff `exc` (or its cause chain) is a retryable HF/httpx2/Xet blip."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        verdict = _classify_hf_exc(cur)
+        if verdict is not None:
+            return verdict
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def hf_retry(fn: Callable[[], _T], *, label: str = "hf", max_attempts: int = 5) -> _T:
+    """Retry transient HF Hub / httpx2 / hf_xet operations with exponential backoff."""
+    n_tries = max(1, int(max_attempts))
+    for attempt in range(n_tries):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt + 1 >= n_tries or not is_transient_hf_error(exc):
+                raise
+            wait_s = min(60.0, 2.0 * (2**attempt))
+            sys.stderr.write(
+                f"[tierb.cloud] {label} transient error ({type(exc).__name__}: {exc}); "
+                f"retrying in {wait_s:.0f}s ({attempt + 1}/{n_tries})\n"
+            )
+            sys.stderr.flush()
+            time.sleep(wait_s)
+    msg = f"{label} retry loop exited unexpectedly"
+    raise RuntimeError(msg)
+
+
+def session_elapsed_sec(*, warn_prefix: str = "") -> float | None:
+    """Return elapsed seconds since `SESSION_START_ENV`, or None if unset/invalid."""
+    raw = os.environ.get(SESSION_START_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        epoch = float(raw)
+    except ValueError:
+        if warn_prefix:
+            sys.stderr.write(
+                f"[{warn_prefix}] Ignoring invalid {SESSION_START_ENV}={raw!r}; "
+                "using per-process wall clock.\n"
+            )
+        return None
+    now = time.time()
+    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > now:
+        if warn_prefix:
+            sys.stderr.write(
+                f"[{warn_prefix}] Ignoring out-of-range {SESSION_START_ENV}={raw!r}; "
+                "using per-process wall clock.\n"
+            )
+        return None
+    return now - epoch
 
 
 @dataclass(frozen=True)
@@ -71,15 +210,31 @@ def _hardware_summary() -> dict[str, Any]:
 
 
 def _git(
-    repo_dir: Path, args: list[str], *, check: bool = False
+    repo_dir: Path,
+    args: list[str],
+    *,
+    check: bool = False,
+    timeout: int = GIT_TIMEOUT_SEC,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
-        ["git", *args],  # noqa: S607 The git executable is on PATH.
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=check,
-    )
+    try:
+        return subprocess.run(  # noqa: S603 Call invokes a fixed git subcommand.
+            ["git", *args],  # noqa: S607 The git executable is on PATH.
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=check,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise
+        sys.stderr.write(
+            f"[autopilot] git {' '.join(args)} timed out after {timeout}s\n"
+        )
+        sys.stderr.flush()
+        return subprocess.CompletedProcess(
+            ["git", *args], returncode=124, stdout="", stderr=str(exc)
+        )
 
 
 def _git_output(repo_dir: Path, args: list[str]) -> str:
@@ -103,6 +258,17 @@ def _sync_repo_head(repo_dir: Path) -> str:
 _CREATED_HF_REPOS: set[str] = set()
 
 
+def _ensure_hf_dataset_repo(api: huggingface_hub.HfApi, hf_repo: str) -> None:
+    if hf_repo not in _CREATED_HF_REPOS:
+        hf_retry(
+            lambda: api.create_repo(
+                repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True
+            ),
+            label=f"autopilot_create_repo:{hf_repo}",
+        )
+        _CREATED_HF_REPOS.add(hf_repo)
+
+
 def _upload_hf_bytes(
     hf_repo: str, path_in_repo: str, payload: bytes, *, token: str | None
 ) -> bool:
@@ -110,17 +276,16 @@ def _upload_hf_bytes(
         return True
     try:
         api = huggingface_hub.HfApi(token=token)
-        if hf_repo not in _CREATED_HF_REPOS:
-            api.create_repo(
-                repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True
-            )
-            _CREATED_HF_REPOS.add(hf_repo)
-        api.upload_file(
-            path_or_fileobj=payload,
-            path_in_repo=path_in_repo,
-            repo_id=hf_repo,
-            repo_type="dataset",
-            commit_message=f"Update {path_in_repo}",
+        _ensure_hf_dataset_repo(api, hf_repo)
+        hf_retry(
+            lambda: api.upload_file(
+                path_or_fileobj=payload,
+                path_in_repo=path_in_repo,
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Update {path_in_repo}",
+            ),
+            label=f"autopilot_upload:{path_in_repo}",
         )
     except Exception as exc:  # noqa: BLE001 Log upload errors must not crash training.
         sys.stderr.write(f"[autopilot] HF upload failed for {path_in_repo}: {exc}\n")
@@ -132,18 +297,19 @@ def _upload_hf_bytes(
 def _download_completed_ids(hf_repo: str, *, token: str | None) -> dict[str, Any]:
     if not hf_repo or not token:
         return {}
-    huggingface_hub.HfApi(token=token).create_repo(
-        repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True
-    )
+    _ensure_hf_dataset_repo(huggingface_hub.HfApi(token=token), hf_repo)
     try:
         local = Path(
             # A failed check must raise, not return a stale cached copy.
-            huggingface_hub.hf_hub_download(
-                repo_id=hf_repo,
-                filename="completed.json",
-                repo_type="dataset",
-                token=token,
-                force_download=True,
+            hf_retry(
+                lambda: huggingface_hub.hf_hub_download(
+                    repo_id=hf_repo,
+                    filename="completed.json",
+                    repo_type="dataset",
+                    token=token,
+                    force_download=True,
+                ),
+                label="autopilot_download:completed.json",
             )
         )
     except RemoteEntryNotFoundError:
@@ -163,12 +329,52 @@ def _publish_status(
     cfg.work_dir.mkdir(parents=True, exist_ok=True)
     status_bytes = json.dumps(status, indent=2).encode("utf-8")
     log_bytes = log_text.encode("utf-8", errors="replace")
-    (cfg.work_dir / "status.json").write_bytes(status_bytes)
-    (cfg.work_dir / "latest.log").write_bytes(log_bytes)
+    with written(cfg.work_dir / "status.json") as tmp:
+        tmp.write_bytes(status_bytes)
+    with written(cfg.work_dir / "latest.log") as tmp:
+        tmp.write_bytes(log_bytes)
     _upload_hf_bytes(cfg.hf_repo, "status.json", status_bytes, token=token)
     _upload_hf_bytes(cfg.hf_repo, "latest.log", log_bytes, token=token)
     if run_log_name is not None:
         _upload_hf_bytes(cfg.hf_repo, f"runs/{run_log_name}", log_bytes, token=token)
+
+
+def _maybe_spawn_heartbeat(
+    lines: deque[str],
+    *,
+    last_hb: float,
+    hb_thread: threading.Thread | None,
+    on_heartbeat: Callable[[str], None] | None,
+) -> tuple[float, threading.Thread | None]:
+    now = time.monotonic()
+    if (
+        on_heartbeat is None
+        or (now - last_hb) < HEARTBEAT_LOG_SEC
+        or (hb_thread is not None and hb_thread.is_alive())
+    ):
+        return last_hb, hb_thread
+    tail = "".join(itertools.islice(lines, max(0, len(lines) - 200), None))
+
+    def _run_hb(payload: str) -> None:
+        try:
+            on_heartbeat(payload)
+        except Exception as exc:  # noqa: BLE001 Heartbeat uploads must not crash job drain.
+            sys.stderr.write(f"[autopilot] async heartbeat failed: {exc}\n")
+            sys.stderr.flush()
+
+    thread = threading.Thread(target=_run_hb, args=(tail,), daemon=True)
+    thread.start()
+    return now, thread
+
+
+def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
 
 
 def _run_job_subprocess(
@@ -181,6 +387,7 @@ def _run_job_subprocess(
     last_hb = t0
     full_cmd = [sys.executable, *cmd]
     lines: deque[str] = deque([f"$ {' '.join(full_cmd)}\n"], maxlen=20_000)
+    hb_thread: threading.Thread | None = None
     proc = subprocess.Popen(  # noqa: S603 Controlled queue jobs use sys.executable.
         full_cmd,
         cwd=cwd,
@@ -197,23 +404,21 @@ def _run_job_subprocess(
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 lines.append(line)
-                now = time.monotonic()
-                if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_LOG_SEC:
-                    tail = itertools.islice(lines, max(0, len(lines) - 200), None)
-                    on_heartbeat("".join(tail))
-                    last_hb = now
+                last_hb, hb_thread = _maybe_spawn_heartbeat(
+                    lines,
+                    last_hb=last_hb,
+                    hb_thread=hb_thread,
+                    on_heartbeat=on_heartbeat,
+                )
         rc = proc.wait()
     except BaseException:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        _terminate_proc(proc)
         raise
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
+        if hb_thread is not None:
+            hb_thread.join(timeout=30.0)
     return rc, "".join(lines), time.monotonic() - t0
 
 
@@ -268,17 +473,8 @@ def _job_eligible(
 
 
 def _session_remaining_sec(max_wall_sec: float) -> float:
-    raw = os.environ.get(SESSION_START_ENV, "").strip()
-    if not raw:
-        return max_wall_sec
-    try:
-        epoch = float(raw)
-    except ValueError:
-        return max_wall_sec
-    now = time.time()
-    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > now:
-        return max_wall_sec
-    return max_wall_sec - (now - epoch)
+    elapsed = session_elapsed_sec()
+    return max_wall_sec if elapsed is None else max_wall_sec - elapsed
 
 
 def _job_min_remaining_sec(job: dict[str, Any]) -> float:

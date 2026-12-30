@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 import warnings
 
 import numpy as np
@@ -699,11 +699,9 @@ def _chain_scores(xy: Floats, colours: Floats) -> Floats:
     if len(pairs) == 0:
         return out
     dists = np.maximum(np.linalg.norm(xy[pairs[:, 0]] - xy[pairs[:, 1]], axis=1), 1e-12)
-    graph = cast(
-        "csr_array[np.float64]",
-        csr_array((dists, (pairs[:, 0], pairs[:, 1])), shape=(n, n), dtype=np.float64),
+    mst = minimum_spanning_tree(
+        csr_array((dists, (pairs[:, 0], pairs[:, 1])), shape=(n, n), dtype=np.float64)
     )
-    mst = minimum_spanning_tree(graph)
     coo = mst.tocoo()
     adj: list[list[int]] = [[] for _ in range(n)]
     for r, c in zip(coo.row, coo.col, strict=True):

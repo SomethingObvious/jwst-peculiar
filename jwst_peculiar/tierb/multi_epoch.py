@@ -240,7 +240,9 @@ def _trim_affine_outliers(
         ):
             break
         hat = np.sum((xk @ xtx_inv) * xk, axis=1)
-        press = np.sum(res**2, axis=1) / np.maximum(1.0 - hat, 1e-6) ** 2
+        # Internally studentized residual ||r_i||^2 / (1 - h_ii) avoids over-trimming
+        # healthy edge anchors while retaining outlier sensitivity.
+        press = np.sum(res**2, axis=1) / np.maximum(1.0 - hat, 1e-6)
         keep[np.flatnonzero(keep)[int(np.argmax(press))]] = False
         n_drop += 1
     return rms, grad, grad_t, n_drop
@@ -456,11 +458,13 @@ def fit_proper_motion(
     floor_mas: float = DEFAULT_EPOCH_FLOOR_MAS,
 ) -> MotionResult:
     """Fit linear proper motion with raw, systematic-floor, and LOPO stability SNRs."""
+    if not (math.isfinite(floor_mas) and floor_mas >= 0.0):
+        msg = f"floor_mas must be finite and non-negative, got {floor_mas!r}."
+        raise ValueError(msg)
     clean = _validate_series(series)
     me, se, ce = _wls_slope(clean.epochs_yr, clean.d_east_mas, clean.sig_mas)
     mn, sn, cn = _wls_slope(clean.epochs_yr, clean.d_north_mas, clean.sig_mas)
-    snr_raw = math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9))
-    sig_fl = np.hypot(clean.sig_mas, max(0.0, float(floor_mas)))
+    sig_fl = np.hypot(clean.sig_mas, float(floor_mas))
     snr_floor = _pair_snr(clean, sig_fl)
     lopo_snr, lopo_status = _lopo_snr(clean, sig_fl, snr_floor)
     return MotionResult(
@@ -469,7 +473,7 @@ def fit_proper_motion(
         sig_e_mas_yr=se,
         sig_n_mas_yr=sn,
         mu_tot_mas_yr=math.hypot(me, mn),
-        snr_raw=snr_raw,
+        snr_raw=math.hypot(me / max(se, 1e-9), mn / max(sn, 1e-9)),
         snr_floor=snr_floor,
         lopo_min_snr=lopo_snr,
         chi2=ce + cn,

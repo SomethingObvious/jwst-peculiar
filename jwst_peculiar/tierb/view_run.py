@@ -18,17 +18,19 @@ import pandas as pd
 from PIL import Image, ImageDraw
 
 from jwst_peculiar.compact import write_compact_outputs
-from jwst_peculiar.config import written
+from jwst_peculiar.config import MIRI_MIN_UM, written
 from jwst_peculiar.cut import asinh_to_uint8
 from jwst_peculiar.tierb.backbone import NUM_CORE_STREAMS
 from jwst_peculiar.tierb.cloud import stream_shards_fifo
-from jwst_peculiar.tierb.harmonize import BAND_REGISTRY
+from jwst_peculiar.tierb.harmonize import BAND_REGISTRY, radius_grid
 from jwst_peculiar.tierb.harvest import (
     BAND_SLOT_MAP,
     iter_tar_npz,
     unpack_sample_dict,
 )
 from jwst_peculiar.tierb.hst_sidecar import (
+    HST_BANDS,
+    HST_DST_PIX_ARCSEC,
     load_hst_sidecar,
     merge_hst_with_jwst_sed,
 )
@@ -41,11 +43,13 @@ from jwst_peculiar.tierb.stage_e34 import (
     SED_BANDS,
     SED_DLAM_UM,
     SED_LAM_UM,
+    phys_shard_cache_paths,
+    read_shard_digests,
 )
 from jwst_peculiar.verdicts import read_verdicts
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Mapping
 
     import numpy.typing as npt
     import torch
@@ -80,7 +84,16 @@ _TRIAGE_COLS = (
     "hst_span_yr_mast",
     "chromatic_offset_mas",
     "chromatic_blend_flag",
+    "mw_matches",
+    "mw_best_p_chance",
+    "l2_status",
+    "l2_reason",
+    "l2_n_dithers",
 )
+_RGB_CANONICAL = ("f444w", "f277w", "f150w")
+_RGB_RED_FALLBACK = ("f444w", "f410m", "f356w", "f770w")
+_MIRI_HERO_NIRCAM_MAX_SNR = 3.0
+_MIRI_HERO_MIN_SNR = 5.0
 SPECS = sorted(BAND_REGISTRY.values(), key=lambda s: s.lam_um)
 LAMS = np.array([s.lam_um for s in SPECS], dtype=np.float64)
 SPEC_SLOT_BY_POS = np.array([BAND_SLOT_MAP[s.name] for s in SPECS], dtype=np.int64)
@@ -139,12 +152,88 @@ def _band_rows(sample: Sample) -> dict[str, int]:
     return {SPECS[k].name: i for k, i in sorted(rows.items())}
 
 
-def _colour(flux: Floats, rows: dict[str, int]) -> U8s:
-    """Return F444W, F277W, and F150W as red, green, and blue on one flux scale."""
+def _central_band_snr(flux: Floats, wht: Floats | None, row_idx: int) -> float:
+    f_c = flux[row_idx, 24:40, 24:40].astype(np.float64)
+    if wht is None:
+        return float(np.max(f_c)) if f_c.size else 0.0
+    w_c = np.maximum(wht[row_idx, 24:40, 24:40].astype(np.float64), 0.0)
+    ok = np.isfinite(f_c) & np.isfinite(w_c) & (w_c > 0.0)
+    if not np.any(ok):
+        return 0.0
+    return float(np.max(f_c[ok] * np.sqrt(w_c[ok])))
+
+
+def _miri_hero_rgb(
+    flux: Floats, rows: dict[str, int], wht: Floats
+) -> tuple[str, tuple[str, str, str]] | None:
+    nircam_snrs = [
+        _central_band_snr(flux, wht, idx)
+        for name, idx in rows.items()
+        if BAND_REGISTRY[name].lam_um < MIRI_MIN_UM
+    ]
+    miri_snrs = [
+        (_central_band_snr(flux, wht, idx), name)
+        for name, idx in rows.items()
+        if BAND_REGISTRY[name].lam_um >= MIRI_MIN_UM
+    ]
+    if not miri_snrs or max(nircam_snrs, default=0.0) >= _MIRI_HERO_NIRCAM_MAX_SNR:
+        return None
+    best_m_snr, best_m = max(miri_snrs, key=lambda x: x[0])
+    if best_m_snr < _MIRI_HERO_MIN_SNR:
+        return None
+    nc_red = sorted(
+        (b for b in rows if BAND_REGISTRY[b].lam_um < MIRI_MIN_UM),
+        key=lambda b: BAND_REGISTRY[b].lam_um,
+        reverse=True,
+    )
+    g_b = nc_red[0] if len(nc_red) >= 1 else best_m
+    b_b = nc_red[1] if len(nc_red) >= 2 else g_b  # noqa: PLR2004 Distinct blue fallback.
+    return f"{best_m.upper()} {g_b.upper()} {b_b.upper()}", (best_m, g_b, b_b)
+
+
+def _select_adaptive_rgb(
+    flux: Floats,
+    rows: dict[str, int],
+    *,
+    wht: Floats | None = None,
+) -> tuple[str, tuple[str | None, str | None, str | None]]:
+    if wht is not None and rows and (hero := _miri_hero_rgb(flux, rows, wht)):
+        return hero
+    if all(b in rows for b in _RGB_CANONICAL):
+        return "F444W F277W F150W", _RGB_CANONICAL
+    avail = sorted(rows, key=lambda b: BAND_REGISTRY[b].lam_um)
+    if not avail:
+        return "no F444W no F277W no F150W", (None, None, None)
+    r_b = next((b for b in _RGB_RED_FALLBACK if b in rows), avail[-1])
+    rem = [b for b in avail if b != r_b]
+    b_b = "f150w" if "f150w" in rem else (rem[0] if rem else r_b)
+    mid = [
+        b
+        for b in rem
+        if b != b_b
+        and BAND_REGISTRY[b_b].lam_um
+        <= BAND_REGISTRY[b].lam_um
+        <= BAND_REGISTRY[r_b].lam_um
+    ]
+    g_b = (
+        "f277w"
+        if "f277w" in mid
+        else (mid[len(mid) // 2] if mid else (rem[len(rem) // 2] if rem else r_b))
+    )
+    # Enforce red-to-blue wavelength ordering across the 3 display channels.
+    ordered = sorted(
+        (r_b, g_b, b_b), key=lambda b: BAND_REGISTRY[b].lam_um, reverse=True
+    )
+    return " ".join(b.upper() for b in ordered), (ordered[0], ordered[1], ordered[2])
+
+
+def _colour(flux: Floats, rows: dict[str, int], *, wht: Floats | None = None) -> U8s:
+    """Return F444W/F277W/F150W RGB, or an SNR-gated adaptive fallback when needed."""
+    _, names = _select_adaptive_rgb(flux, rows, wht=wht)
     blank = np.zeros(flux.shape[1:], dtype=np.float64)
-    names = ("f444w", "f277w", "f150w")
     rgb = np.dstack([
-        flux[rows[b]].astype(np.float64) if b in rows else blank for b in names
+        flux[rows[b]].astype(np.float64) if b is not None and b in rows else blank
+        for b in names
     ])
     peak = float(np.max(rgb[24:40, 24:40]))
     top = peak if peak > 0.0 else max(float(np.max(rgb)), 1e-6)
@@ -159,11 +248,8 @@ def _band_cells(sample: Sample) -> list[tuple[str, U8s]]:
         for arr in (flux, wht):
             arr[i] = np.kron(arr[i], np.ones((3, 3), dtype=np.float32))[64:128, 64:128]
     rows = _band_rows(sample)
-    rgb_label = " ".join(
-        b.upper() if b in rows else f"no {b.upper()}"
-        for b in ("f444w", "f277w", "f150w")
-    )
-    cells: list[tuple[str, U8s]] = [(rgb_label, _colour(flux, rows))]
+    rgb_label, _ = _select_adaptive_rgb(flux, rows, wht=wht)
+    cells: list[tuple[str, U8s]] = [(rgb_label, _colour(flux, rows, wht=wht))]
     for name, i in rows.items():
         snr = flux[i] * np.sqrt(np.maximum(wht[i], 0.0))
         # The floor keeps a band with no detection looking like noise.
@@ -213,8 +299,7 @@ def _arm_centroid_and_snr(
     if coadd is None:
         return None
     img, var, good = coadd
-    gy, gx = np.mgrid[: img.shape[0], : img.shape[1]] - (img.shape[0] - 1) / 2.0
-    rad = np.hypot(gx, gy)
+    rad = radius_grid(img.shape[0], img.shape[1])
     sky = good & (rad >= CHROM_SKY_IN_PX) & (rad <= CHROM_SKY_OUT_PX)
     ap = good & (rad <= CHROM_AP_PX)
     if not np.any(sky) or not np.any(ap):
@@ -222,11 +307,28 @@ def _arm_centroid_and_snr(
     sub = img - float(np.median(img[sky]))
     snr = float(np.sum(sub[ap])) / math.sqrt(max(float(np.sum(var[ap])), 1e-30))
     pos = np.where(ap, np.maximum(sub, 0.0), 0.0)
-    if snr < CHROM_MIN_SNR or float(np.sum(pos)) <= 0.0:
+    tot = float(np.sum(pos))
+    if snr < CHROM_MIN_SNR or tot <= 0.0:
         return None
     return (
-        float(np.sum(pos * gx) / np.sum(pos)),
-        float(np.sum(pos * gy) / np.sum(pos)),
+        float(
+            np.sum(
+                pos
+                * (
+                    np.arange(img.shape[1], dtype=np.float64) - (img.shape[1] - 1) / 2.0
+                )[None, :]
+            )
+            / tot
+        ),
+        float(
+            np.sum(
+                pos
+                * (
+                    np.arange(img.shape[0], dtype=np.float64) - (img.shape[0] - 1) / 2.0
+                )[:, None]
+            )
+            / tot
+        ),
         snr,
     )
 
@@ -285,7 +387,7 @@ def _harmonised_miri_points(phot: Floats) -> tuple[list[list[float]], bool]:
             ratio = f444_core / f_ref
         else:
             ratio, used_wide = 1.0, True
-        lam = float(PHOT_LAM_UM[miri_col] if miri_col >= 0 else PHOT_LAM_UM[-1])
+        lam = float(PHOT_LAM_UM[miri_col])
         pts.append([round(lam, 5), round(f_m * ratio, 5), round(e_m * ratio, 5)])
     pts.sort(key=lambda row: row[0])
     return pts, used_wide
@@ -440,6 +542,27 @@ def _load_hst_map(
     return {sid: (flx[i], err[i]) for i, sid in enumerate(sample_ids) if bool(has[i])}
 
 
+def _nanmean_seeds(z_arr: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float64]:
+    arr = np.asarray(z_arr, dtype=np.float64)
+    ok = np.isfinite(arr)
+    if bool(ok.all()):
+        return np.asarray(arr.mean(axis=0), dtype=np.float64)
+    cnt = np.sum(ok, axis=0)
+    tot = np.sum(np.where(ok, arr, 0.0), axis=0)
+    return np.asarray(
+        np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan), dtype=np.float64
+    )
+
+
+def _nanmax_pair(a: float, b: float) -> float:
+    fa, fb = float(a), float(b)
+    if math.isnan(fa):
+        return fb
+    if math.isnan(fb):
+        return fa
+    return max(fa, fb)
+
+
 def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
     n: int,
     i: int,
@@ -451,10 +574,10 @@ def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
 ) -> dict[str, Any]:
     z_m = ens["z_mean"]
     axes = [
-        float(max(z_m[0, i], z_m[1, i])),
+        _nanmax_pair(float(z_m[0, i]), float(z_m[1, i])),
         float(z_m[3, i]),
         float(z_m[4, i]),
-        float(max(z_m[5, i], z_m[6, i])),
+        _nanmax_pair(float(z_m[5, i]), float(z_m[6, i])),
     ]
     rec: dict[str, Any] = {
         "sample_id": ens["ids"][i],
@@ -539,7 +662,7 @@ def _ensemble_listing(
                 if "quarantine_seeds" in z.files
                 else None
             ),
-            "z_mean": z["z"].mean(axis=0).astype(np.float64),
+            "z_mean": _nanmean_seeds(z["z"]),
             "report": {
                 "n_blind": len(ids),
                 "quarantined": int(np.sum(quar)),
@@ -644,18 +767,19 @@ def _samples_from_tar(
 def _samples(
     manifest: Path, expected: dict[str, tuple[float, float]], fifo: Path
 ) -> dict[str, Sample]:
-    urls: list[str] = list(json.loads(manifest.read_bytes())["train"])
+    raw_man = json.loads(manifest.read_bytes())
+    urls: list[str] = [*raw_man.get("train", []), *raw_man.get("val", [])]
     pairs = [(f"{i:04d}.tar", u) for i, u in enumerate(urls)]
     out: dict[str, Sample] = {}
     got_sky: dict[str, tuple[float, float]] = {}
-    stream = cast(
-        "Generator[Path, None, None]", stream_shards_fifo(pairs, fifo_dir=fifo)
-    )
-    with closing(stream):
-        for tar_path in stream:
-            _collect_tar_samples(tar_path, expected, out=out, got_sky=got_sky)
-            if len(out) == len(expected):
-                break
+    try:
+        with closing(stream_shards_fifo(pairs, fifo_dir=fifo, max_slots=2)) as stream:
+            for tar_path in stream:
+                _collect_tar_samples(tar_path, expected, out=out, got_sky=got_sky)
+                if len(out) == len(expected):
+                    break
+    finally:
+        shutil.rmtree(fifo, ignore_errors=True)
     return _verify_loaded_samples(out, got_sky, expected, source_label=manifest)
 
 
@@ -684,36 +808,127 @@ def _export_queue_band_phot(
             )
 
 
-def export_queue_viewer_bundle(
+def _export_queue_hst_sidecar(
+    hst_sidecar: Path | None, keep_sids: set[str], out_dir: Path
+) -> None:
+    if hst_sidecar is None or not hst_sidecar.is_file() or not keep_sids:
+        return
+    with np.load(hst_sidecar, allow_pickle=False) as z:
+        sids = [str(v) for v in z["sample_id"].tolist()]
+        keep_idx = np.array(
+            [i for i, s in enumerate(sids) if s in keep_sids], dtype=np.intp
+        )
+        if len(keep_idx) == 0:
+            return
+        payload: dict[str, Any] = {
+            "sample_id": np.array([sids[i] for i in keep_idx.tolist()], dtype=np.str_),
+            "hst_bands": (
+                np.asarray(z["hst_bands"], dtype=np.str_)
+                if "hst_bands" in z.files
+                else np.array(HST_BANDS, dtype=np.str_)
+            ),
+            "hst_flux": np.asarray(z["hst_flux"][keep_idx], dtype=np.float32),
+            "hst_err": np.asarray(z["hst_err"][keep_idx], dtype=np.float32),
+            "has_hst": np.asarray(z["has_hst"][keep_idx], dtype=np.bool_),
+            "unit_pix_arcsec": (
+                np.asarray(z["unit_pix_arcsec"], dtype=np.float32)
+                if "unit_pix_arcsec" in z.files
+                else np.float32(HST_DST_PIX_ARCSEC)
+            ),
+            "noise_inflated": (
+                np.asarray(z["noise_inflated"], dtype=np.bool_)
+                if "noise_inflated" in z.files
+                else np.array(0, dtype=np.bool_)
+            ),
+        }
+    with (
+        written(out_dir / "queue_hst_sidecar.npz") as tmp_hst,
+        tmp_hst.open("wb") as fh,
+    ):
+        np.savez_compressed(fh, **payload)
+
+
+def _prune_urls_by_phys_cache(
+    urls: list[str],
+    *,
+    manifest_path: Path,
+    phys_cache_dir: Path | None,
+    keep_sids: set[str],
+) -> list[str]:
+    """Prune tars fail-open: skip only when a cached phys shard has zero hits."""
+    if phys_cache_dir is None or not phys_cache_dir.is_dir() or not urls:
+        return urls
+    digests = read_shard_digests(manifest_path)
+    cand_lists = [
+        phys_shard_cache_paths(
+            urls,
+            phys_cache_dir,
+            compute_e3c=False,
+            e3c_v7=v7_flag,
+            ac_digest="none",
+            shard_digests=digests,
+        )
+        for v7_flag in (True, False)
+    ]
+    kept: list[str] = []
+    for idx, url in enumerate(urls):
+        hit_path = next(
+            (p_list[idx] for p_list in cand_lists if p_list[idx].is_file()), None
+        )
+        if hit_path is None:
+            kept.append(url)
+            continue
+        try:
+            with np.load(hit_path, allow_pickle=False) as z:
+                sids = (
+                    {str(v) for v in z["sample_id"].tolist()}
+                    if "sample_id" in z.files
+                    else {str(v) for v in z["sample_ids"].tolist()}
+                )
+        except (OSError, ValueError, KeyError):
+            kept.append(url)
+            continue
+        if sids & keep_sids:
+            kept.append(url)
+    return kept
+
+
+def export_queue_viewer_bundle(  # noqa: PLR0913 Explicit export paths and cache pruning options.
     manifest_path: Path,
     score_s0_npz: Path,
     *,
     keep_sids: set[str],
     out_dir: Path,
+    hst_sidecar: Path | None = None,
+    phys_cache_dir: Path | None = None,
 ) -> dict[str, tuple[float, bool]]:
-    """Export atomic `queue_stamps.tar` and `queue_band_phot.npz` for viewer replay."""
+    """Export atomic `queue_stamps.tar`, `queue_band_phot.npz`, and HST sidecar."""
     out_dir.mkdir(parents=True, exist_ok=True)
     chrom: dict[str, tuple[float, bool]] = {}
     written_sids: set[str] = set()
     raw_man = json.loads(manifest_path.read_bytes())
-    urls: list[str] = [
+    all_urls: list[str] = [
         *raw_man.get("train", []),
         *raw_man.get("val", []),
     ]
-    fifo_dir = out_dir / "fifo_qexp"
-    stream = cast(
-        "Generator[Path, None, None]",
-        stream_shards_fifo(
-            [(f"qexp_{i:04d}.tar", u) for i, u in enumerate(urls)],
-            fifo_dir=fifo_dir,
-            max_slots=2,
-        ),
+    urls = _prune_urls_by_phys_cache(
+        all_urls,
+        manifest_path=manifest_path,
+        phys_cache_dir=phys_cache_dir,
+        keep_sids=keep_sids,
     )
+    fifo_dir = out_dir / "fifo_qexp"
     try:
         with (
             written(out_dir / "queue_stamps.tar") as tmp_tar,
             tarfile.open(tmp_tar, "w") as tf_out,
-            closing(stream),
+            closing(
+                stream_shards_fifo(
+                    [(f"qexp_{i:04d}.tar", u) for i, u in enumerate(urls)],
+                    fifo_dir=fifo_dir,
+                    max_slots=2,
+                )
+            ) as stream,
         ):
             for tar_p in stream:
                 for name, raw in iter_tar_npz(
@@ -739,7 +954,87 @@ def export_queue_viewer_bundle(
     finally:
         shutil.rmtree(fifo_dir, ignore_errors=True)
     _export_queue_band_phot(score_s0_npz, keep_sids, out_dir)
+    _export_queue_hst_sidecar(hst_sidecar, keep_sids, out_dir)
     return chrom
+
+
+def _load_contact_sheet_samples(
+    manifest_path: Path,
+    want: set[str],
+    *,
+    queue_tar: Path | None,
+    fifo_dir: Path,
+) -> dict[str, Sample]:
+    found: dict[str, Sample] = {}
+    if queue_tar is not None and queue_tar.is_file():
+        for name, raw in iter_tar_npz(
+            queue_tar, keep=lambda n: n.removesuffix(".npz") in want
+        ):
+            found[name.removesuffix(".npz")] = unpack_sample_dict(raw, d4_k=0)
+            if len(found) >= len(want):
+                return found
+    if len(found) >= len(want) or not manifest_path.is_file():
+        return found
+    raw_man = json.loads(manifest_path.read_bytes())
+    urls: list[str] = [*raw_man.get("train", []), *raw_man.get("val", [])]
+    try:
+        with closing(
+            stream_shards_fifo(
+                [(f"cs_{i:04d}.tar", u) for i, u in enumerate(urls)],
+                fifo_dir=fifo_dir,
+                max_slots=2,
+            )
+        ) as stream:
+            for tar_p in stream:
+                for name, raw in iter_tar_npz(
+                    tar_p,
+                    keep=lambda n: (
+                        (s := n.removesuffix(".npz")) in want and s not in found
+                    ),
+                ):
+                    found[name.removesuffix(".npz")] = unpack_sample_dict(raw, d4_k=0)
+                if len(found) >= len(want):
+                    break
+    finally:
+        shutil.rmtree(fifo_dir, ignore_errors=True)
+    return found
+
+
+def render_contact_sheet(  # noqa: PLR0913 Explicit contact-sheet rendering inputs.
+    manifest_path: Path,
+    top_ids: list[str],
+    *,
+    titles: list[str],
+    out_png: Path,
+    queue_tar: Path | None = None,
+    cols: int = 5,
+) -> Path:
+    """Render an atomic multi-band RGB contact sheet PNG from queue tar or manifest."""
+    found = _load_contact_sheet_samples(
+        manifest_path,
+        set(top_ids),
+        queue_tar=queue_tar,
+        fifo_dir=out_png.parent / "fifo_cs",
+    )
+    title_h = 20
+    n_cols = max(1, int(cols))
+    n_rows = max(1, (len(top_ids) + n_cols - 1) // n_cols)
+    sheet = Image.new(
+        "RGB", (n_cols * PANEL, n_rows * (PANEL + title_h)), color=(18, 20, 26)
+    )
+    draw = ImageDraw.Draw(sheet)
+    for idx, (sid, ttl) in enumerate(zip(top_ids, titles, strict=True)):
+        x0, y0 = (idx % n_cols) * PANEL, (idx // n_cols) * (PANEL + title_h)
+        if (samp := found.get(sid)) is not None:
+            tile = Image.fromarray(
+                np.ascontiguousarray(_band_cells(samp)[0][1][::-1])
+            ).resize((PANEL, PANEL), Image.Resampling.NEAREST)
+            sheet.paste(tile, (x0, y0 + title_h))
+        draw.text((x0 + 3, y0 + 3), str(ttl)[:22], fill="#f0c060")
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with written(out_png) as tmp:
+        sheet.save(tmp, format="PNG")
+    return out_png
 
 
 def _redshifts(t: pd.DataFrame, path: Path) -> npt.NDArray[np.float64]:
@@ -786,8 +1081,10 @@ def _write_field(folder: Path, t: pd.DataFrame) -> None:
     }
     meta = {"shape": [n, n], "filters": [], "pixel_scale_arcsec": STAMP_PIX, "wcs": wcs}
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "field.json").write_text(json.dumps(meta), encoding="utf-8")
-    Image.new("RGB", (64, 64)).save(folder / "field.png")
+    with written(folder / "field.json") as tmp_json:
+        tmp_json.write_text(json.dumps(meta), encoding="utf-8")
+    with written(folder / "field.png") as tmp_png:
+        Image.new("RGB", (64, 64)).save(tmp_png, format="PNG")
 
 
 def _sky_map(df: pd.DataFrame) -> dict[str, tuple[float, float]]:
@@ -865,25 +1162,155 @@ def _check_verdicts(out: Path, t: pd.DataFrame) -> dict[str, tuple[float, float]
     return {k: old_sky[k] for k in keys if k in old_sky}
 
 
-def _merge_triage(t: pd.DataFrame, path: Path) -> pd.DataFrame:
-    """Attach optional `discovery_triage.py` CSV/JSON columns by sample id."""
-    if path.suffix.lower() == ".json":
-        raw_rows = cast(
-            "list[dict[str, Any]]", json.loads(path.read_text(encoding="utf-8"))
-        )
+def _clean_text_val(val: Any) -> str:  # noqa: ANN401 Heterogeneous JSON/CSV cell.
+    if val is None or isinstance(val, (dict, list)):
+        return ""
+    if isinstance(val, float) and not math.isfinite(val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in {"", "nan", "none", "null"} else s
+
+
+def _format_mw_item(item: Any) -> str:  # noqa: ANN401 Heterogeneous JSON entry.
+    if not isinstance(item, dict):
+        return _clean_text_val(item)
+    cat = _clean_text_val(item.get("catalog") or item.get("table"))
+    if not cat:
+        return ""
+    sep = item.get("sep_arcsec")
+    if isinstance(sep, (int, float)) and math.isfinite(float(sep)):
+        return f'{cat} ({float(sep):.2f}")'
+    return cat
+
+
+def _format_mw_summary(raw_mw: Any, raw_p: Any) -> str:  # noqa: ANN401 JSON/CSV cell.
+    if isinstance(raw_mw, list):
+        mw_txt = ", ".join(p for item in raw_mw[:3] if (p := _format_mw_item(item)))
     else:
-        raw_rows = [
-            {str(k): v for k, v in rec.items()}
-            for rec in pd.read_csv(path).to_dict(orient="records")
-        ]
-    lut = {str(r["sample_id"]): r for r in raw_rows if "sample_id" in r}
+        txt = _clean_text_val(raw_mw)
+        mw_txt = "" if txt.startswith(("{", "[")) else txt
+    if not mw_txt:
+        return ""
+    try:
+        p_val = float(raw_p)
+        if math.isfinite(p_val):
+            return f"MW: {mw_txt} (p_chance={p_val:.2g})"
+    except (TypeError, ValueError):
+        pass
+    return f"MW: {mw_txt}"
+
+
+def _format_triage_desc(row: Mapping[str, Any]) -> str:
+    segs: list[str] = []
+    status = _clean_text_val(row.get("triage_status"))
+    if status:
+        cat = _clean_text_val(row.get("triage_catalog"))
+        mid = _clean_text_val(row.get("triage_match_id"))
+        detail = f"{status} ({cat} {mid})".strip() if (cat or mid) else status
+        segs.append(f"Triage: {detail}")
+    if bool(row.get("has_wfss_coverage")):
+        wfss = _clean_text_val(row.get("wfss_obs_ids"))
+        segs.append(f"WFSS: {wfss}" if wfss else "WFSS: covered")
+    mw_seg = _format_mw_summary(row.get("mw_matches"), row.get("mw_best_p_chance"))
+    if mw_seg:
+        segs.append(mw_seg)
+    l2_st = _clean_text_val(row.get("l2_status"))
+    if l2_st:
+        l2_r = _clean_text_val(row.get("l2_reason"))
+        segs.append(f"L2: {l2_st} ({l2_r})" if l2_r else f"L2: {l2_st}")
+    chrom = row.get("chromatic_offset_mas")
+    if isinstance(chrom, (int, float, str)):
+        try:
+            c_val = float(chrom)
+            if math.isfinite(c_val):
+                flag_s = " blend-flag" if bool(row.get("chromatic_blend_flag")) else ""
+                segs.append(f"Chromatic: {c_val:.1f} mas{flag_s}")
+        except ValueError:
+            pass
+    return " | ".join(segs)
+
+
+def _load_l2_lookup(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = raw.get("results", raw) if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return {}
+    lut: dict[str, dict[str, Any]] = {}
+    for rec in rows:
+        if not isinstance(rec, dict):
+            continue
+        sid = _clean_text_val(rec.get("sample_id") or rec.get("id"))
+        if not sid:
+            continue
+        lut[sid] = {
+            "l2_status": _clean_text_val(
+                rec.get("l2_status") or rec.get("verdict") or rec.get("status")
+            ),
+            "l2_reason": _clean_text_val(rec.get("l2_reason") or rec.get("reason")),
+            "l2_n_dithers": rec.get("l2_n_dithers", rec.get("n_dithers", "")),
+        }
+    return lut
+
+
+def _load_triage_lookup(
+    path: Path | None, l2_path: Path | None
+) -> dict[str, dict[str, Any]]:
+    lut: dict[str, dict[str, Any]] = {}
+    if path is not None and path.is_file():
+        if path.suffix.lower() == ".json":
+            raw_rows = cast(
+                "list[dict[str, Any]]", json.loads(path.read_text(encoding="utf-8"))
+            )
+        else:
+            raw_rows = [
+                {str(k): v for k, v in rec.items()}
+                for rec in pd.read_csv(path).to_dict(orient="records")
+            ]
+        lut = {str(r["sample_id"]): dict(r) for r in raw_rows if "sample_id" in r}
+    if l2_path is not None and l2_path.is_file():
+        for sid, l2_rec in _load_l2_lookup(l2_path).items():
+            lut.setdefault(sid, {}).update({k: v for k, v in l2_rec.items() if v != ""})
+    return lut
+
+
+def _format_triage_cell(col: str, val: Any) -> Any:  # noqa: ANN401 Heterogeneous cell.
+    if not isinstance(val, list):
+        return val
+    if col == "mw_matches":
+        return _format_mw_summary(val, None).removeprefix("MW: ")
+    return ",".join(_clean_text_val(x) for x in val if _clean_text_val(x))
+
+
+def _merge_triage(
+    t: pd.DataFrame,
+    path: Path | None,
+    *,
+    l2_path: Path | None = None,
+) -> pd.DataFrame:
+    """Attach optional triage/MW/L2 columns and synthesise clean card descriptions."""
+    lut = _load_triage_lookup(path, l2_path)
+    if not lut:
+        return t
     out = t.copy()
+    id_list = out["id"].astype(str).tolist()
     for col in _TRIAGE_COLS:
-        vals: list[Any] = []
-        for sid in out["id"].tolist():
-            val = lut.get(str(sid), {}).get(col, "")
-            vals.append(",".join(str(x) for x in val) if isinstance(val, list) else val)
-        out[col] = vals
+        out[col] = [
+            _format_triage_cell(col, lut.get(sid, {}).get(col, "")) for sid in id_list
+        ]
+    if "description" in out.columns:
+        out["description"] = [
+            f"{base} {extra}".strip()
+            if (extra := _format_triage_desc(lut.get(sid, {})))
+            else base
+            for sid, base in zip(
+                id_list, out["description"].astype(str).tolist(), strict=True
+            )
+        ]
     return out
 
 
@@ -921,6 +1348,29 @@ def _load_view_samples(
     raise SystemExit(msg)
 
 
+def _auto_companion_paths(
+    work_dir: Path, a: argparse.Namespace
+) -> tuple[Path | None, Path | None, Path | None]:
+    hst_p = a.hst_sidecar
+    if hst_p is None and (cand_h := work_dir / "queue_hst_sidecar.npz").is_file():
+        hst_p = cand_h
+    triage_p = a.triage
+    if triage_p is None:
+        for cand_t in (
+            work_dir / "triage" / "triage_enriched.json",
+            work_dir / "triage_enriched.json",
+        ):
+            if cand_t.is_file():
+                triage_p = cand_t
+                break
+    l2_p = (
+        cand_l2
+        if (cand_l2 := work_dir / "l2_dither_forensics.json").is_file()
+        else None
+    )
+    return hst_p, triage_p, l2_p
+
+
 def main(argv: list[str] | None = None) -> int:
     """Write view.yaml, rank.csv, and multi-band sheets for one Tier B blind run."""
     a = _parse_view_args(argv)
@@ -930,15 +1380,16 @@ def main(argv: list[str] | None = None) -> int:
     subqueues = (
         {s.strip() for s in a.subqueue.split(",") if s.strip()} if a.subqueue else None
     )
-    t = _listing(a.work_dir, subqueues=subqueues, hst_sidecar=a.hst_sidecar)
+    hst_p, triage_p, l2_p = _auto_companion_paths(a.work_dir, a)
+    t = _listing(a.work_dir, subqueues=subqueues, hst_sidecar=hst_p)
     if t.empty:
         msg = f"No shortlist or flagged objects found in {a.work_dir}."
         raise SystemExit(msg)
     _check_verdicts(a.out, t)
     if a.redshifts is not None:
         t["z_phot"] = _redshifts(t, a.redshifts)
-    if a.triage is not None:
-        t = _merge_triage(t, a.triage)
+    if triage_p is not None or l2_p is not None:
+        t = _merge_triage(t, triage_p, l2_path=l2_p)
     ids = [str(v) for v in t["id"].tolist()]
     got = _load_view_samples(a, _sky_map(t))
     side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))

@@ -338,8 +338,16 @@ def _band_stream_specs(band: str) -> list[tuple[int, float, bool]]:
 def _read_first_image(path: Path) -> tuple[npt.NDArray[np.float32], Any]:
     with fits.open(path, memmap=False) as hdul:
         h_any: Any = hdul
-        hdu = h_any[1] if len(h_any) > 1 and h_any[1].data is not None else h_any[0]
-        return np.asarray(hdu.data, dtype=np.float32), hdu.header
+        for hdu in h_any:
+            data = hdu.data
+            if (
+                isinstance(data, np.ndarray)
+                and data.ndim == 2  # noqa: PLR2004 2D celestial image plane.
+                and data.dtype.kind in "fiu"
+            ):
+                return np.asarray(data, dtype=np.float32), hdu.header
+    msg = f"{path} does not contain a 2D numeric image HDU."
+    raise ValueError(msg)
 
 
 def _read_i2d_sci_wht(

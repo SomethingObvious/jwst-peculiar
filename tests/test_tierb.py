@@ -5157,6 +5157,20 @@ def test_stripe_gate_ignores_smooth_icl_gradient(tmp_path: Path) -> None:
     assert m_bad["stripe_z"] > 6.0
 
 
+def test_read_first_image_skips_trailing_hdrtab(tmp_path: Path) -> None:
+    """Ensure PrimaryHDU 2D images are read even when HDU[1] is a BinTableHDU."""
+    sci, wht = _write_synth_fits_pair(tmp_path, "f814w", ra0=150.1, dec0=2.2)
+    tab = fits.BinTableHDU.from_columns([
+        fits.Column(name="ROOTNAME", format="9A", array=np.array(["j8pu01010"]))
+    ])
+    tab.name = "HDRTAB"
+    with fits.open(sci, mode="update") as hdul:
+        hdul.append(tab)
+    mos = harvest_mod.load_fits_pair(sci, wht)
+    assert mos.flux.ndim == 2
+    assert mos.flux.dtype == np.float32
+
+
 def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
     """Verify CANUCS sky-wht repair, derivative filtering, _i2d, and prefetch."""
     rng = np.random.default_rng(7)

@@ -37,7 +37,9 @@ LOO_FLOOR = 1e-6
 MIN_BLOCK = 16
 MAX_BLOCK = 512
 BLOCK_FLOATS = 2_000_000
-DPP_QUALITY = 0.65
+# 0.95 gives q^2 enough dynamic range across the 5k shortlist so rare modes win
+# over clones without letting low-scoring background filler displace top anomalies.
+DPP_QUALITY = 0.95
 DPP_MIN_WEIGHT = 0.01
 DPP_MAX_WEIGHT = 0.99
 GPD_SHAPE_MIN = 0.0

@@ -5134,6 +5134,29 @@ def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
     assert metrics["stripe_z"] > 6.0
 
 
+def test_stripe_gate_ignores_smooth_icl_gradient(tmp_path: Path) -> None:
+    """Verify smooth cluster ICL gradients pass while multi-row 1/f stripes fail."""
+    sci, wht = _write_synth_fits_pair(tmp_path, "f277w", ra0=60.0, dec0=10.0)
+    mos = harvest_mod.load_fits_pair(sci, wht)
+    inv_sig = 1.0 / np.sqrt(np.maximum(mos.wht, 1e-12))
+    y_grad = np.linspace(-1.0, 1.0, mos.flux.shape[0], dtype=np.float32)[:, None]
+    icl = replace(
+        mos,
+        flux=(mos.flux + 2.0 * np.exp(-2.0 * y_grad**2) * inv_sig).astype(np.float32),
+    )
+    ok_icl, m_icl = harvest_mod.check_mosaic_band_quality(icl)
+    assert ok_icl is True, m_icl
+    stripe8 = ((np.arange(mos.flux.shape[0]) // 8) % 2 * 2 - 1)[:, None].astype(
+        np.float32
+    )
+    striped8 = replace(
+        mos, flux=(mos.flux + stripe8 * 3.0 * inv_sig).astype(np.float32)
+    )
+    ok_bad, m_bad = harvest_mod.check_mosaic_band_quality(striped8)
+    assert ok_bad is False
+    assert m_bad["stripe_z"] > 6.0
+
+
 def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
     """Verify CANUCS sky-wht repair, derivative filtering, _i2d, and prefetch."""
     rng = np.random.default_rng(7)

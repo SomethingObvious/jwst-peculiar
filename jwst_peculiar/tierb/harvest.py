@@ -33,7 +33,7 @@ import zlib
 from astropy.io import fits
 import numpy as np
 from scipy.ndimage import label as ndi_label
-from scipy.ndimage import maximum_filter
+from scipy.ndimage import maximum_filter, uniform_filter1d
 import torch
 
 from jwst_peculiar.config import (
@@ -124,6 +124,7 @@ _SKY_WHT_MIN_PIX = 16
 _BRIGHT_SNR_CUT = 3.0
 _POISSON_DIP_RATIO = 0.85
 _STRIPE_MIN_LINE_PIX = 32
+_STRIPE_DETREND_WIN = 65
 _STRIPE_MAX_Z = 6.0
 _DEAD_BAND_MIN_SNR = 2.0
 _QUALITY_MIN_SOURCES = 10
@@ -472,7 +473,11 @@ def _axis_stripe_z_chunked(
     meds = np.concatenate(meds_parts)
     if meds.size < _STRIPE_MIN_LINE_PIX:
         return 0.0
-    mad_lines = float(np.median(np.abs(meds - float(np.median(meds)))))
+    # High-pass detrend removes smooth cluster ICL gradients while keeping 1/f stripes.
+    hp = meds - uniform_filter1d(
+        meds, size=min(_STRIPE_DETREND_WIN, meds.size), mode="nearest"
+    )
+    mad_lines = float(np.median(np.abs(hp - float(np.median(hp)))))
     return mad_lines * math.sqrt(float(np.median(np.concatenate(cnt_parts))))
 
 

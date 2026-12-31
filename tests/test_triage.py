@@ -221,6 +221,7 @@ def test_greedy_dpp_surfaces_all_rare_modes_over_cloned_mergers() -> None:
     assert len(set(top10)) == 10
     rare_indices = set(range(n_clones, n_clones + n_rare))
     assert rare_indices.issubset(set(top10))
+    assert all(idx < n_clones + n_rare for idx in top10)
 
 
 def test_split_budget_queue_quotas_and_explore_invariance() -> None:

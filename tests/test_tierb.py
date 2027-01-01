@@ -946,6 +946,25 @@ def test_exploit_lane_ignores_axes_that_cannot_lead(tmp_path: Path) -> None:
     assert q.loc[q["lane"] == "exploit", "sample_id"].iloc[0] == "b19"
 
 
+def test_v7_queue_lists_a_source_once_per_lane(tmp_path: Path) -> None:
+    """Sixty rows share one position here, so no lane can hold two of them."""
+    rng = np.random.default_rng(106)
+    sed_lnb = np.full((60, len(spectral_mod.SED_CLASS_KEYS)), -2.0, dtype=np.float32)
+    payload = _make_v7_channel_payload(
+        rng,
+        sed_lnb,
+        combined=rng.normal(size=60),
+        quarantine_seeds=np.arange(60)[None, :] >= 50,
+    )
+    arch = replace(_blind_archive(60), ra_deg=np.full(60, 150.0))
+    vars(lw_mod)["_write_ensemble_outputs"](
+        tmp_path, [arch], payload=payload, fids=np.zeros(60, dtype=np.intp), v7=True
+    )
+    q = pd.read_csv(tmp_path / "ensemble_queue.csv")
+    assert {"Q6_unimagined_ood", "Q0_quarantined_audit"} <= set(q["lane"])
+    assert q["lane"].is_unique
+
+
 def test_laptop_worker_guards(tmp_path: Path) -> None:
     b0, b1, b0_copy, b_same = (
         tmp_path / f
@@ -4931,6 +4950,32 @@ def test_wave_m34_audit_x_and_z_fixes(tmp_path: Path) -> None:
     assert bool(df_ens.loc[2, "flagged"]) is True
 
 
+def test_card_marks_wait_for_the_canary_audit(tmp_path: Path) -> None:
+    """Pilot SEDs earn the right marks, and a list with hidden canaries shows none."""
+    marks = vars(view_run)["_sed_marks"]
+    lone = " No other HST or NIRCam band reaches 5% of its 4.42 um flux."
+    noisy = " F444W is unusually noisy here."
+    dark = [[0.804, 0.07, 0.1], [1.154, -0.1, 0.11], [1.501, -0.05, 0.08]]
+    for late, want in (
+        ([[2.786, -0.02, 0.06], [4.421, 89.9, 0.22]], lone),
+        ([[2.786, -0.13, 0.07], [4.421, 38.6, 0.5]], lone + noisy),
+        ([[2.786, 38.4, 0.2], [4.421, 40.4, 0.39]], noisy),
+        ([[4.421, 25.0, 0.08], [7.639, 12.0, 0.18]], ""),
+        ([[2.786, 900.0, 0.3], [4.421, 800.0, 0.4]], ""),
+    ):
+        assert marks(dark + late, 0.29) == want
+
+    run = _write_ensemble_dir(tmp_path / "run")
+    phot = np.full((2, len(stage_e34.PHOT_BANDS), 2), np.nan)
+    phot[:, 0] = [0.0, 0.1]
+    phot[:, vars(view_run)["_F444W_SED_COL"]] = [[50.0, 1.0], [5.0, 0.1]]
+    np.savez(run / "queue_band_phot.npz", sample_id=["f_0", "f_1"], band_phot=phot)
+    listing = vars(view_run)["_ensemble_listing"]
+    assert noisy not in str(listing(run).loc[0, "description"])
+    (run / "i4_injection_audit.json").write_text("{}", encoding="utf-8")
+    assert str(listing(run).loc[0, "description"]).endswith(lone + noisy)
+
+
 def test_wave_m35_het_host_centering() -> None:
     """Verify _center_het_host removes a constant outer-sky DC bias on host maps."""
     rng = np.random.default_rng(35)
@@ -5649,7 +5694,8 @@ def test_l2_reasons_and_grism_ids_reach_the_viewer(tmp_path: Path) -> None:
     assert out.loc[0, "l2_n_dithers"] == 4
     assert out.loc[0, "description"] == "base L2: reject (x,y)"
     desc = vars(view_run)["_format_triage_desc"]
-    assert desc({"has_wfss_coverage": True, "wfss_obs_ids": ["x", "y"]}) == "WFSS: x,y"
+    row = {"has_wfss_coverage": True, "wfss_obs_ids": ["x", "y"]}
+    assert desc(row) == "WFSS: x,y | L2: not run"
 
 
 def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:

@@ -13,6 +13,8 @@ from jwst_peculiar import cli, discover
 from jwst_peculiar.config import OBJECT_TESTS, OBJECT_VERSION, Config, Settings
 from jwst_peculiar.rank import MODEL, Sky, colour_rarity, fit, rank_main
 from jwst_peculiar.triage import (
+    CARD_HALF_ARCSEC,
+    build_phenomenon_subqueues,
     combine_axes,
     covariate_knn_ood,
     cross_modal_tension,
@@ -366,6 +368,32 @@ def test_lane_quotas_total_one_and_explore_backfill() -> None:
     assert counts["explore"] == 1
     assert counts["exploit"] == 3
     assert counts["disagree"] == 1
+
+
+def test_one_slot_per_sky_source() -> None:
+    """Only rows on a kept row's card lose their slot, in clean and audit lanes."""
+    from jwst_peculiar.tierb.view_run import HALF
+
+    assert CARD_HALF_ARCSEC == HALF
+    # Row 1 is on row 0's card, row 2 is on no kept card, and row 4 has no position.
+    north = np.array([0.0, 0.7, 1.4, 60.0, np.nan])
+    sky = (np.full(5, RA0), DEC0 + north / 3600.0)
+    scores, blank = np.array([9.0, 8.0, 7.0, 1.0, 6.0]), np.full(5, -np.inf)
+    lanes = {"Q1_lens_arc": blank, "Q4_miri_obscured": scores}
+    both = build_phenomenon_subqueues(lanes, np.eye(5), total=5)
+    assert sorted(both["index"].tolist()) == [0, 1, 2, 3, 4]
+    one = build_phenomenon_subqueues(lanes, np.eye(5), total=5, sky=sky)
+    assert sorted(one["index"].tolist()) == [0, 2, 3, 4]
+    audit = build_phenomenon_subqueues(
+        {"Q1_lens_arc": blank},
+        np.eye(5),
+        total=5,
+        audit_scores=scores,
+        quarantine=np.ones(5, dtype=np.bool_),
+        audit_frac=1.0,
+        sky=sky,
+    )
+    assert audit["index"].tolist() == [0, 2, 4, 3]
 
 
 def test_discover_excludes_judged_objects(tmp_path: Path) -> None:

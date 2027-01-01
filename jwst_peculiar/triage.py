@@ -18,6 +18,8 @@ import pandas as pd
 from scipy.spatial import cKDTree
 from scipy.stats import genpareto
 
+from jwst_peculiar.tierb.harmonize import chord_from_arcsec, sky_xyz
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -722,6 +724,28 @@ def _backfill_subqueues(
             shortfall -= len(extra)
 
 
+# A review card reaches this far from its source, so it shows every row it replaces.
+CARD_HALF_ARCSEC = 0.96
+
+
+def _one_per_source(scores: Floats, sky: tuple[Floats, Floats] | None) -> Floats:
+    """Blank each row that a better-scoring row's review card already shows."""
+    if sky is None:
+        return scores
+    xyz = sky_xyz(*sky)
+    rows = np.flatnonzero(np.isfinite(scores) & np.isfinite(xyz).all(axis=1))
+    if len(rows) == 0:
+        return scores
+    order = rows[np.argsort(-scores[rows], kind="stable")]
+    tree, radius = cKDTree(xyz[order]), chord_from_arcsec(CARD_HALF_ARCSEC)
+    out = scores.copy()
+    # Each pair starts with its better row, so sorting settles rows from the top.
+    for best, other in sorted(tree.query_pairs(radius)):
+        if np.isfinite(out[order[best]]):
+            out[order[other]] = -np.inf
+    return out
+
+
 def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embeddings, and audit inputs.
     channel_scores: Mapping[str, npt.NDArray[np.floating[Any]]],
     emb: npt.NDArray[np.floating[Any]],
@@ -732,12 +756,14 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
     audit_frac: float = 0.05,
     quality_weight: float = DPP_QUALITY,
     group_ids: npt.NDArray[np.integer[Any]] | None = None,
+    sky: tuple[Floats, Floats] | None = None,
 ) -> pd.DataFrame:
     """Build Q6-first deduplicated physics phenomenon sub-queues plus Q0 audit.
 
     `Q6_unimagined_ood` is selected first so known-class sub-queues (`Q1`-`Q5`)
     cannot displace unimagined anomalies. Inactive channels (such as `Q4` on
     zero-MIRI surveys) automatically redistribute their quota across live queues.
+    With `sky` as `(ra_deg, dec_deg)`, each lane keeps one row per review card.
 
     Returns:
         DataFrame with columns `index`, `lane`, `score`, and `rank`.
@@ -759,7 +785,7 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
         )
         raise ValueError(msg)
     clean_map = {
-        name: np.asarray(vals, dtype=np.float64)
+        name: _one_per_source(np.asarray(vals, dtype=np.float64), sky)
         for name, vals in channel_scores.items()
     }
     a_sc: Floats | None = None
@@ -771,10 +797,10 @@ def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embedd
         and audit_frac > 0.0
         and total > 0
     ):
-        a_sc = np.asarray(audit_scores, dtype=np.float64)
-        flagged = np.flatnonzero(
-            np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc)
+        a_sc = _one_per_source(
+            np.where(quarantine, audit_scores, -np.inf).astype(np.float64), sky
         )
+        flagged = np.flatnonzero(np.isfinite(a_sc))
         n_audit_target = min(len(flagged), total, max(1, round(total * audit_frac)))
     clean_budget = max(0, total - n_audit_target)
     taken: set[int] = set()

@@ -1693,6 +1693,7 @@ def _write_ensemble_outputs(  # noqa: PLR0913 Explicit output path, payload, and
             quarantine=quar_all,
             audit_frac=e34.AUDIT_LANE_FRAC,
             group_ids=fids,
+            sky=(blinds[0].ra_deg, blinds[0].dec_deg),
         )
     else:
         z_lead = _nanmean_axis(np.asarray(payload["z"], dtype=np.float64), 0)[LEAD_AXES]

@@ -77,6 +77,12 @@ CHROM_SIG_MULT = 3.0
 CHROM_SW_FWHM_MAS = 60.0
 CHROM_LW_FWHM_MAS = 140.0
 _FWHM_TO_SIG = 2.354820045
+# ponytail: both ratios come from 160 COSMOS cards. Recheck them on CANUCS and
+# PANORAMIC cards before holding rows there.
+LONE_RATIO = 20.0
+NOISY_RATIO = 4.0
+# Brighter sources cross the noise cut on their own photon noise.
+NOISY_MAX_FLUX = 500.0
 _TRIAGE_COLS = (
     "triage_status",
     "triage_catalog",
@@ -492,6 +498,40 @@ def _sed(
     )
 
 
+def lone_filter(points: list[list[float]]) -> float | None:
+    """Return the wavelength of the one band that holds nearly all the light."""
+    near = sorted((p for p in points if p[0] < MIRI_MIN_UM), key=lambda p: -p[1])
+    miri_sees_it = any(p[1] >= 5.0 * p[2] for p in points if p[0] >= MIRI_MIN_UM)
+    if len(near) <= 1 or miri_sees_it:
+        return None
+    lam, flux, err = near[0]
+    hidden = max(max(p[1], 0.0) + 3.0 * p[2] for p in near[1:])
+    return lam if flux >= max(10.0 * err, LONE_RATIO * hidden) else None
+
+
+def _noisy_f444w_err(phot: dict[str, Floats]) -> float:
+    """Return the F444W error that counts as unusually noisy in this field."""
+    err = np.array([p[_F444W_SED_COL, 1] for p in phot.values()], dtype=np.float64)
+    err = err[np.isfinite(err) & (err > 0.0)]
+    return NOISY_RATIO * float(np.percentile(err, 10)) if err.size else math.inf
+
+
+def _sed_marks(points: list[list[float]], noisy_err: float) -> str:
+    """Note light that sits in one band alone, and F444W noise far above normal."""
+    text, lam = "", lone_filter(points)
+    if lam is not None:
+        text = f" No other HST or NIRCam band reaches 5% of its {lam:.2f} um flux."
+    f444w = float(SED_LAM_UM[_F444W_SED_COL])
+    if any(
+        math.isclose(p[0], f444w, abs_tol=1e-4)
+        and p[1] < NOISY_MAX_FLUX
+        and p[2] >= noisy_err
+        for p in points
+    ):
+        text += " F444W is unusually noisy here."
+    return text
+
+
 def _row_entry(  # noqa: PLR0913 Explicit report, photometry, and optional HST sidecar.
     n: int,
     r: dict[str, Any],
@@ -650,6 +690,9 @@ def _ensemble_row(  # noqa: PLR0913 Explicit ensemble, phot, and HST inputs.
     q_seeds = ens.get("quar_seeds")
     if q_seeds is not None and bool(q_seeds[:, i].any()) and not bool(ens["quar"][i]):
         entry["description"] += " One backbone seed flagged this object as an artefact."
+    noisy_err = ens.get("noisy_err")
+    if noisy_err is not None:
+        entry["description"] += _sed_marks(json.loads(entry["sed"]), noisy_err)
     return entry
 
 
@@ -724,6 +767,9 @@ def _ensemble_listing(
     phot = _load_band_phot_map(work_dir / "queue_band_phot.npz") or _load_band_phot_map(
         work_dir / "score_s0" / "blind_scores.npz"
     )
+    # Canaries are too faint to earn the one-band mark, so a blind list shows no marks.
+    if (work_dir / "i4_injection_audit.json").is_file():
+        ens["noisy_err"] = _noisy_f444w_err(phot)
     items = _ensemble_items(q, ens, subqueues=subqueues)
     hst_map = _load_hst_map(hst_sidecar, [ids[idx] for idx, _ in items])
     return pd.DataFrame([
@@ -1290,10 +1336,9 @@ def _format_triage_desc(row: Mapping[str, Any]) -> str:
     mw_seg = _format_mw_summary(row.get("mw_matches"), row.get("mw_best_p_chance"))
     if mw_seg:
         segs.append(mw_seg)
-    l2_st = _clean_text_val(row.get("l2_status"))
-    if l2_st:
-        l2_r = _clean_text_val(row.get("l2_reason"))
-        segs.append(f"L2: {l2_st} ({l2_r})" if l2_r else f"L2: {l2_st}")
+    l2_st = _clean_text_val(row.get("l2_status")) or "not run"
+    l2_r = _clean_text_val(row.get("l2_reason"))
+    segs.append(f"L2: {l2_st} ({l2_r})" if l2_r else f"L2: {l2_st}")
     chrom = row.get("chromatic_offset_mas")
     if isinstance(chrom, (int, float, str)):
         try:

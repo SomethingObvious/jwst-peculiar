@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { focusKind, parseRank, passesReview, runBase } from '../src/lib/checks';
+import {
+  focusKind,
+  parseRank,
+  passesReview,
+  placeAfter,
+  runBase,
+} from '../src/lib/checks';
 import { TileFrame } from '../src/lib/frame';
 import type { Filters, MosaicInfo, TileInfo, VerdictRecord } from '../src/lib/types';
 import { tanOf } from '../src/lib/wcs';
@@ -15,6 +21,16 @@ describe('parseRank', () => {
     expect(parseRank('1.5')).toBeNull();
     expect(parseRank('-3')).toBeNull();
     expect(parseRank('')).toBeNull();
+  });
+});
+
+describe('placeAfter', () => {
+  it('finds the next object when a filter hid this one', () => {
+    const order = Int32Array.of(2, 5, 9);
+    expect([0, 2, 3, 5, 9, 12].map((i) => placeAfter(order, i))).toEqual([
+      0, 1, 1, 2, 3, 3,
+    ]);
+    expect(placeAfter(new Int32Array(0), 4)).toBe(0);
   });
 });
 

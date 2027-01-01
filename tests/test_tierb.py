@@ -2595,14 +2595,48 @@ def test_a_blind_run_opens_in_the_viewer(tmp_path: Path) -> None:
             np.asarray(Image.open(io.BytesIO(bundle.read(f"tiles/00000{k}.png")[0])))
             for k in (0, 1)
         )
-        assert png0.shape == (384, 384, 3)
-        assert not png0[256:].any()
+        # Five panels fill two rows of three, less the last cell.
+        assert first["panels"] == 3
+        assert png0.shape == (256, 384, 3)
+        assert not png0[128:, 256:].any()
         # Sample 0 aligns wide+core star upper-right. Sample 1 puts core lower-left.
         assert min(int(png0[48:58, 72:82, c].max()) for c in (0, 2)) > 100
         assert int(png1[90:100, 28:38, 2].max()) > 100
         assert int(png1[48:58, 72:82, 2].max()) == 0
     finally:
         bundle.close()
+
+
+@pytest.mark.parametrize(
+    ("panels", "grid"),
+    [(2, (2, 1)), (5, (3, 2)), (6, (3, 2)), (7, (3, 3)), (9, (3, 3)), (10, (4, 3))],
+)
+def test_a_band_sheet_has_no_empty_row(panels: int, grid: tuple[int, int]) -> None:
+    assert vars(view_run)["_grid"](panels) == grid
+
+
+def test_a_filter_with_no_data_keeps_its_panel() -> None:
+    flux = torch.full((2, 64, 64), 9.0)
+    meta = [
+        band_optical_meta(b, pix_arcsec=0.03, sigma_med=1.0, is_wide=False)
+        for b in ("f150w", "f277w")
+    ]
+    sample = {
+        "flux": flux,
+        "wht": torch.ones_like(flux),
+        "stream_id": torch.tensor([0, 1]),
+        "m_opt": torch.from_numpy(np.stack(meta)),
+    }
+    sheet = vars(view_run)["_sheet"](sample, ["F150W", "F277W", "F770W"])[::-1]
+    assert sheet.shape == (256, 256, 3)
+    # A label keeps its dark backing even on a bright panel.
+    f150w, f770w = sheet[:128, 128:], sheet[128:, 128:]
+    assert int(f150w[120, 120].min()) > 200
+    assert int(f150w[5, 20].max()) < 80
+    # F770W never saw this object, so its cell holds only the label and "No Data".
+    assert f770w[56:72].any()
+    assert not f770w[20:50].any()
+    assert not f770w[80:].any()
 
 
 def test_view_run_write_field_unwraps_ra_zero(tmp_path: Path) -> None:

@@ -16,7 +16,10 @@ export class TileFrame {
   readonly wcs: Tan | null;
   readonly width: number;
   readonly height: number;
+  /** This is how many panels the image has across, which is 1 for a plain stamp. */
   readonly panels: number;
+  readonly panelW: number;
+  readonly panelH: number;
   readonly scaleX: number;
   readonly scaleY: number;
   constructor(
@@ -32,8 +35,11 @@ export class TileFrame {
     this.width = width;
     this.height = height;
     this.panels = Math.max(1, tile.panels ?? (tile.compact ? 2 : 1));
-    this.scaleX = (tile.size * this.panels) / width;
-    this.scaleY = (tile.size * this.panels) / height;
+    this.panelW = width / this.panels;
+    // Panels are square, and a sheet can have fewer rows than columns.
+    this.panelH = this.panels > 1 ? this.panelW : height;
+    this.scaleX = tile.size / this.panelW;
+    this.scaleY = tile.size / this.panelH;
   }
 
   /**
@@ -41,8 +47,7 @@ export class TileFrame {
    * mosaic pixel, folding multi-panel tiles into their panel frame.
    */
   toMosaic(ix: number, iy: number): [number, number] {
-    const panelW = this.width / this.panels;
-    const panelH = this.height / this.panels;
+    const { panelW, panelH } = this;
     const px = this.panels > 1 ? ((ix % panelW) + panelW) % panelW : ix;
     const py = this.panels > 1 ? ((iy % panelH) + panelH) % panelH : iy;
     return [
@@ -52,10 +57,9 @@ export class TileFrame {
   }
 
   fromMosaic(x: number, y: number): [number, number] {
-    const panelH = this.height / this.panels;
     return [
       (x - this.tile.x0) / this.scaleX,
-      panelH - (y - this.tile.y0) / this.scaleY,
+      this.panelH - (y - this.tile.y0) / this.scaleY,
     ];
   }
 
@@ -235,11 +239,15 @@ export function edgeTicks(
       const v = Math.max(a, b) * step;
       const f = (v - v0) / (v1 - v0);
       const pos = ((k + f) / N) * len;
-      if (pos < 18 || pos > len - 18) {
+      const full = useRa ? raParts(v, step) : decParts(v, step);
+      const parts = changedParts(full, prev);
+      // A character is about 6 px wide, and a label this near the end would run over
+      // the corner mark.
+      const room = 4 + 3 * parts.map((p) => p.v + p.u).join(' ').length;
+      if (pos < room || pos > len - room) {
         continue;
       }
-      const full = useRa ? raParts(v, step) : decParts(v, step);
-      out.push({ edge, at: pos, parts: changedParts(full, prev) });
+      out.push({ edge, at: pos, parts });
       prev = full;
     }
   }
@@ -251,15 +259,18 @@ const SCALE_STEPS = [
 ] as const;
 
 /**
- * This picks a round scale bar length in arcsec that comes out between about 50 and
- * 140 px.
+ * This picks a round scale bar length in arcsec that comes out near `target` px, which
+ * is between about 50 and 140 px by default.
  */
-export function scaleBar(arcsecPerCssPx: number): {
+export function scaleBar(
+  arcsecPerCssPx: number,
+  target = 90,
+): {
   arcsec: number;
   px: number;
   label: string;
 } {
-  const want = arcsecPerCssPx * 90;
+  const want = arcsecPerCssPx * target;
   let arcsec: number = SCALE_STEPS[0];
   for (const s of SCALE_STEPS) {
     if (s <= want * 1.4) {

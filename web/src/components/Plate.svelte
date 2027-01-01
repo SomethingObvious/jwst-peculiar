@@ -91,19 +91,28 @@
     ctx.drawImage(data.bitmap, x, y, W * zoom, H * zoom);
   });
 
-  // Furniture drawn over the canvas is kept to the part of the viewport that the
-  // image covers.
-  const vis = $derived.by(() => {
+  /** This returns where the image's first w by h pixels show, or null under `min` px. */
+  const shown = (w: number, h: number, min: number) => {
     const [x0, y0] = toScreen(0, 0);
-    const [x1, y1] = toScreen(W, H);
+    const [x1, y1] = toScreen(w, h);
     const l = Math.max(0, Math.round(x0));
     const t = Math.max(0, Math.round(y0));
     const r = Math.min(cw, Math.round(x1));
     const b = Math.min(ch, Math.round(y1));
-    return data && r - l > 40 && b - t > 40
-      ? { l, t, w: r - l, h: b - t }
-      : { l: 0, t: 0, w: cw, h: ch };
-  });
+    return data && r - l > min && b - t > min ? { l, t, w: r - l, h: b - t } : null;
+  };
+  // Furniture drawn over the canvas is kept to the part of the viewport that the
+  // image covers.
+  const vis = $derived(shown(W, H, 40) ?? { l: 0, t: 0, w: cw, h: ch });
+  // The colour panel has the least noise, so the compass and scale bar go there and
+  // shrink to keep its middle clear. A sheet's label already has the top of the panel.
+  const home = $derived((frame && shown(frame.panelW, frame.panelH, 100)) ?? vis);
+  const k = $derived(Math.min(1, home.w / 240));
+  const north = $derived([
+    home.l + home.w - 44 * k,
+    tile.panels ? home.t + home.h - 44 * k : home.t + 44 * k,
+  ]);
+  const ruler = $derived([home.l + 14 * k, home.t + home.h - 16 * k]);
   const ticks = $derived(
     frame?.wcs && !tile.compact && data && cw > 0
       ? edgeTicks(
@@ -113,8 +122,22 @@
         )
       : [],
   );
-  const compass = $derived(frame?.compass() ?? null);
-  const bar = $derived(frame ? scaleBar(frame.arcsecPerPx / zoom) : null);
+  // These are both arms at this scale, and the edges of the backing around them.
+  const compass = $derived.by(() => {
+    const c = frame?.compass();
+    if (!c) {
+      return null;
+    }
+    const [nx, ny, ex, ey] = [c.n[0] * k, c.n[1] * k, c.e[0] * k, c.e[1] * k];
+    const l = Math.min(0, nx * 34, ex * 26) - 8;
+    const t = Math.min(0, ny * 34, ey * 26) - 8;
+    const r = Math.max(0, nx * 34, ex * 26) + 8;
+    const b = Math.max(0, ny * 34, ey * 26) + 8;
+    return { nx, ny, ex, ey, l, t, w: r - l, h: b - t };
+  });
+  const bar = $derived(
+    frame ? scaleBar(frame.arcsecPerPx / zoom, Math.min(90, home.w * 0.4)) : null,
+  );
   // These are the same edges in the frame's coordinates, which sit M outside the
   // viewport.
   const L = $derived(M + vis.l);
@@ -235,9 +258,10 @@
 
 {#snippet part(p: { v: string; u: string }, lastPart: boolean)}
   {@const sup = p.u === 'h' || p.u === 'm' || p.u === 's'}
-  <tspan>{p.v}</tspan><tspan class="u" dy={sup ? '-0.45em' : undefined}>
+  <!-- The unit has a smaller font, so an em down would be further than an em up. -->
+  <tspan>{p.v}</tspan><tspan class="u" dy={sup ? '-3.6' : undefined}>
     {p.u}
-  </tspan>{#if sup || !lastPart}<tspan dy={sup ? '0.45em' : undefined}>
+  </tspan>{#if sup || !lastPart}<tspan dy={sup ? '3.6' : undefined}>
       {lastPart ? '' : ' '}
     </tspan>{/if}
 {/snippet}
@@ -253,6 +277,15 @@
     <span class="zoom num" title="Screen pixels per image pixel">
       {#if data}{zoom.toFixed(2)}<span class="u">&times;</span>{:else}--{/if}
     </span>
+    {#if tile.panels}
+      <p
+        class="caption"
+        title="The numbers after RGB are the filters shown in red, green, and blue. No Data means JWST did not cover this object in that filter."
+      >
+        This is one object as a colour composite, then in each JWST filter from short to
+        long wavelength.
+      </p>
+    {/if}
   </div>
 
   <div class="stage">
@@ -267,6 +300,7 @@
         bind:this={canvas}
         role="img"
         class:grab={Boolean(data)}
+        class:sheet={Boolean(tile.panels)}
         {onpointerdown}
         {onpointermove}
         {onpointerup}
@@ -291,17 +325,49 @@
       {/if}
 
       <svg class="over" width={cw} height={ch} aria-hidden="true">
+        {#if frame && frame.panels > 1}
+          {@const [x, y] = toScreen(0, 0)}
+          {@const side = frame.panelW * zoom}
+          <!-- Noisy neighbours run together without a line between them. -->
+          <pattern
+            id="seams"
+            {x}
+            {y}
+            width={side}
+            height={side}
+            patternUnits="userSpaceOnUse"
+          >
+            <path class="seam" d="M{side} 0 H0 V{side}" />
+          </pattern>
+          <rect {x} {y} width={W * zoom} height={H * zoom} fill="url(#seams)" />
+        {/if}
         {#if compass}
-          <g class="compass" transform="translate({vis.l + vis.w - 44} {vis.t + 44})">
+          <g class="compass" transform="translate({north.join(' ')})">
+            <rect
+              class="backing"
+              x={compass.l}
+              y={compass.t}
+              width={compass.w}
+              height={compass.h}
+              rx="3"
+            />
             <circle r="2" />
-            <line x1="0" y1="0" x2={compass.n[0] * 26} y2={compass.n[1] * 26} />
-            <line x1="0" y1="0" x2={compass.e[0] * 18} y2={compass.e[1] * 18} />
-            <text x={compass.n[0] * 34} y={compass.n[1] * 34} dy="0.35em">N</text>
-            <text x={compass.e[0] * 26} y={compass.e[1] * 26} dy="0.35em">E</text>
+            <line x2={compass.nx * 26} y2={compass.ny * 26} />
+            <line x2={compass.ex * 18} y2={compass.ey * 18} />
+            <text x={compass.nx * 34} y={compass.ny * 34} dy="0.35em">N</text>
+            <text x={compass.ex * 26} y={compass.ey * 26} dy="0.35em">E</text>
           </g>
         {/if}
         {#if bar}
-          <g class="scalebar" transform="translate({vis.l + 14} {vis.t + vis.h - 16})">
+          <g class="scalebar" transform="translate({ruler.join(' ')})">
+            <rect
+              class="backing"
+              x="-6"
+              y="-21"
+              width={bar.px + 12}
+              height="26"
+              rx="3"
+            />
             <path d="M0 -4 V0 H{bar.px} V-4" />
             <text x={bar.px / 2} y="-8">{bar.label}</text>
           </g>
@@ -380,6 +446,12 @@
     color: var(--chalk-3);
     margin-left: 1px;
   }
+  .caption {
+    flex: 1 1 260px;
+    margin: 0;
+    color: var(--chalk-2);
+    font-size: 11px;
+  }
   .stage {
     position: relative;
     min-height: 0;
@@ -389,6 +461,11 @@
      table. */
   :global([data-theme='plate']) canvas {
     filter: grayscale(1) invert(1);
+  }
+  /* A sheet's first panel is there for its colour, and turning the hue back after the
+     negative keeps red objects red. */
+  :global([data-theme='plate']) canvas.sheet {
+    filter: invert(1) hue-rotate(180deg);
   }
   .viewport {
     position: absolute;
@@ -433,6 +510,16 @@
     inset: 0;
     pointer-events: none;
     overflow: visible;
+  }
+  /* The pattern cuts off the outer half of this stroke, which leaves a hairline. */
+  .seam {
+    fill: none;
+    stroke: var(--rule-strong);
+    stroke-width: 2;
+  }
+  .backing {
+    fill: var(--ground-sunk);
+    opacity: 0.8;
   }
   .compass line {
     stroke: var(--anno);

@@ -1637,6 +1637,17 @@ def test_a_second_viewer_moves_to_a_free_port(listed: Config) -> None:
         first.server_close()
 
 
+def test_a_busy_viewer_keeps_page_loads_waiting(listed: Config) -> None:
+    served = ObjectBundle(listed, listed.out / "rank.csv", writable=False)
+    # Nothing accepts these twelve connections, which is as many as two tabs open.
+    with open_server(served, 0) as server:
+        address = ("127.0.0.1", server.server_port)
+        waiting = [socket.create_connection(address, timeout=3) for _ in range(12)]
+        assert len(waiting) == 12
+        for s in waiting:
+            s.close()
+
+
 def test_a_band_with_no_data_has_no_sources() -> None:
     nan = np.full((300, 300), np.nan, np.float32)
     with pytest.raises(NoData):

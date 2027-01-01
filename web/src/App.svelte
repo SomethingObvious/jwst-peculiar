@@ -9,6 +9,7 @@
   import { TileCache } from './lib/cache';
   import type { TileData } from './lib/tiles';
   import {
+    NO_LANE,
     THEMES,
     VERDICTS,
     type Bundle,
@@ -19,7 +20,13 @@
   } from './lib/types';
   import { Verdicts } from './lib/verdicts.svelte';
   import { tanOf, type Tan } from './lib/wcs';
-  import { focusKind, parseRank, passesReview, runBase } from './lib/checks';
+  import {
+    focusKind,
+    parseRank,
+    passesReview,
+    placeAfter,
+    runBase,
+  } from './lib/checks';
 
   const params = new URLSearchParams(location.search);
   const asked = runBase(params.get('run'), location.href);
@@ -62,7 +69,6 @@
   let data = $state.raw<TileData | null>(null);
   let tileError = $state<string | null>(null);
   let cursor = $state<{ ix: number; iy: number } | null>(null);
-  let lastPos = 0;
 
   let plate:
     | {
@@ -185,7 +191,7 @@
       if (f.mosaic && t.mosaic !== f.mosaic) {
         return;
       }
-      if (f.lane && (t.lane ?? '') !== f.lane) {
+      if (f.lane && (t.lane ?? NO_LANE) !== f.lane) {
         return;
       }
       // The verdict is only looked up when a filter needs it.
@@ -200,17 +206,8 @@
     return Int32Array.from(out);
   });
 
-  const posOf = $derived.by(() => {
-    const p = new Int32Array(bundle?.tiles.length ?? 0).fill(-1);
-    order.forEach((i, k) => (p[i] = k));
-    return p;
-  });
-  const pos = $derived(posOf[current] ?? -1);
-  $effect(() => {
-    if (pos >= 0) {
-      lastPos = pos;
-    }
-  });
+  const after = $derived(placeAfter(order, current));
+  const pos = $derived(order[after - 1] === current ? after - 1 : -1);
 
   const reviewed = $derived(verdicts?.reviewedCount() ?? 0);
 
@@ -249,7 +246,7 @@
         },
       );
     }
-    const p = untrack(() => (pos >= 0 ? pos : lastPos));
+    const p = untrack(() => after - 1);
     const ord = untrack(() => order);
     const ahead = [1, 2, 3, -1].flatMap((d) => {
       const x = ord[p + d];
@@ -297,16 +294,8 @@
     if (!order.length) {
       return;
     }
-    let p = pos;
-    if (p < 0) {
-      p = d > 0 ? lastPos - 1 : lastPos;
-    }
-    selectAt(Math.max(0, Math.min(order.length - 1, p + d)));
-  }
-
-  function neighbour(): number | null {
-    const p = pos >= 0 ? pos + 1 : lastPos;
-    return order[p] ?? null;
+    const from = pos < 0 && d < 0 ? after : after - 1;
+    selectAt(Math.max(0, Math.min(order.length - 1, from + d)));
   }
 
   function setVerdict(v: Verdict | null) {
@@ -314,7 +303,7 @@
       return;
     }
     const prev = verdicts.get(tile.key);
-    const next = neighbour();
+    const next = order[after];
     if ((prev?.verdict ?? null) !== v) {
       lastUndo = {
         index: current,
@@ -323,8 +312,10 @@
       };
       verdicts.update(tile.key, { verdict: v });
     }
-    if (advance && v && next !== null) {
+    if (advance && v && next !== undefined) {
       select(next);
+      // The verdict buttons and the plate are on separate tabs in a narrow window.
+      tab = 'plate';
     }
   }
 
@@ -636,16 +627,16 @@ once it changes. -->
           <span><kbd>s</kbd> Star</span>
           <span><kbd>n</kbd> Note</span>
           <span><kbd>g</kbd> Rank</span>
-          <button class="keys" onclick={() => sheet?.showModal()}>
-            <kbd>?</kbd> All Keys
-          </button>
         </span>
+        <button class="keys" onclick={() => sheet?.showModal()}>
+          <kbd>?</kbd> All Keys
+        </button>
       {/if}
       {#if narrow}
         <span class="step" role="group" aria-label="Step Through the List">
           <button
             class="ctl"
-            disabled={order.length === 0 || pos === 0}
+            disabled={(pos < 0 ? after : pos) === 0}
             onclick={() => {
               step(-1);
             }}
@@ -654,7 +645,7 @@ once it changes. -->
           </button>
           <button
             class="ctl"
-            disabled={pos === order.length - 1}
+            disabled={after === order.length}
             onclick={() => {
               step(1);
             }}
@@ -747,10 +738,15 @@ once it changes. -->
   .tabs {
     flex: none;
   }
+  /* The side columns give some of their width to the plate in a smaller window. */
   .cols {
     flex: 1 1 0;
     display: grid;
-    grid-template-columns: 300px minmax(0, 1fr) 340px;
+    grid-template-columns: clamp(260px, 25vw, 300px) minmax(0, 1fr) clamp(
+        320px,
+        26.6vw,
+        340px
+      );
     min-height: 0;
   }
   .col {
@@ -774,15 +770,20 @@ once it changes. -->
     white-space: nowrap;
     overflow: hidden;
   }
+  /* Hints that do not fit wrap to a hidden second line, so the themes stay in view. */
   .hints {
     display: flex;
-    gap: 14px;
-    align-items: center;
+    flex-wrap: wrap;
+    gap: 0 14px;
+    min-width: 0;
+    height: 24px;
+    overflow: hidden;
   }
   .hints > span {
     display: inline-flex;
     gap: 3px;
     align-items: center;
+    height: 24px;
   }
   .hints > span > kbd:last-of-type {
     margin-right: 3px;
@@ -806,6 +807,7 @@ once it changes. -->
     display: inline-flex;
     gap: 8px;
     align-items: baseline;
+    word-spacing: 2px;
   }
   .where b {
     color: var(--anno);
@@ -821,6 +823,11 @@ once it changes. -->
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+  }
+  .goto .dim {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .goto label {
     display: flex;
@@ -837,6 +844,12 @@ once it changes. -->
   .narrow .rail {
     height: 52px;
     gap: 12px;
+  }
+  .narrow .goto .dim {
+    white-space: normal;
+  }
+  .narrow .goto ~ :global(*) {
+    display: none;
   }
   .step {
     display: inline-flex;
@@ -880,6 +893,7 @@ once it changes. -->
     padding: 0 16px;
   }
   .narrow .hints,
+  .narrow .keys,
   .narrow .themes {
     display: none;
   }

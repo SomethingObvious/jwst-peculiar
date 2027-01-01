@@ -82,6 +82,9 @@ class Server(ThreadingHTTPServer):
     # Windows lets a second socket bind a port that has SO_REUSEADDR set, so a
     # second viewer would share the first one's port.
     allow_reuse_address = sys.platform != "win32"
+    # A browser opens six connections at once, and the default queue of five refuses
+    # one whenever Python is too busy to accept them straight away.
+    request_queue_size = 64
 
 
 def make_handler(bundle: ObjectBundle) -> type[BaseHTTPRequestHandler]:

@@ -46,9 +46,12 @@ export interface TileInfo {
   z_phot?: number;
   /** Each point is a wavelength in µm, a flux, and its error. */
   sed?: [number, number, number][];
-  /** This is how many panels a band sheet has along each side. */
+  /** This is how many panels a band sheet has across. Its height gives the rows. */
   panels?: number;
-  /** Optional Tier B sub-queue lane (e.g. Q1_lens_arc..Q6_unimagined_ood). */
+  /**
+   * This is the Tier B sub-queue, like Q6_unimagined_ood. Quarantined objects listed
+   * after the queue have none.
+   */
   lane?: string;
   /** Optional compact triage match status string. */
   triage?: string;
@@ -87,6 +90,27 @@ export interface Filters {
   verdict: VerdictFilter;
   mosaic: string;
   lane: string;
+}
+
+/** This stands in for the lane of an object that no Tier B queue picked. */
+export const NO_LANE = 'Unqueued';
+
+// These stay short enough to fit beside the coordinates in an index row.
+const LANE_NAMES: Record<string, string> = {
+  Q0: 'Audit',
+  Q1: 'Lens or Arc',
+  Q2: 'Transient',
+  Q3: 'LRD or High z',
+  Q4: 'MIRI Obscured',
+  Q5: 'Cool Dwarf',
+  Q6: 'Unimagined',
+};
+
+/** This turns a lane like Q6_unimagined_ood into a label like Q6 · Unimagined. */
+export function laneLabel(lane: string): string {
+  const [code = lane] = lane.split('_', 1);
+  const name = LANE_NAMES[code];
+  return name ? `${code} · ${name}` : lane.replace(/_/gu, ' ');
 }
 
 export function tileId(index: number): string {

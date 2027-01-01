@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Tan, decDms, icrsToGalactic, raHms } from '../src/lib/wcs';
 import { TileCache } from '../src/lib/cache';
-import { TileFrame } from '../src/lib/frame';
-import type { MosaicInfo, TileInfo } from '../src/lib/types';
+import { TileFrame, edgeTicks } from '../src/lib/frame';
+import { NO_LANE, laneLabel, type MosaicInfo, type TileInfo } from '../src/lib/types';
 
 describe('Tan', () => {
   // These are reference values from astropy 8.0.2 with the same keywords.
@@ -120,6 +120,33 @@ describe('TileFrame', () => {
     }
     const sheet = new TileFrame({ ...compact, panels: 3 }, mosaic, wcs, 384, 384);
     expect(sheet.arcsecPerPx * 128).toBeCloseTo(2.4, 10);
+    // Six panels fill only two rows, so this sheet is wider than it is tall.
+    const short = new TileFrame({ ...compact, panels: 3 }, mosaic, wcs, 384, 256);
+    expect(short.scaleY).toBe(short.scaleX);
+    expect(short.toMosaic(64, 64)).toEqual([100, 200]);
+    expect(short.toMosaic(320, 192)).toEqual([100, 200]);
+  });
+});
+
+describe('edgeTicks', () => {
+  it('keeps a full label clear of the corner marks', () => {
+    // At 0.01 arcseconds per px, RA lines cross the top edge at 27, 177, 327, and 477 px.
+    const sky = (x: number, y: number): [number, number] => [
+      (100.018 * 15 - 0.01 * x) / 3600,
+      (0.01 * y) / 3600,
+    ];
+    const top = edgeTicks(600, 600, sky).filter((t) => t.edge === 'top');
+    expect(top.map((t) => Math.round(t.at))).toEqual([177, 327, 477]);
+    expect(top[0]?.parts.map((p) => p.v + p.u)).toEqual(['00h', '01m', '39.9s']);
+  });
+});
+
+describe('laneLabel', () => {
+  it('names a Tier B lane and leaves any other as plain words', () => {
+    expect(laneLabel('Q6_unimagined_ood')).toBe('Q6 · Unimagined');
+    expect(laneLabel('explore')).toBe('explore');
+    expect(laneLabel('Q9_not_named_yet')).toBe('Q9 not named yet');
+    expect(laneLabel(NO_LANE)).toBe(NO_LANE);
   });
 });
 

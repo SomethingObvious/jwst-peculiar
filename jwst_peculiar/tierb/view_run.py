@@ -253,7 +253,9 @@ def _band_cells(sample: Sample) -> list[tuple[str, U8s]]:
         for arr in (flux, wht):
             arr[i] = np.kron(arr[i], np.ones((3, 3), dtype=np.float32))[64:128, 64:128]
     rows = _band_rows(sample)
-    rgb_label, _ = _select_adaptive_rgb(flux, rows, wht=wht)
+    _, names = _select_adaptive_rgb(flux, rows, wht=wht)
+    # Three full filter names are wider than a panel, so only their numbers go on it.
+    rgb_label = "RGB " + "/".join(b.strip("fwmnr") for b in names if b)
     cells: list[tuple[str, U8s]] = [(rgb_label, _colour(flux, rows, wht=wht))]
     for name, i in rows.items():
         snr = flux[i] * np.sqrt(np.maximum(wht[i], 0.0))
@@ -263,15 +265,35 @@ def _band_cells(sample: Sample) -> list[tuple[str, U8s]]:
     return cells
 
 
-def _sheet(sample: Sample, side: int) -> U8s:
-    """Draw a colour panel and then every band, each 1.92 arcsec across."""
-    sheet = Image.new("RGB", (side * PANEL, side * PANEL))
-    draw = ImageDraw.Draw(sheet)
-    for k, (label, cell) in enumerate(_band_cells(sample)):
-        x, y = (k % side) * PANEL, (k // side) * PANEL
-        img = Image.fromarray(np.ascontiguousarray(cell[::-1]))
-        sheet.paste(img.resize((PANEL, PANEL), Image.Resampling.NEAREST), (x, y))
-        draw.text((x + 4, y + 3), label, fill="#ffb347")
+def _grid(n_panels: int) -> tuple[int, int]:
+    """Return the columns and rows of the squarest sheet with no empty row."""
+    cols = math.ceil(math.sqrt(n_panels))
+    return cols, math.ceil(n_panels / cols)
+
+
+def _sheet(sample: Sample, bands: list[str]) -> U8s:
+    """Draw a colour panel and then each of `bands`, each 1.92 arcsec across."""
+    colour, *singles = _band_cells(sample)
+    have = dict(singles)
+    cells: list[tuple[str, U8s | None]] = [colour, *((b, have.get(b)) for b in bands)]
+    cols, rows = _grid(len(cells))
+    sheet = Image.new("RGB", (cols * PANEL, rows * PANEL))
+    draw = ImageDraw.Draw(sheet, "RGBA")
+    for k, (label, cell) in enumerate(cells):
+        x, y = (k % cols) * PANEL, (k // cols) * PANEL
+        if cell is None:
+            left = (PANEL - draw.textlength("No Data")) / 2
+            draw.text((x + left, y + PANEL // 2 - 6), "No Data", fill="#a9b0bf")
+        else:
+            img = Image.fromarray(np.ascontiguousarray(cell[::-1]))
+            sheet.paste(img.resize((PANEL, PANEL), Image.Resampling.NEAREST), (x, y))
+        # Bare text disappears into bright noise, so each label has a dark backing.
+        draw.rounded_rectangle(
+            (x + 3, y + 3, x + 10 + draw.textlength(label), y + 17),
+            3,
+            fill=(7, 12, 22, 205),
+        )
+        draw.text((x + 7, y + 4), label, fill="#ffb347")
     # The viewer expects the lowest row first.
     return np.asarray(sheet, dtype=np.uint8)[::-1]
 
@@ -1458,7 +1480,11 @@ def _write_view_bundle(
     kept_sky: dict[str, tuple[float, float]],
 ) -> None:
     ids = [str(v) for v in t["id"].tolist()]
-    side = math.ceil(math.sqrt(1 + max(len(_band_rows(s)) for s in got.values())))
+    # A filter keeps its place on every sheet, even where it never saw the object.
+    # ponytail: one grid serves the whole list, so a run that mixes surveys shows
+    # "No Data" for filters only the other has. Give each field its own grid then.
+    found = {b for s in got.values() for b in _band_rows(s)}
+    bands = [s.name.upper() for s in SPECS if s.name in found]
     out.mkdir(parents=True, exist_ok=True)
     if kept_sky:
         with written(out / VERDICT_SKY_FILE) as tmp:
@@ -1474,8 +1500,9 @@ def _write_view_bundle(
         )
     for name, part in t.groupby("field"):
         _write_field(out / "fields" / str(name), part)
-    tiles = np.stack([_sheet(got[i], side) for i in ids])
-    write_compact_outputs(out, t.assign(panels=side), tiles, list_name="rank.csv")
+    tiles = np.stack([_sheet(got[i], bands) for i in ids])
+    t = t.assign(panels=_grid(1 + len(bands))[0])
+    write_compact_outputs(out, t, tiles, list_name="rank.csv")
 
 
 def main(argv: list[str] | None = None) -> int:

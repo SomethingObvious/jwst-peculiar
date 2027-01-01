@@ -1,6 +1,13 @@
 <script lang="ts">
   import Glyph from './Glyph.svelte';
-  import { VERDICTS, shortMosaic, type Bundle, type Filters } from '../lib/types';
+  import {
+    NO_LANE,
+    VERDICTS,
+    laneLabel,
+    shortMosaic,
+    type Bundle,
+    type Filters,
+  } from '../lib/types';
   import { raHms, decDms } from '../lib/wcs';
   import type { Verdicts } from '../lib/verdicts.svelte';
 
@@ -67,14 +74,18 @@
     }),
   );
   const mosaicNames = $derived(Object.keys(bundle.mosaics));
-  const laneNames = $derived(
-    [
-      ...new Set(
-        bundle.tiles.map((t) => t.lane).filter((ln): ln is string => Boolean(ln)),
-      ),
-    ].sort(),
-  );
-  const shortLane = (name: string) => name.split('_', 1)[0] ?? name;
+  const laneCounts = $derived.by(() => {
+    const n: Record<string, number> = {};
+    for (const t of bundle.tiles) {
+      const lane = t.lane ?? NO_LANE;
+      n[lane] = (n[lane] ?? 0) + 1;
+    }
+    return n;
+  });
+  const lanes = $derived(Object.keys(laneCounts).sort());
+  // A Tier B list ends with quarantined objects for spot checks, and its queue did not
+  // pick those. Without this count, the total looks like a mistake.
+  const extras = $derived(lanes.length > 1 ? (laneCounts[NO_LANE] ?? 0) : 0);
   // This keeps the current row in view without animating, so stepping never waits
   // on a scroll.
   $effect(() => {
@@ -105,7 +116,7 @@
       />
       <kbd>/</kbd>
     </label>
-    <div class="row2">
+    <div class="picks">
       <select class="ctl" bind:value={filters.verdict} aria-label="Verdict filter">
         <option value="all">All Verdicts</option>
         <option value="unreviewed">Unreviewed</option>
@@ -120,11 +131,11 @@
           <option value={m}>{shortMosaic(m)}</option>
         {/each}
       </select>
-      {#if laneNames.length > 0}
-        <select class="ctl" bind:value={filters.lane} aria-label="Lane filter">
+      {#if lanes.length > 1}
+        <select class="ctl lanes" bind:value={filters.lane} aria-label="Lane filter">
           <option value="">All Lanes</option>
-          {#each laneNames as ln (ln)}
-            <option value={ln}>{ln}</option>
+          {#each lanes as ln (ln)}
+            <option value={ln}>{laneLabel(ln)} ({laneCounts[ln]})</option>
           {/each}
         </select>
       {/if}
@@ -135,6 +146,12 @@
       <span>
         <b class="num">{bundle.tiles.length.toLocaleString('en-CA')}</b> total
       </span>
+      {#if extras}
+        <span class="split">
+          {(bundle.tiles.length - extras).toLocaleString('en-CA')} queued, plus
+          {extras.toLocaleString('en-CA')} quarantined extras
+        </span>
+      {/if}
     </div>
   </div>
 
@@ -211,9 +228,14 @@
             {t.score === null ? 'unscored' : t.score.toFixed(4)}
           </span>
           <span class="line2">
-            {#if t.lane}<span class="lane num">{shortLane(t.lane)}</span>{/if}
-            <span class="mname name">{shortMosaic(t.mosaic)}</span>
-            <span class="coord num">
+            {#if lanes.length > 1 && mosaicNames.length === 1}
+              <!-- Every row would repeat the one field's name, so the lane goes here. -->
+              <span class="mname">{laneLabel(t.lane ?? NO_LANE)}</span>
+            {:else}
+              {#if t.lane}<span class="lane num">{t.lane.split('_', 1)[0]}</span>{/if}
+              <span class="mname name">{shortMosaic(t.mosaic)}</span>
+            {/if}
+            <span class="coord num" class:sky={!t.flagged}>
               {#if t.flagged}quarantined{:else}{raHms(t.ra, 1)} {decDms(t.dec, 0)}{/if}
             </span>
           </span>
@@ -224,9 +246,12 @@
 </section>
 
 <style>
+  /* A bare grid column grows to its widest child, and one long option label would push
+     every row past the divider and under the plate. */
   .index {
     display: grid;
-    grid-template-rows: auto 1fr;
+    grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+    container-type: inline-size;
     min-height: 0;
     border-right: 1px solid var(--rule);
     background: var(--ground-2);
@@ -234,6 +259,7 @@
   .controls {
     padding: 10px 12px 8px;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     border-bottom: 1px solid var(--rule);
   }
@@ -247,23 +273,34 @@
   }
   .search kbd {
     position: absolute;
-    right: 6px;
-    top: 4px;
+    inset: 0 6px 0 auto;
+    margin-block: auto;
   }
-  .row2 {
-    display: flex;
+  /* Mosaic names run longer than verdicts do. */
+  .picks {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
     gap: 6px;
   }
-  .row2 > select {
-    flex: 1 1 0;
+  .picks > select {
     min-width: 0;
+    text-overflow: ellipsis;
+  }
+  .picks > .lanes {
+    grid-column: 1 / -1;
   }
   .counts {
     display: flex;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 2px 12px;
     color: var(--chalk-3);
     font-size: 11px;
+    word-spacing: 2px;
     padding-top: 2px;
+  }
+  .split {
+    flex-basis: 100%;
+    word-spacing: normal;
   }
   .counts b {
     color: var(--anno);
@@ -369,5 +406,12 @@
     font-size: 10px;
     color: var(--chalk-2);
     white-space: nowrap;
+  }
+  /* A column this narrow would cut names short to fit coordinates, which the readout
+     also has. */
+  @container (width < 298px) {
+    .sky {
+      display: none;
+    }
   }
 </style>

@@ -3,7 +3,13 @@
   import Locator from './Locator.svelte';
   import type { TileData } from '../lib/tiles';
   import type { TileFrame } from '../lib/frame';
-  import { VERDICTS, type Bundle, type Theme, type Verdict } from '../lib/types';
+  import {
+    VERDICTS,
+    laneLabel,
+    type Bundle,
+    type Theme,
+    type Verdict,
+  } from '../lib/types';
   import { decDms, icrsToGalactic, raHms, signed } from '../lib/wcs';
   import type { Verdicts } from '../lib/verdicts.svelte';
 
@@ -48,52 +54,25 @@
   });
   const mosaic = $derived(bundle.mosaics[tile.mosaic]);
   const record = $derived(verdicts.map.get(tile.key));
+  let pinned = $state(0);
 
-  // With no pointer on the plate, the readout shows the stamp's centre, so it is
-  // never empty.
-  const probe = $derived.by(() => {
-    if (cursor) {
-      return { ...cursor, live: true };
-    }
-    return data ? { ix: data.width / 2, iy: data.height / 2, live: false } : null;
-  });
-
+  // With no pointer on the plate, this is the object's own position, so it is never
+  // empty.
   const read = $derived.by(() => {
-    if (!probe || !data || !frame) {
+    if (!data || !frame) {
       return null;
     }
-    const px = Math.floor(probe.ix);
-    const py = Math.floor(probe.iy);
-    if (tile.compact) {
-      // A compact tile or band sheet packs multiple panels, so a single-frame WCS
-      // would sit on the seam.
-      return {
-        px,
-        py,
-        mosaic: null as [number, number] | null,
-        sky: {
-          ra: tile.ra,
-          dec: tile.dec,
-          gal: icrsToGalactic(tile.ra, tile.dec),
-        },
-      };
-    }
-    const sx = probe.live ? px + 0.5 : probe.ix;
-    const sy = probe.live ? py + 0.5 : probe.iy;
-    const sky = frame.toSky(sx, sy);
+    const ix = cursor ? Math.floor(cursor.ix) + 0.5 : data.width / 2;
+    const iy = cursor ? Math.floor(cursor.iy) + 0.5 : data.height / 2;
+    const sky: [number, number] | null = cursor
+      ? frame.toSky(ix, iy)
+      : [tile.ra, tile.dec];
     return {
-      px,
-      py,
-      mosaic: frame.toMosaic(sx, sy),
-      sky: sky ? { ra: sky[0], dec: sky[1], gal: icrsToGalactic(...sky) } : null,
+      px: Math.floor(ix),
+      py: Math.floor(iy),
+      mosaic: frame.toMosaic(ix, iy),
+      sky,
     };
-  });
-
-  const probeAside = $derived.by(() => {
-    if (tile.compact) {
-      return tile.panels ? 'band sheet' : '4-panel tile';
-    }
-    return probe?.live ? undefined : 'pointer off plate';
   });
 
   const sed = $derived.by(() => {
@@ -288,8 +267,94 @@
   </h2>
 {/snippet}
 
+{#snippet place([ra, dec]: [number, number])}
+  {@const [l, b] = icrsToGalactic(ra, dec)}
+  <dt>RA</dt>
+  <dd class="num">
+    <b>{raHms(ra, 3)}</b> <span class="dim">{ra.toFixed(6)}&deg;</span>
+  </dd>
+  <dt>Dec</dt>
+  <dd class="num">
+    <b>{decDms(dec, 2)}</b> <span class="dim">{signed(dec, 6)}&deg;</span>
+  </dd>
+  <dt>Galactic</dt>
+  <dd class="num">
+    l {l.toFixed(5)}&deg; <span class="gap"></span> b {signed(b, 5)}&deg;
+  </dd>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<aside class="readout" aria-label="Readout" tabindex="0">
+<aside
+  class="readout"
+  aria-label="Readout"
+  tabindex="0"
+  style:scroll-padding-top="{pinned}px"
+>
+  <section class="block pinned" bind:offsetHeight={pinned}>
+    {@render head(
+      'Verdict',
+      record?.updated ? formatUpdated(record.updated) : undefined,
+    )}
+    <div class="verdicts">
+      {#each VERDICTS as v (v.id)}
+        <button
+          class="ctl vbtn"
+          aria-pressed={record?.verdict === v.id}
+          onclick={() => {
+            onverdict(v.id);
+          }}
+        >
+          <Glyph verdict={v.id} />
+          <span>{v.label}</span>
+          <kbd>{v.key}</kbd>
+        </button>
+      {/each}
+      <button
+        class="ctl vbtn"
+        onclick={() => {
+          onverdict(null);
+        }}
+        disabled={!record?.verdict}
+      >
+        <Glyph verdict={null} />
+        <span>Clear</span>
+        <kbd>Del</kbd>
+      </button>
+      <button class="ctl vbtn" aria-pressed={Boolean(record?.star)} onclick={onstar}>
+        <Glyph verdict={record?.star ? 'star' : 'star-off'} size={11} />
+        <span>{record?.star ? 'Starred' : 'Star'}</span>
+        <kbd>s</kbd>
+      </button>
+    </div>
+    <div class="row">
+      <label class="fl label" for="note">Note <kbd>n</kbd></label>
+      <label class="check">
+        <input type="checkbox" bind:checked={advance} /> Next object after a verdict
+      </label>
+    </div>
+    <textarea
+      id="note"
+      bind:this={noteEl}
+      bind:value={draft}
+      oninput={typed}
+      onblur={commitNote}
+      rows="2"
+      placeholder="What you see here, for whoever follows it up"></textarea>
+    {#if !bundle.writable}
+      <div class="io">
+        <button class="ctl" onclick={exportCsv}>Export CSV</button>
+        <label class="ctl file">
+          Import<input
+            type="file"
+            accept=".csv,.json,text/csv,application/json"
+            onchange={importFile}
+          />
+        </label>
+      </div>
+      {#if importMsg}<p class="quiet" role="status">{importMsg}</p>{/if}
+    {/if}
+  </section>
+
   {#if tile.description}
     <section class="block">
       {@render head('Description')}
@@ -297,108 +362,30 @@
     </section>
   {/if}
 
-  <section class="block">
-    {@render head(!tile.compact && probe?.live ? 'Cursor' : 'Centre', probeAside)}
-    {#if read}
-      <dl class="facts">
-        {#if !tile.compact}
+  {#if !tile.compact}
+    <section class="block">
+      {@render head(
+        cursor ? 'Cursor' : 'Centre',
+        cursor ? undefined : 'pointer off plate',
+      )}
+      {#if read}
+        <dl class="facts">
           <dt>Stamp px</dt>
           <dd class="num">{read.px}, {read.py}</dd>
-        {/if}
-        {#if read.mosaic}
           <dt>Mosaic px</dt>
           <dd class="num">{read.mosaic[0].toFixed(1)}, {read.mosaic[1].toFixed(1)}</dd>
-        {/if}
-        {#if read.sky}
-          {@const { ra, dec, gal } = read.sky}
-          <dt>RA</dt>
-          <dd class="num">
-            <b>{raHms(ra, 3)}</b><span class="sub">{ra.toFixed(6)}&deg;</span>
-          </dd>
-          <dt>Dec</dt>
-          <dd class="num">
-            <b>{decDms(dec, 2)}</b><span class="sub">{signed(dec, 6)}&deg;</span>
-          </dd>
-          <dt>Galactic</dt>
-          <dd class="num">
-            l {gal[0].toFixed(5)}&deg; <span class="gap"></span> b {signed(
-              gal[1],
-              5,
-            )}&deg;
-          </dd>
-        {:else}
-          <dt>Sky</dt>
-          <dd class="dim">This mosaic has no WCS the viewer reads.</dd>
-        {/if}
-      </dl>
-    {:else}
-      <p class="quiet">Waiting for the stamp to load.</p>
-    {/if}
-  </section>
-
-  <section class="block">
-    {@render head('Object')}
-    <dl class="facts">
-      <dt>Rank</dt>
-      <dd class="num">
-        <b>{tile.rank.toLocaleString('en-CA')}</b>
-        <span class="dim">of {bundle.tiles.length.toLocaleString('en-CA')}</span>
-      </dd>
-      <dt>Score</dt>
-      <dd class="num">
-        {#if tile.score === null}<b>unscored</b>
-          <span class="dim">nothing was left to compare it with</span>{:else}<b>
-            {tile.score.toFixed(4)}
-          </b>{/if}
-      </dd>
-      {#if tile.artefact !== undefined}
-        <dt>Artefact</dt>
-        <dd class="num">
-          <b>{tile.artefact.toFixed(2)}</b>
-          <span class="dim">
-            {#if tile.flagged}quarantined{:else if tile.artefact >= 0.7}high, but still
-              ranked{:else}of 1{/if}
-          </span>
-        </dd>
+          {#if read.sky}
+            {@render place(read.sky)}
+          {:else}
+            <dt>Sky</dt>
+            <dd class="dim">This mosaic has no WCS the viewer reads.</dd>
+          {/if}
+        </dl>
+      {:else}
+        <p class="quiet">Waiting for the stamp to load.</p>
       {/if}
-      {#if tile.z_phot !== undefined}
-        <dt>Photo-z</dt>
-        <dd class="num">
-          <b>{tile.z_phot.toFixed(2)}</b>
-          <span class="dim">nearest catalogue match</span>
-        </dd>
-      {/if}
-      <dt>Field</dt>
-      <dd class="name mosaic" title={tile.mosaic}>{tile.mosaic}</dd>
-      {#if tile.lane}
-        <dt>Lane</dt>
-        <dd class="num">{tile.lane}</dd>
-      {/if}
-      {#if tile.triage}
-        <dt>Triage</dt>
-        <dd class="num">{tile.triage}</dd>
-      {/if}
-      <dt>Centre</dt>
-      <dd class="num">
-        <b>{raHms(tile.ra)}</b> <b>{decDms(tile.dec)}</b><span class="sub">
-          {tile.ra.toFixed(5)}&deg; {signed(tile.dec, 5)}&deg;
-        </span>
-      </dd>
-      <dt>Size</dt>
-      <dd class="num">
-        {tile.size} px <span class="gap"></span>
-        {arcsec.toFixed(2)}&Prime;
-      </dd>
-      <dt>Pixels</dt>
-      <dd>
-        {#if data}
-          <span class="num">{data.width} &times; {data.height}</span>
-        {:else}
-          <span class="dim">Loading</span>
-        {/if}
-      </dd>
-    </dl>
-  </section>
+    </section>
+  {/if}
 
   {#if tile.axes}
     <section class="block">
@@ -449,67 +436,64 @@
   {/if}
 
   <section class="block">
-    {@render head(
-      'Verdict',
-      record?.updated ? formatUpdated(record.updated) : undefined,
-    )}
-    <div class="verdicts">
-      {#each VERDICTS as v (v.id)}
-        <button
-          class="ctl vbtn"
-          aria-pressed={record?.verdict === v.id}
-          onclick={() => {
-            onverdict(v.id);
-          }}
-        >
-          <Glyph verdict={v.id} />
-          <span>{v.label}</span>
-          <kbd>{v.key}</kbd>
-        </button>
-      {/each}
-      <button
-        class="ctl vbtn"
-        onclick={() => {
-          onverdict(null);
-        }}
-        disabled={!record?.verdict}
-      >
-        <Glyph verdict={null} />
-        <span>Clear</span>
-        <kbd>Del</kbd>
-      </button>
-      <button class="ctl vbtn" aria-pressed={Boolean(record?.star)} onclick={onstar}>
-        <Glyph verdict={record?.star ? 'star' : 'star-off'} size={11} />
-        <span>{record?.star ? 'Starred' : 'Star'}</span>
-        <kbd>s</kbd>
-      </button>
-    </div>
-    <label class="note">
-      <span class="fl label">Note <kbd>n</kbd></span>
-      <textarea
-        bind:this={noteEl}
-        bind:value={draft}
-        oninput={typed}
-        onblur={commitNote}
-        rows="3"
-        placeholder="What you see here, for whoever follows it up"></textarea>
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={advance} /> Next object after a verdict
-    </label>
-    {#if !bundle.writable}
-      <div class="io">
-        <button class="ctl" onclick={exportCsv}>Export CSV</button>
-        <label class="ctl file">
-          Import<input
-            type="file"
-            accept=".csv,.json,text/csv,application/json"
-            onchange={importFile}
-          />
-        </label>
-      </div>
-      {#if importMsg}<p class="quiet" role="status">{importMsg}</p>{/if}
-    {/if}
+    {@render head('Object')}
+    <dl class="facts">
+      <dt>Rank</dt>
+      <dd class="num">
+        <b>{tile.rank.toLocaleString('en-CA')}</b>
+        <span class="dim">of {bundle.tiles.length.toLocaleString('en-CA')}</span>
+      </dd>
+      <dt>Score</dt>
+      <dd class="num">
+        {#if tile.score === null}<b>unscored</b>
+          <span class="dim">nothing was left to compare it with</span>{:else}<b>
+            {tile.score.toFixed(4)}
+          </b>{/if}
+      </dd>
+      {#if tile.artefact !== undefined}
+        <dt>Artefact</dt>
+        <dd class="num">
+          <b>{tile.artefact.toFixed(2)}</b>
+          <span class="dim">
+            {#if tile.flagged}quarantined{:else if tile.artefact >= 0.7}high, but still
+              ranked{:else}of 1{/if}
+          </span>
+        </dd>
+      {/if}
+      {#if tile.z_phot !== undefined}
+        <dt>Photo-z</dt>
+        <dd class="num">
+          <b>{tile.z_phot.toFixed(2)}</b>
+          <span class="dim">nearest catalogue match</span>
+        </dd>
+      {/if}
+      <dt>Field</dt>
+      <dd class="name mosaic" title={tile.mosaic}>{tile.mosaic}</dd>
+      {#if tile.lane}
+        <dt>Lane</dt>
+        <dd title={tile.lane}>{laneLabel(tile.lane)}</dd>
+      {/if}
+      {#if tile.triage}
+        <dt>Triage</dt>
+        <dd class="num">{tile.triage}</dd>
+      {/if}
+      <!-- A plain stamp's position is in the block that follows the pointer. -->
+      {#if tile.compact}{@render place([tile.ra, tile.dec])}{/if}
+      <dt>Size</dt>
+      <dd class="num">
+        {tile.size} px <span class="gap"></span>
+        {arcsec.toFixed(2)}&Prime;
+        {#if tile.compact}<span class="dim">per panel</span>{/if}
+      </dd>
+      <dt>Pixels</dt>
+      <dd>
+        {#if data}
+          <span class="num">{data.width} &times; {data.height}</span>
+        {:else}
+          <span class="dim">Loading</span>
+        {/if}
+      </dd>
+    </dl>
   </section>
 
   <section class="block">
@@ -585,6 +569,17 @@
     display: grid;
     gap: 8px;
   }
+  /* The verdict stays in reach while the rest scrolls, unless the window is too short
+     to spare the height. */
+  @media (min-height: 560px) {
+    .pinned {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--ground-2);
+      border-bottom-color: var(--rule-strong);
+    }
+  }
   .bh {
     margin: 0;
     display: flex;
@@ -637,10 +632,6 @@
     font-weight: 500;
     color: var(--anno);
   }
-  dd .sub {
-    display: block;
-    color: var(--chalk-3);
-  }
   .gap {
     display: inline-block;
     width: 8px;
@@ -680,7 +671,16 @@
   .small {
     font-size: 11px;
   }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: -4px;
+  }
   .fl {
+    display: flex;
+    gap: 6px;
+    align-items: center;
     color: var(--chalk-3);
   }
   .check {
@@ -714,19 +714,10 @@
   .vbtn[aria-pressed='true'] span {
     color: var(--anno);
   }
-  .note {
-    display: grid;
-    gap: 4px;
-  }
-  .note .fl {
-    padding: 0;
-    display: flex;
-    gap: 6px;
-    align-items: center;
-  }
   textarea {
     resize: vertical;
-    min-height: 54px;
+    min-height: 50px;
+    max-height: 30vh;
     background: var(--ground-sunk);
     border: 1px solid var(--rule);
     border-radius: 2px;

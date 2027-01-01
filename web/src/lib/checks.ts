@@ -28,6 +28,15 @@ export function runBase(raw: string | null, here: string): string | null {
 }
 
 /**
+ * This returns the place in `order` just past tile `index`, which a filter may have left
+ * out. `order` lists tiles in ascending order.
+ */
+export function placeAfter(order: Int32Array, index: number): number {
+  const k = order.findIndex((i) => i > index);
+  return k < 0 ? order.length : k;
+}
+
+/**
  * This checks whether a tile passes the verdict filter and matches `q` in its key,
  * mosaic, or note.
  */

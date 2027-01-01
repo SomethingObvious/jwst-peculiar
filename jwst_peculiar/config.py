@@ -24,7 +24,7 @@ import warnings
 
 from astropy import units as u
 from astropy.io import fits
-from astropy.wcs import WCS, FITSFixedWarning
+from astropy.wcs import WCS, FITSFixedWarning, NoConvergence, WcsError
 import numpy as np
 import yaml
 
@@ -190,10 +190,77 @@ def arcsec_per_pixel(wcs: SkyWcs) -> float:
     return float(np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))) * 3600)
 
 
+def safe_world2pix(
+    wcs: SkyWcs,
+    ra_deg: Any,  # noqa: ANN401 astropy accepts scalars or arrays
+    dec_deg: Any,  # noqa: ANN401 astropy accepts scalars or arrays
+    *,
+    origin: int = 0,
+) -> tuple[Any, Any]:
+    """Convert sky coordinates to pixels, setting divergent/slow SIP points to NaN."""
+    ra_arr, dec_arr = np.broadcast_arrays(
+        np.asarray(ra_deg, dtype=np.float64), np.asarray(dec_deg, dtype=np.float64)
+    )
+    is_scalar = ra_arr.ndim == 0
+    ra_1d = np.atleast_1d(ra_arr).ravel()
+    dec_1d = np.atleast_1d(dec_arr).ravel()
+    try:
+        x_raw, y_raw = wcs.all_world2pix(ra_1d, dec_1d, origin)
+        x_out = np.asarray(x_raw, dtype=np.float64).reshape(ra_arr.shape)
+        y_out = np.asarray(y_raw, dtype=np.float64).reshape(dec_arr.shape)
+    except NoConvergence as exc:
+        best = np.asarray(exc.best_solution, dtype=np.float64).reshape(-1, 2)
+        bad_parts = [
+            np.asarray(p, dtype=np.intp).ravel()
+            for p in (exc.divergent, exc.slow_conv)
+            if p is not None and np.asarray(p).size > 0
+        ]
+        if bad_parts:
+            best[np.concatenate(bad_parts)] = np.nan
+        x_out = best[:, 0].reshape(ra_arr.shape)
+        y_out = best[:, 1].reshape(dec_arr.shape)
+    if is_scalar:
+        return float(x_out.item()), float(y_out.item())
+    return x_out, y_out
+
+
+_C_ANG_PER_S = 2.99792458e18
+_ELECTRONS_PER_S_UNITS = frozenset({"electron/s", "electrons/s", "e-/s", "e/s"})
+
+
+def _electrons_per_sec_to_jy(raw_bunit: str, header: Any) -> float | None:  # noqa: ANN401 astropy has no types
+    if raw_bunit.strip().lower().replace(" ", "") not in _ELECTRONS_PER_S_UNITS:
+        return None
+    photflam, photplam = header.get("PHOTFLAM"), header.get("PHOTPLAM")
+    try:
+        flam = float(photflam) if photflam is not None else math.nan
+        plam = float(photplam) if photplam is not None else math.nan
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(flam) and math.isfinite(plam) and flam > 0.0 and plam > 0.0):
+        return None
+    # Convert erg/(cm^2 s A) per (e-/s) at pivot wavelength PHOTPLAM to Jy/pixel.
+    return flam * (plam**2) / _C_ANG_PER_S * 1e23
+
+
+def _pixel_area_deg2(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
+    try:
+        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+    except (WcsError, ValueError):
+        return None
+    return area if (math.isfinite(area) and area > 0.0) else None
+
+
 def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
     """Return the factor that converts a mosaic's pixels to MJy/sr from its BUNIT."""
+    raw_bunit = str(header.get("BUNIT", "MJy/sr"))
+    elec_jy = _electrons_per_sec_to_jy(raw_bunit, header)
+    if elec_jy is not None:
+        area = _pixel_area_deg2(header)
+        scale_jy: Any = (u.Jy / u.deg**2).to(u.MJy / u.sr)
+        return None if area is None else elec_jy * float(scale_jy) / area
     try:
-        unit = u.Unit(str(header.get("BUNIT", "MJy/sr")))
+        unit = u.Unit(raw_bunit)
     except (TypeError, ValueError):
         return None
     area = 1.0
@@ -201,9 +268,9 @@ def to_mjy_sr(header: Any) -> float | None:  # noqa: ANN401 astropy has no types
         unit *= u.pix
     if unit.is_equivalent(u.Jy):
         # Compute the square degrees that a pixel covers.
-        area = float(abs(np.linalg.det(sky_wcs(header).pixel_scale_matrix)))
+        area = _pixel_area_deg2(header)
         unit /= u.deg**2
-    if not unit.is_equivalent(u.MJy / u.sr):
+    if area is None or not unit.is_equivalent(u.MJy / u.sr):
         return None
     # astropy types the scale as possibly complex, though a unit scale never is.
     scale: Any = unit.to(u.MJy / u.sr)

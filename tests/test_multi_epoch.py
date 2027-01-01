@@ -9,6 +9,7 @@ from jwst_peculiar.tierb import deploy_laptop
 from jwst_peculiar.tierb.multi_epoch import (
     MotionSeries,
     TransientCandidate,
+    assess_local_seam,
     estimate_fixed_aperture_dimming_mag,
     fit_proper_motion,
     tie_local_anchors,
@@ -181,6 +182,18 @@ def test_multi_epoch_rejects_nonfinite_inputs_and_floors_lopo() -> None:
     )
     res = fit_proper_motion(prog_series, floor_mas=5.0)
     assert res.lopo_min_snr <= res.snr_floor + 1e-9
+    assert res.lopo_status == "tested"
+
+    two_prog_pair = MotionSeries(
+        epochs_yr=np.array([2023.0, 2025.0]),
+        d_east_mas=np.array([0.0, 40.0]),
+        d_north_mas=np.zeros(2),
+        sig_mas=np.full(2, 1.0),
+        programs=("P1", "P2"),
+    )
+    pair_res = fit_proper_motion(two_prog_pair, floor_mas=5.0)
+    assert pair_res.lopo_status == "untestable"
+    assert not np.isfinite(pair_res.lopo_min_snr)
 
 
 def test_vram_fraction_lifts_six_gb_ceiling() -> None:
@@ -188,3 +201,28 @@ def test_vram_fraction_lifts_six_gb_ceiling() -> None:
     assert deploy_laptop.MAX_VRAM_FRACTION >= 0.90
     assert not hasattr(deploy_laptop, "HARD_VRAM_CAP_GB")
     deploy_laptop.configure_cuda_runtime()
+
+
+def test_assess_local_seam_tolerates_isolated_movers_and_vetoes_seams() -> None:
+    rng = np.random.default_rng(2026)
+    xy = rng.uniform(-60.0, 60.0, size=(25, 2))
+    base = rng.normal(0.0, 5.0, size=(25, 2))
+    one_mover = base.copy()
+    one_mover[0] += [120.0, -50.0]
+    res_mover = assess_local_seam(one_mover, xy)
+    assert res_mover.is_clean
+    assert res_mover.n_outliers == 1
+    seam = base.copy()
+    seam[xy[:, 0] > 0.0, 0] += 45.0
+    res_seam = assess_local_seam(seam, xy)
+    assert not res_seam.is_clean
+    assert res_seam.max_step_mas > 30.0
+    sheared = np.column_stack([
+        10.0 + 1.0 * xy[:, 0] + base[:, 0],
+        -5.0 + 0.2 * xy[:, 1] + base[:, 1],
+    ])
+    sheared[0, 0] += 70.0
+    tie = tie_local_anchors(sheared, xy, affine=True, min_anchors=12)
+    assert tie.used_affine
+    assert tie.n_used == 24
+    assert abs(tie.shift_e_mas - 10.0) < 2.5

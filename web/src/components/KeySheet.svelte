@@ -13,6 +13,7 @@
     [['4'], 'Not anomalous'],
     [['Del'], 'Clear the verdict'],
     [['s'], 'Star or unstar'],
+    [['z'], 'Undo last verdict or star'],
     [['n'], 'Write a note, and Esc to leave it'],
     [['/'], 'Filter the index'],
     [['f'], 'Fit the stamp'],

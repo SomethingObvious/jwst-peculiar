@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SvelteSet } from 'svelte/reactivity';
+  import { devicePixelRatio } from 'svelte/reactivity/window';
   import { track } from '../lib/track';
   import type { Bundle, Theme, TileInfo } from '../lib/types';
 
@@ -37,18 +38,20 @@
   const px = (t: TileInfo) => (t.x0 + t.size / 2) * scale;
   const py = (t: TileInfo) => (shape[0] - t.y0 - t.size / 2) * scale;
 
-  const dots = $derived.by(() => {
+  const mosaicTiles = $derived.by(() => {
     const out: number[] = [];
     if (!tile) {
       return out;
     }
     for (const i of order) {
-      if (bundle.tiles[i]?.mosaic === tile.mosaic && i !== current) {
+      if (bundle.tiles[i]?.mosaic === tile.mosaic) {
         out.push(i);
       }
     }
     return out;
   });
+
+  const dots = $derived(mosaicTiles.filter((i) => i !== current));
 
   function image(name: string): HTMLImageElement | null {
     let img = images.get(name);
@@ -81,14 +84,21 @@
     };
   });
 
+  let baseCanvas: HTMLCanvasElement | null = null;
+  let baseKey = '';
+  let baseOrder: Int32Array | null = null;
+
   $effect(() => {
     track(loaded);
     if (!canvas || !mosaic || !tile) {
       return;
     }
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = devicePixelRatio.current ?? 1;
     const bw = Math.round(width * dpr);
     const bh = Math.round(height * dpr);
+    if (!bw || !bh) {
+      return;
+    }
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
@@ -97,28 +107,42 @@
     if (!ctx) {
       return;
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = palette.ground;
-    ctx.fillRect(0, 0, width, height);
     const img = image(tile.mosaic);
-    if (img) {
-      ctx.globalAlpha = theme === 'plate' ? 0.55 : 0.8;
-      if (theme === 'plate') {
-        ctx.filter = 'invert(1) grayscale(1)';
+    const nextKey = `${tile.mosaic}|${String(bw)}x${String(bh)}@${String(dpr)}|${theme}|${String(Boolean(img))}`;
+    if (!baseCanvas || baseKey !== nextKey || baseOrder !== order) {
+      baseCanvas ??= document.createElement('canvas');
+      baseCanvas.width = bw;
+      baseCanvas.height = bh;
+      const bctx = baseCanvas.getContext('2d');
+      if (bctx) {
+        bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        bctx.fillStyle = palette.ground;
+        bctx.fillRect(0, 0, width, height);
+        if (img) {
+          bctx.globalAlpha = theme === 'plate' ? 0.55 : 0.8;
+          if (theme === 'plate') {
+            bctx.filter = 'invert(1) grayscale(1)';
+          }
+          bctx.drawImage(img, 0, 0, width, height);
+          bctx.filter = 'none';
+          bctx.globalAlpha = 1;
+        }
+        bctx.fillStyle = palette.anno;
+        bctx.globalAlpha = 0.85;
+        for (const i of mosaicTiles) {
+          const t = bundle.tiles[i];
+          if (t) {
+            bctx.fillRect(px(t) - 1.5, py(t) - 1.5, 3, 3);
+          }
+        }
+        bctx.globalAlpha = 1;
       }
-      ctx.drawImage(img, 0, 0, width, height);
-      ctx.filter = 'none';
-      ctx.globalAlpha = 1;
+      baseKey = nextKey;
+      baseOrder = order;
     }
-    ctx.fillStyle = palette.anno;
-    ctx.globalAlpha = 0.85;
-    for (const i of dots) {
-      const t = bundle.tiles[i];
-      if (t) {
-        ctx.fillRect(px(t) - 1.5, py(t) - 1.5, 3, 3);
-      }
-    }
-    ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(baseCanvas, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const s = Math.max(9, tile.size * scale);
     // The stroke uses chalk, so this object's box stands apart from the dots.
     ctx.strokeStyle = palette.chalk;

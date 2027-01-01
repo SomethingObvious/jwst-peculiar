@@ -48,9 +48,15 @@ BD_TROUGHS = (
 BD_CO_CENTER_UM = 4.63
 BD_CO_SIGMA_UM = 0.14
 BD_CO_DEPTHS = (0.0, 0.65)
-BD_TEFF_GRID_K = (500.0, 750.0, 1000.0, 1300.0)
+BD_TEFF_GRID_K = (300.0, 380.0, 500.0, 750.0, 1000.0, 1300.0)
 # J-band light escapes from layers near 1.6 Teff, so a Teff blackbody alone is too red.
 BD_J_HEATING = (1.0, 1.6)
+WD_TEFF_GRID_K = (3000.0, 4000.0, 5000.0, 7000.0, 10000.0, 15000.0)
+WD_CIA_TEFF_MAX = 5000.0
+WD_OPTICAL_MAX_UM = 0.85
+WD_IR_MIN_UM = 1.5
+STELLAR_LOCUS_TEFF_K = (2800.0, 3400.0, 4200.0, 5200.0, 6200.0)
+LRD_Z_GRID = tuple(round(4.0 + 0.25 * i, 2) for i in range(35))
 SIGLIP_INIT_LOG_TEMP = math.log(10.0)
 SIGLIP_INIT_BIAS = -5.0
 MIN_CHI2_DENOM = 1e-24
@@ -70,6 +76,7 @@ SED_CLASS_KEYS = (
     "balmer_break",
     "oiii",
     "pop3_heii",
+    "white_dwarf",
 )
 
 SpecRopeTable = tuple[torch.Tensor, torch.Tensor]
@@ -441,6 +448,35 @@ def nonparametric_nirspec_retrieval(
     return out_idx, out_sim, out_ood
 
 
+def _planck_fnu(lam_um: Floats, teff_k: float) -> Floats:
+    x_bb = np.clip(14388.0 / (lam_um * teff_k), 0.05, 60.0)
+    base = 1.0 / (np.power(lam_um, 3.0) * np.expm1(x_bb))
+    return np.asarray(
+        np.maximum(base / max(float(np.max(base)), 1e-12), 1e-4), dtype=np.float64
+    )
+
+
+def _white_dwarf_template(lam_um: Floats, teff_k: float) -> Floats:
+    base = _planck_fnu(lam_um, teff_k)
+    if teff_k <= WD_CIA_TEFF_MAX:
+        # Cool H-rich white dwarfs show broad H2 CIA absorption longward of 1.8 um.
+        cia = 1.0 - 0.70 * np.exp(-0.5 * ((lam_um - 2.6) / 0.9) ** 2)
+        base = base * np.where(lam_um > WD_IR_MIN_UM, cia, 1.0)
+    return np.asarray(
+        np.maximum(base / max(float(np.max(base)), 1e-12), 1e-4), dtype=np.float64
+    )
+
+
+def _white_dwarf_bank(lam: Floats) -> tuple[Floats, Floats]:
+    # Only evaluate cool white dwarfs when optical HST bands (< 0.85 um) are present.
+    if not bool(np.any(lam < WD_OPTICAL_MAX_UM) and np.any(lam > WD_IR_MIN_UM)):
+        empty = np.empty((0, len(lam)), dtype=np.float64)
+        return empty, empty
+    wd = np.vstack([_white_dwarf_template(lam, t) for t in WD_TEFF_GRID_K])
+    stellar = np.vstack([_planck_fnu(lam, t) for t in STELLAR_LOCUS_TEFF_K])
+    return wd, stellar
+
+
 def _brown_dwarf_template(
     lam_um: Floats, teff_k: float, heating: float, *, co_depth: float = 0.0
 ) -> Floats:
@@ -637,10 +673,13 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
     # z > 10 dropouts never mimic [O III].
     null_lya = _lya_null_bank(lam, null_cont, z_hi=10.0, steps=41)
     null_lya_hi = _lya_null_bank(lam, null_cont, z_hi=16.0, steps=61)
+    wd_tpls, stellar_null = _white_dwarf_bank(lam)
     return {
         "null": null_cont,
         "null_lya": null_lya,
         "null_lya_hi": null_lya_hi,
+        "null_stellar": stellar_null,
+        "white_dwarf": wd_tpls,
         "brown_dwarf": np.vstack([
             _brown_dwarf_template(lam, t_eff, heating, co_depth=co_depth)
             for t_eff in BD_TEFF_GRID_K
@@ -649,7 +688,7 @@ def _sed_template_bank(lam: Floats, dlam: Floats) -> dict[str, Floats]:
         ]),
         "lrd": _break_templates(
             lam,
-            (4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5),
+            LRD_Z_GRID,
             rest_um=BALMER_BREAK_REST_UM,
             fn=_lrd_vshape_template,
         ),
@@ -869,8 +908,8 @@ def _score_sed_chunk(
     has_lrd = len(bank["lrd"]) > 0
     line_eligible = eligible & _line_support_mask(ctx)
     return {
-        "lrd": _break_bf(z_lrd, z_null, eligible=eligible, has_templates=has_lrd),
-        "brown_dwarf": _safe_log_bf(z_bd, z_null, eligible),
+        "lrd": _break_bf(z_lrd, z_null_line, eligible=eligible, has_templates=has_lrd),
+        "brown_dwarf": _safe_log_bf(z_bd, z_null_line, eligible),
         "lrd_vs_bd": _break_bf(z_lrd, z_bd, eligible=eligible, has_templates=has_lrd),
         "dropout_z10": _break_bf(
             _one_param_log_evidence(ctx, bank["dropout_z10"]),
@@ -880,7 +919,7 @@ def _score_sed_chunk(
         ),
         "balmer_break": _break_bf(
             _one_param_log_evidence(ctx, bank["balmer_break"]),
-            z_null,
+            z_null_line,
             eligible=eligible,
             has_templates=len(bank["balmer_break"]) > 0,
         ),
@@ -892,6 +931,12 @@ def _score_sed_chunk(
             np.maximum(z_null_line, _one_param_log_evidence(ctx, bank["heii_null"])),
             eligible=line_eligible,
             has_templates=len(bank["heii_lines"]) > 0,
+        ),
+        "white_dwarf": _break_bf(
+            _one_param_log_evidence(ctx, bank["white_dwarf"]),
+            np.maximum(z_null, _one_param_log_evidence(ctx, bank["null_stellar"])),
+            eligible=eligible,
+            has_templates=len(bank["white_dwarf"]) > 0,
         ),
     }
 
@@ -906,7 +951,12 @@ def analytical_sed_bayes_factors(
 ) -> dict[str, Floats]:
     """Compute 0-CU vectorised analytical photometric SED log Bayes factors."""
     f_arr = np.asarray(flux, dtype=np.float64)
-    e_arr = np.hypot(np.asarray(err, dtype=np.float64), 0.05 * np.abs(f_arr))
+    raw_e = np.asarray(err, dtype=np.float64)
+    e_arr = np.where(
+        np.isfinite(raw_e) & (raw_e > 0.0),
+        np.hypot(raw_e, 0.05 * np.abs(f_arr)),
+        np.nan,
+    )
     bank = _sed_template_bank(
         np.asarray(lam_um, dtype=np.float64), np.asarray(dlam_um, dtype=np.float64)
     )

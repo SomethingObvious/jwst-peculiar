@@ -10,7 +10,7 @@ MAP determinantal point processes.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 import warnings
 
 import numpy as np
@@ -37,10 +37,12 @@ LOO_FLOOR = 1e-6
 MIN_BLOCK = 16
 MAX_BLOCK = 512
 BLOCK_FLOATS = 2_000_000
-DPP_QUALITY = 0.65
+# 0.95 gives q^2 enough dynamic range across the 5k shortlist so rare modes win
+# over clones without letting low-scoring background filler displace top anomalies.
+DPP_QUALITY = 0.95
 DPP_MIN_WEIGHT = 0.01
 DPP_MAX_WEIGHT = 0.99
-GPD_SHAPE_MIN = -0.20
+GPD_SHAPE_MIN = 0.0
 GPD_SHAPE_MAX = 0.50
 # A small isotropic ridge keeps the DPP kernel full-rank even when k > embedding dim.
 DPP_REG = 1e-3
@@ -165,10 +167,10 @@ def cross_modal_tension(
     return out
 
 
-def _empirical_sf(vals: Floats) -> Floats:
-    order = np.sort(vals)
+def _empirical_sf(vals: Floats, ref_vals: Floats) -> Floats:
+    order = np.sort(ref_vals)
     left = np.searchsorted(order, vals, side="left")
-    return np.asarray((len(vals) - left + 0.5) / (len(vals) + 1.0), dtype=float)
+    return np.asarray((len(ref_vals) - left + 0.5) / (len(ref_vals) + 1.0), dtype=float)
 
 
 def _fit_gpd_unit(u: Floats) -> tuple[float, float] | None:
@@ -177,36 +179,58 @@ def _fit_gpd_unit(u: Floats) -> tuple[float, float] | None:
         try:
             shape, _, scale = genpareto.fit(u, floc=0.0)
             clamped = float(np.clip(shape, GPD_SHAPE_MIN, GPD_SHAPE_MAX))
-            if clamped != shape:
-                init_scale = max(float(np.mean(u)), -clamped * 1.05 + 1e-3)
+            if clamped == 0.0 and shape <= 0.0:
+                shape, scale = 0.0, float(np.mean(u))
+            elif clamped != shape:
+                init_scale = max(float(np.mean(u)), 1e-3)
                 shape, _, scale = genpareto.fit(
                     u, fc=clamped, floc=0.0, scale=init_scale
                 )
         except (ValueError, RuntimeError):
             return None
-    bad_support = shape < 0.0 and -scale / shape <= 1.0
-    if not (np.isfinite(shape) and np.isfinite(scale) and scale > 0.0) or bad_support:
+    if not (np.isfinite(shape) and np.isfinite(scale) and scale > 0.0):
         return None
     return float(shape), float(scale)
 
 
-def _gpd_tail_log10p(exceed: Floats, base_p: float) -> Floats | None:
-    if len(exceed) < MIN_TAIL or float(np.ptp(exceed)) <= EPS:
+def _gpd_tail_log10p(
+    fit_exceed: Floats, eval_exceed: Floats, base_p: float
+) -> Floats | None:
+    if len(fit_exceed) < MIN_TAIL or float(np.ptp(fit_exceed)) <= EPS:
         return None
-    max_ex = float(np.max(exceed))
+    max_ex = float(np.max(fit_exceed))
     if not np.isfinite(max_ex) or max_ex <= EPS:
         return None
-    u = exceed / max_ex
-    fitted = _fit_gpd_unit(u)
+    fitted = _fit_gpd_unit(fit_exceed / max_ex)
     if fitted is None:
         return None
     shape, scale = fitted
-    log_sf = np.asarray(genpareto.logsf(u, shape, loc=0.0, scale=scale), dtype=float)
+    log_sf = np.asarray(
+        genpareto.logsf(eval_exceed / max_ex, shape, loc=0.0, scale=scale),
+        dtype=float,
+    )
     return np.asarray(np.log10(base_p) + log_sf / np.log(10.0), dtype=float)
 
 
+def _evt_fit_values(
+    s: Floats,
+    fin: npt.NDArray[np.bool_],
+    fit_mask: npt.NDArray[np.bool_] | None,
+) -> Floats:
+    if fit_mask is None:
+        return s[fin]
+    f_mask = np.asarray(fit_mask, dtype=np.bool_)
+    if len(f_mask) != len(s):
+        msg = f"fit_mask length {len(f_mask)} does not match scores length {len(s)}."
+        raise ValueError(msg)
+    return s[fin & f_mask]
+
+
 def evt_surprise(
-    scores: npt.NDArray[np.floating[Any]], *, tail_frac: float = DEFAULT_TAIL_FRAC
+    scores: npt.NDArray[np.floating[Any]],
+    *,
+    tail_frac: float = DEFAULT_TAIL_FRAC,
+    fit_mask: npt.NDArray[np.bool_] | None = None,
 ) -> Floats:
     """Return Peaks-Over-Threshold GPD surprise `-log10 p(x)` for one anomaly axis."""
     s = np.asarray(scores, dtype=float)
@@ -215,19 +239,25 @@ def evt_surprise(
     if not fin.any():
         return out
     vals = s[fin]
-    if float(np.ptp(vals)) <= EPS:
+    fit_vals = _evt_fit_values(s, fin, fit_mask)
+    if len(fit_vals) == 0 or float(np.ptp(fit_vals)) <= EPS:
         out[fin] = 0.0
         return out
-    surprise = -np.log10(_empirical_sf(vals))
-    frac = float(np.clip(tail_frac, EPS, 1.0 - EPS))
-    threshold = float(np.quantile(vals, 1.0 - frac))
-    above = vals > threshold
-    n_above = int(above.sum())
-    base_p = (n_above + 0.5) / (len(vals) + 1.0)
-    log10p = _gpd_tail_log10p(vals[above] - threshold, base_p) if n_above > 0 else None
-    if log10p is not None:
-        pot = np.where(np.isfinite(log10p), -log10p, MAX_SURPRISE)
-        surprise[above] = np.clip(pot, 0.0, MAX_SURPRISE)
+    surprise = -np.log10(_empirical_sf(vals, fit_vals))
+    threshold = float(
+        np.quantile(fit_vals, 1.0 - float(np.clip(tail_frac, EPS, 1.0 - EPS)))
+    )
+    fit_above, eval_above = fit_vals > threshold, vals > threshold
+    n_above = int(fit_above.sum())
+    if n_above > 0 and bool(eval_above.any()):
+        log10p = _gpd_tail_log10p(
+            fit_vals[fit_above] - threshold,
+            vals[eval_above] - threshold,
+            (n_above + 0.5) / (len(fit_vals) + 1.0),
+        )
+        if log10p is not None:
+            pot = np.where(np.isfinite(log10p), -log10p, MAX_SURPRISE)
+            surprise[eval_above] = np.clip(pot, 0.0, MAX_SURPRISE)
     out[fin] = np.clip(surprise, 0.0, MAX_SURPRISE)
     return out
 
@@ -332,11 +362,20 @@ def _dpp_select(
 def _log1p_norm(sv: Floats) -> Floats:
     lo = float(np.quantile(sv, 0.01))
     sv_c = np.maximum(sv, lo)
-    hi = float(np.max(sv_c))
-    if hi <= lo:
+    # Anchor the scale at q995 + 6 and soft-compress extreme outliers above hi_ref
+    # while keeping strictly monotone ordering at the top of the tail.
+    hi_ref = min(float(np.max(sv_c)), float(np.quantile(sv_c, 0.995)) + 6.0)
+    if hi_ref <= lo:
         return np.zeros(len(sv), dtype=float)
+    span = max(hi_ref - lo, EPS)
+    denom = max(math.log1p(span), EPS)
+    excess = np.maximum(sv_c - hi_ref, 0.0)
     return np.asarray(
-        np.clip(np.log1p(sv_c - lo) / max(math.log1p(hi - lo), EPS), 0.0, 1.0),
+        np.where(
+            sv_c <= hi_ref,
+            np.log1p(sv_c - lo) / denom,
+            1.0 + 0.1 * np.log1p(excess / span),
+        ),
         dtype=float,
     )
 
@@ -416,7 +455,8 @@ def greedy_dpp(
     if take == 0:
         return []
     theta = float(np.clip(quality_weight, DPP_MIN_WEIGHT, DPP_MAX_WEIGHT))
-    q = np.exp(np.minimum(0.5 * (theta / (1.0 - theta)) * _log1p_norm(s[idx]), 50.0))
+    log_q = 0.5 * (theta / (1.0 - theta)) * _log1p_norm(s[idx])
+    q = np.exp(np.minimum(log_q, 300.0))
     g_sub = np.asarray(group_ids, dtype=np.intp)[idx] if group_ids is not None else None
     cap = _adaptive_group_cap(g_sub, take) if g_sub is not None else 0
     pool_limit = max(DPP_POOL_MIN, DPP_POOL_MULT * take)
@@ -559,4 +599,207 @@ def split_budget_queue(  # noqa: PLR0913, PLR0917 three lane score arrays plus e
             dis_s,
         ),
     ])
+    return queue_frame(merged)
+
+
+PHENOMENON_QUEUE_SHARES: tuple[tuple[str, float], ...] = (
+    ("Q6_unimagined_ood", 0.20),
+    ("Q1_lens_arc", 0.15),
+    ("Q2_transient_point", 0.15),
+    ("Q3_lrd_highz", 0.18),
+    ("Q4_miri_obscured", 0.14),
+    ("Q5_compact_wdbd", 0.18),
+)
+
+
+def _shrink_quotas(
+    quotas: dict[str, int], order: list[str], *, total: int, excess: int
+) -> None:
+    q6_min = max(1, round(total * 0.20))
+    while excess > 0:
+        shrunk = False
+        for target in order:
+            min_q = q6_min if target == "Q6_unimagined_ood" else 1
+            if quotas[target] > min_q:
+                quotas[target] -= 1
+                excess -= 1
+                shrunk = True
+                if excess == 0:
+                    break
+        if not shrunk:
+            for target in reversed(order):
+                if quotas[target] > 0:
+                    quotas[target] -= 1
+                    excess -= 1
+                    break
+
+
+def _allocate_subqueue_quotas(
+    channel_scores: Mapping[str, Floats],
+    total: int,
+    shares: tuple[tuple[str, float], ...],
+) -> list[tuple[str, int]]:
+    active = [
+        (name, w)
+        for name, w in shares
+        if name in channel_scores and bool(np.any(np.isfinite(channel_scores[name])))
+    ]
+    if total <= 0 or not active:
+        return []
+    # Lock Q6_unimagined_ood to at least its base share (20%) when active.
+    raw_sum = sum(w for _, w in active)
+    quotas = {name: max(1, round(total * (w / raw_sum))) for name, w in active}
+    diff = total - sum(quotas.values())
+    order = [name for name, _ in active]
+    if diff > 0:
+        for idx in range(diff):
+            quotas[order[idx % len(order)]] += 1
+    elif diff < 0:
+        _shrink_quotas(quotas, order, total=total, excess=-diff)
+    return [(name, quotas[name]) for name, _ in active if quotas[name] > 0]
+
+
+class _DppCtx(NamedTuple):
+    emb: npt.NDArray[np.floating[Any]]
+    quality_weight: float
+    group_ids: npt.NDArray[np.integer[Any]] | None
+
+
+def _pick_unseen_dpp(
+    scores: Floats,
+    taken: set[int],
+    *,
+    k: int,
+    dpp_ctx: _DppCtx,
+) -> list[int]:
+    if k <= 0:
+        return []
+    sc = scores.copy()
+    if taken:
+        sc[list(taken)] = -np.inf
+    picks = greedy_dpp(
+        sc,
+        dpp_ctx.emb,
+        k=k,
+        quality_weight=dpp_ctx.quality_weight,
+        group_ids=dpp_ctx.group_ids,
+    )
+    taken.update(picks)
+    return picks
+
+
+def _q0_audit_picks(
+    *,
+    taken: set[int],
+    a_sc: Floats,
+    flagged: npt.NDArray[np.intp],
+    n_target: int,
+) -> list[tuple[int, str, float]]:
+    n_audit = min(len(flagged), n_target)
+    if n_audit <= 0:
+        return []
+    order = flagged[np.argsort(-a_sc[flagged], kind="stable")]
+    picks = [int(i) for i in order.tolist() if int(i) not in taken][:n_audit]
+    return [(idx, "Q0_quarantined_audit", float(a_sc[idx])) for idx in picks]
+
+
+def _backfill_subqueues(
+    lanes: list[tuple[str, list[int], Floats]],
+    clean_map: Mapping[str, Floats],
+    *,
+    taken: set[int],
+    shortfall: int,
+    dpp_ctx: _DppCtx,
+) -> None:
+    if shortfall <= 0 or not lanes:
+        return
+    for name, picks, _ in lanes:
+        if shortfall <= 0:
+            break
+        extra = _pick_unseen_dpp(clean_map[name], taken, k=shortfall, dpp_ctx=dpp_ctx)
+        if extra:
+            picks.extend(extra)
+            shortfall -= len(extra)
+
+
+def build_phenomenon_subqueues(  # noqa: PLR0913 Explicit channel scores, embeddings, and audit inputs.
+    channel_scores: Mapping[str, npt.NDArray[np.floating[Any]]],
+    emb: npt.NDArray[np.floating[Any]],
+    *,
+    total: int = 300,
+    audit_scores: npt.NDArray[np.floating[Any]] | None = None,
+    quarantine: npt.NDArray[np.bool_] | None = None,
+    audit_frac: float = 0.05,
+    quality_weight: float = DPP_QUALITY,
+    group_ids: npt.NDArray[np.integer[Any]] | None = None,
+) -> pd.DataFrame:
+    """Build Q6-first deduplicated physics phenomenon sub-queues plus Q0 audit.
+
+    `Q6_unimagined_ood` is selected first so known-class sub-queues (`Q1`-`Q5`)
+    cannot displace unimagined anomalies. Inactive channels (such as `Q4` on
+    zero-MIRI surveys) automatically redistribute their quota across live queues.
+
+    Returns:
+        DataFrame with columns `index`, `lane`, `score`, and `rank`.
+
+    Raises:
+        ValueError: If `audit_frac` is outside `[0, 1]` or mask lengths mismatch.
+    """
+    if not (math.isfinite(audit_frac) and 0.0 <= audit_frac <= 1.0):
+        msg = f"audit_frac must be finite in [0, 1], got {audit_frac!r}."
+        raise ValueError(msg)
+    n_rows = len(emb)
+    if quarantine is not None and len(quarantine) != n_rows:
+        msg = f"quarantine length {len(quarantine)} does not match emb length {n_rows}."
+        raise ValueError(msg)
+    if audit_scores is not None and len(audit_scores) != n_rows:
+        msg = (
+            f"audit_scores length {len(audit_scores)} does not match "
+            f"emb length {n_rows}."
+        )
+        raise ValueError(msg)
+    clean_map = {
+        name: np.asarray(vals, dtype=np.float64)
+        for name, vals in channel_scores.items()
+    }
+    a_sc: Floats | None = None
+    flagged = np.zeros(0, dtype=np.intp)
+    n_audit_target = 0
+    if (
+        quarantine is not None
+        and audit_scores is not None
+        and audit_frac > 0.0
+        and total > 0
+    ):
+        a_sc = np.asarray(audit_scores, dtype=np.float64)
+        flagged = np.flatnonzero(
+            np.asarray(quarantine, dtype=np.bool_) & np.isfinite(a_sc)
+        )
+        n_audit_target = min(len(flagged), total, max(1, round(total * audit_frac)))
+    clean_budget = max(0, total - n_audit_target)
+    taken: set[int] = set()
+    dpp_ctx = _DppCtx(emb=emb, quality_weight=quality_weight, group_ids=group_ids)
+    lanes: list[tuple[str, list[int], Floats]] = []
+    for name, quota in _allocate_subqueue_quotas(
+        clean_map, clean_budget, PHENOMENON_QUEUE_SHARES
+    ):
+        picks = _pick_unseen_dpp(clean_map[name], taken, k=quota, dpp_ctx=dpp_ctx)
+        lanes.append((name, picks, clean_map[name]))
+    _backfill_subqueues(
+        lanes,
+        clean_map,
+        taken=taken,
+        shortfall=clean_budget - len(taken),
+        dpp_ctx=dpp_ctx,
+    )
+    merged = _interleave_lanes(lanes)
+    if a_sc is not None and n_audit_target > 0:
+        merged.extend(
+            _q0_audit_picks(
+                taken=taken,
+                a_sc=a_sc,
+                flagged=flagged,
+                n_target=min(n_audit_target, max(0, total - len(merged))),
+            )
+        )
     return queue_frame(merged)

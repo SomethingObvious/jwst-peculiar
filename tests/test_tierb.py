@@ -1,4 +1,5 @@
 """This verification suite covers the Tier B modules and core hardening fixes."""
+# pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ import numpy.typing as npt
 import pandas as pd
 from PIL import Image
 import pytest
+import requests
 from safetensors.torch import save_file
 from scipy.ndimage import gaussian_filter
 import torch
@@ -41,8 +43,9 @@ from jwst_peculiar import axes as axes_mod
 from jwst_peculiar import compact as compact_mod
 from jwst_peculiar import cut as cut_mod
 from jwst_peculiar import discover as discover_mod
+from jwst_peculiar import triage as triage_mod
 from jwst_peculiar import view as view_mod
-from jwst_peculiar.config import REDO_MARKER, Config, read_config
+from jwst_peculiar.config import REDO_MARKER, Config, read_config, to_mjy_sr
 from jwst_peculiar.native_fits import (
     pseudo_huber_wht_loss,
     riemann_asinh_weight,
@@ -52,19 +55,24 @@ from jwst_peculiar.rank import fit as fit_label_model
 from jwst_peculiar.tierb import autopilot as autopilot_mod
 from jwst_peculiar.tierb import cloud as cloud_mod
 from jwst_peculiar.tierb import deploy_laptop as deploy_mod
+from jwst_peculiar.tierb import discovery_triage as tri_mod
 from jwst_peculiar.tierb import eval_ceiling as ceil_mod
 from jwst_peculiar.tierb import harmonize as harmonize_mod
 from jwst_peculiar.tierb import harvest as harvest_mod
+from jwst_peculiar.tierb import hst_sidecar as hst_mod
 from jwst_peculiar.tierb import laptop_worker as lw_mod
 from jwst_peculiar.tierb import manifold as manifold_mod
+from jwst_peculiar.tierb import paired_head as ph_mod
 from jwst_peculiar.tierb import residuals as residuals_mod
 from jwst_peculiar.tierb import spectral as spectral_mod
 from jwst_peculiar.tierb import stage_e2, stage_e34, view_run
+from jwst_peculiar.tierb import v7_eval_gate as vg_mod
 from jwst_peculiar.tierb.autopilot import AutopilotConfig, run_autopilot
 from jwst_peculiar.tierb.backbone import (
     BACKBONE_PRESETS,
     NUM_BAND_TOKENS,
     NUM_SPATIAL_STREAM,
+    BackboneConfig,
     FP32MasterEMA,
     JWSTFoundationBackbone,
     PackedBandInputs,
@@ -106,6 +114,7 @@ from jwst_peculiar.tierb.harmonize import (
     identity_autocorr,
     pack_sanitized_pair,
     resample_affine_area,
+    total_pixel_variance,
     unpack_sanitized_pair,
 )
 from jwst_peculiar.tierb.harvest import (
@@ -133,6 +142,7 @@ from jwst_peculiar.tierb.residuals import (
     azimuthal_host_subtract,
     direct_heteroscedastic_nll,
     make_guarded_checkerboard_masks,
+    psf_support_mask,
     whitened_localization_maps,
 )
 from jwst_peculiar.tierb.spectral import (
@@ -143,7 +153,13 @@ from jwst_peculiar.tierb.spectral import (
     ipsw_siglip_loss,
     nonparametric_nirspec_retrieval,
 )
-from jwst_peculiar.triage import evt_surprise, greedy_dpp, split_budget_queue
+from jwst_peculiar.triage import (
+    PHENOMENON_QUEUE_SHARES,
+    build_phenomenon_subqueues,
+    evt_surprise,
+    greedy_dpp,
+    split_budget_queue,
+)
 from jwst_peculiar.verdicts import save_verdict
 from jwst_peculiar.view import ObjectBundle
 
@@ -647,7 +663,8 @@ def test_engine2_retrieval_and_sed_nan_resilience() -> None:
         f_nan, np.ones((2, 8)), lam_um=lam_np, dlam_um=dlam_np
     )
     assert {"lrd", "brown_dwarf", "lrd_vs_bd", "dropout_z10", "pop3_heii"} <= set(bf)
-    assert all(np.isfinite(v).all() for v in bf.values())
+    assert np.isnan(bf["white_dwarf"]).all()
+    assert all(np.isfinite(v).all() for k, v in bf.items() if k != "white_dwarf")
 
 
 def test_engine3_residuals_vib_and_nll() -> None:
@@ -956,9 +973,11 @@ def test_laptop_worker_guards(tmp_path: Path) -> None:
         metadata={"flux_unit": "nJy", "c1_gate": "fail"},
     )
     validate = vars(lw_mod)["_validate_spec"]
+    (tmp_path / "r.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "b.json").write_text("{}", encoding="utf-8")
     base = {
-        "ref": "r.json",
-        "blind": "b.json",
+        "ref": str(tmp_path / "r.json"),
+        "blind": str(tmp_path / "b.json"),
         "backbones": [str(b0), str(b1)],
         "unets": [str(u0)],
     }
@@ -1002,9 +1021,10 @@ def test_laptop_worker_output_writer_excludes_single_seed_artefacts(
     )
     # Leftover partial temp files must be ignored by the 5-digit shard glob.
     (out / "00001.part-999.npz").write_bytes(b"corrupt")
-    ids, arr = vars(lw_mod)["_load_unet_shards"](out, 3)
+    ids, e3c, mi = vars(lw_mod)["_load_unet_named_shards"](out, 3)
     assert ids == ["f_0", "f_1", "f_2"]
-    assert arr.shape == (3, 5)
+    assert e3c.shape == (3, 4)
+    assert mi.shape == (3,)
     # Single-seed quarantine on row 1 must keep it out of the disagree lane.
     arch = replace(
         _blind_archive(3),
@@ -1074,9 +1094,12 @@ def test_wave_m43_multi_seed_and_c1_gate(tmp_path: Path) -> None:
     )
     save_file({"w": torch.zeros(1)}, str(u_nogate), metadata={"flux_unit": "nJy"})
     validate = vars(lw_mod)["_validate_spec"]
+    r_man, b_man = tmp_path / "r3.json", tmp_path / "b3.json"
+    r_man.write_text("{}", encoding="utf-8")
+    b_man.write_text("{}", encoding="utf-8")
     spec3 = {
-        "ref": "r.json",
-        "blind": "b.json",
+        "ref": str(r_man),
+        "blind": str(b_man),
         "backbones": [str(p) for p in bbs],
         "unets": [str(u0)],
         "unet_preset": "het_75m",
@@ -1195,13 +1218,14 @@ def test_wide_twins_are_hidden_with_their_lw_arm() -> None:
         band_slot=torch.arange(4),
         batch_size=2,
     )
-    n_arm = cloud_mod.SW_NUM_TOKENS
+    cfg = BackboneConfig()
+    n_arm = cfg.n_core_tokens
     sp_mask = torch.zeros((2, 3 * n_arm), dtype=torch.bool)
     sp_mask[0, n_arm : 2 * n_arm] = True
     drop = vars(cloud_mod)["_drop_leaking_twins"]
     # Only the F444W twin of the object with a hidden LW arm goes. MIRI stays.
-    assert drop(packed, sp_mask).band_slot.tolist() == [0, 2, 3]
-    kept = drop(packed, torch.zeros_like(sp_mask))
+    assert drop(packed, sp_mask, cfg=cfg).band_slot.tolist() == [0, 2, 3]
+    kept = drop(packed, torch.zeros_like(sp_mask), cfg=cfg)
     assert kept.band_slot.tolist() == [0, 1, 2, 3]
 
 
@@ -1325,12 +1349,22 @@ def test_unet_rows_matches_single_sample_on_ragged_batch() -> None:
     batch = [_sample(2, 6.0), _sample(0, 9.0), _sample(1, 3.0)]
     rk = np.zeros((9, 9), dtype=np.float64)
     rk[4, 4] = 1.0
-    unet_rows = vars(lw_mod)["_unet_rows"]
-    got = unet_rows([net], masks, batch, kernels=[rk, rk, rk], dev=torch.device("cpu"))
-    single = [
-        unet_rows([net], masks, [s], kernels=[rk], dev=torch.device("cpu"))[0]
-        for s in batch
-    ]
+
+    def _run_unet_batch(
+        items: list[dict[str, torch.Tensor]], kernels: list[np.ndarray]
+    ) -> list[list[float]]:
+        parts = vars(lw_mod)["_unet_chunk_gpu"](
+            [net], masks, items, dev=torch.device("cpu"), e3c_v7=False
+        )
+        if parts is None:
+            return [[0.0] * 5 for _ in items]
+        e3c, mi = vars(lw_mod)["_score_e3c_cpu_batch"](
+            items, kernels, parts, e3c_v7=False
+        )
+        return [[*row, u] for row, u in zip(e3c, mi, strict=True)]
+
+    got = _run_unet_batch(batch, [rk, rk, rk])
+    single = [_run_unet_batch([s], [rk])[0] for s in batch]
     assert np.allclose(got, single, atol=1e-5)
     assert got[1] == [0.0, 0.0, 0.0, 0.0, 0.0]
 
@@ -1526,6 +1560,7 @@ def test_stage_e34_cpu(tmp_path: Path) -> None:
 
 def test_dense_patch_health_reads_cls_after_band_tokens() -> None:
     health = vars(cloud_mod)["_dense_patch_health"]
+    cfg = BackboneConfig()
     n_spatial = 3 * NUM_SPATIAL_STREAM
     cls_idx = n_spatial + NUM_BAND_TOKENS
     gen = torch.Generator().manual_seed(0)
@@ -1533,20 +1568,20 @@ def test_dense_patch_health_reads_cls_after_band_tokens() -> None:
     pad_valid = torch.ones(tok.shape[:2], dtype=torch.bool)
     collapsed = tok.clone()
     collapsed[:, :n_spatial] = tok[:, :n_spatial, :1] * tok[0, 0]
-    assert health(tok, pad_valid)["r_eff"] > 25.0
-    assert health(collapsed, pad_valid)["r_eff"] < 1.01
+    assert health(tok, pad_valid, cfg=cfg)["r_eff"] > 25.0
+    assert health(collapsed, pad_valid, cfg=cfg)["r_eff"] < 1.01
 
     axis = torch.nn.functional.normalize(tok[0, 0], dim=0)
     aligned = axis + 0.01 * tok
     aligned[:, 0] = -50.0 * axis
     aligned[:, cls_idx] = axis
-    base = health(aligned, pad_valid)
+    base = health(aligned, pad_valid, cfg=cfg)
     # The outlier is 1 of 192 patches, so it can move the mean cosine by 2 / 192.
     assert base["p2c"] > 0.98
     aligned[:, n_spatial:cls_idx] = -axis
-    assert health(aligned, pad_valid) == base
+    assert health(aligned, pad_valid, cfg=cfg) == base
     aligned[:, cls_idx] = -axis
-    assert health(aligned, pad_valid)["p2c"] == pytest.approx(-base["p2c"])
+    assert health(aligned, pad_valid, cfg=cfg)["p2c"] == pytest.approx(-base["p2c"])
 
 
 def test_syncer_honors_inherited_session_start_env(
@@ -1982,11 +2017,19 @@ def test_shards_load_in_njy_and_reject_mjy_models() -> None:
 
 def test_unusable_bunit_is_stored_in_mjy_sr(tmp_path: Path) -> None:
     sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
-    load = vars(harvest_mod)["_load_fits_pair"]
+    load = harvest_mod.load_fits_pair
     fits.setval(sci, "BUNIT", value="10*nJy")
     want = load(sci, wht).flux
+    # Non-empty unrecognised BUNIT fails closed instead of assuming 10 nJy/px.
     fits.setval(sci, "BUNIT", value="electron/s")
-    assert np.allclose(load(sci, wht).flux, want, rtol=1e-4)
+    with pytest.raises(ValueError, match="unrecognised BUNIT"):
+        load(sci, wht)
+    # Missing BUNIT keeps the DJA 10 nJy/px fallback with a warning.
+    with fits.open(sci, mode="update") as hdul:
+        h_any: Any = hdul
+        h_any[0].header.pop("BUNIT", None)
+    with pytest.warns(UserWarning, match="unusable BUNIT"):
+        assert np.allclose(load(sci, wht).flux, want, rtol=1e-4)
 
 
 def test_point_source_score_ignores_distant_neighbours() -> None:
@@ -2116,7 +2159,7 @@ def test_miri_colour_needs_both_detections() -> None:
     phot[:, -2:, 0] = [[1.0, math.e], [1.0, 0.1], [1.0, np.nan]]
     phot[:, -2:, 1] = 0.1
     arch = replace(_blind_archive(3, seed=0), band_phot=phot)
-    colour = vars(stage_e34)["_miri_colour"](arch)
+    colour = vars(stage_e34)["_miri_pair_colour"](arch, -2, -1)
     assert colour[0] == pytest.approx(1.0, abs=1e-6)
     assert np.isnan(colour[1:]).all()
 
@@ -2352,8 +2395,9 @@ def test_program_mask_shares_survey_prefix() -> None:
         z_cls=rng.normal(0.0, 1.0, (4, 8)).astype(np.float32),
         u_obs=np.zeros((4, NUISANCE_DIM), dtype=np.float64),
     )
-    steer = SimpleNamespace(z_ref=z_ref, z_blind=bl.z_cls)
-    scores, n_nan = vars(stage_e34)["_cohort_ood"](ref, bl, steer)
+    scores, _, n_nan = vars(stage_e34)["_cohort_ood"](
+        ref, bl, z_ref=z_ref, z_blind=bl.z_cls
+    )
     assert n_nan == 0
     assert np.isfinite(scores).all()
 
@@ -2769,7 +2813,7 @@ def test_hub_token_not_redirected_and_scheme_checked(
     """Bearer tokens must be unredirected and unsupported URL schemes rejected."""
     seen: list[urllib.request.Request] = []
 
-    def _record(req: urllib.request.Request, *_a: object) -> None:
+    def _record(req: urllib.request.Request, *_a: object, **_kw: object) -> None:
         seen.append(req)
 
     monkeypatch.setenv("HF_TOKEN", "secret")
@@ -3185,8 +3229,13 @@ def test_train_steps_wall_stop_flushes_and_identity_rejects_mismatch(
     # When both Drive and HF are set, a Drive failure must not kill a working HF backup.
     commits: list[list[str]] = []
     os_err = _raiser(OSError("io_err"))
+    resp_404 = requests.Response()
+    resp_404.status_code = 404
+    not_found = _raiser(
+        RemoteEntryNotFoundError("absent", response=cast("Any", resp_404))
+    )
     monkeypatch.setattr(cloud_mod, "_atomic_copy", os_err)
-    _patch_hf_api(monkeypatch, download=os_err, commits=commits)
+    _patch_hf_api(monkeypatch, download=not_found, commits=commits)
     sync_fn = vars(cloud_mod)["_make_remote_sync_fn"](tmp_path / "drv", "dummy/repo")
     assert sync_fn is not None
     sync_fn(tmp_path / "run" / "ckpts" / "ckpt_latest.pt")
@@ -3502,7 +3551,7 @@ def test_wave_m15_minerva_local_harvest_and_bunit(tmp_path: Path) -> None:
         h_any: Any = hdul
         h_any[0].header.pop("BUNIT", None)
     with pytest.warns(UserWarning, match="unusable BUNIT"):
-        vars(harvest_mod)["_load_fits_pair"](nob_s, nob_w)
+        harvest_mod.load_fits_pair(nob_s, nob_w)
 
 
 def test_wave_m15_upfront_backbone_guard_and_fp32_head(tmp_path: Path) -> None:
@@ -3585,7 +3634,7 @@ def test_wave_m15_dpp_and_strict_blind(tmp_path: Path) -> None:
             0,
         )
     )
-    assert prov["ref_disjoint_status"] == "ref_disjoint"
+    assert prov["ref_blind_sky_status"] == "disjoint"
     assert prov["strict_blind"] is True
     assert prov["backbone_train_manifest_sha256s"] == ["deadbeef", "deadbeef"]
 
@@ -3990,7 +4039,7 @@ def test_wave_m21_per_prog_cohort_search() -> None:
         geom = (uq_s[qi], xyz_q[qi], int(q_f[qi]), q_p[qi])
         got_pool = vars(DeconfoundedReferenceIndex)["_merge_prog_pool"](
             idx, qi, batches, geom, cohort=40
-        )
+        )[0]
         assert sorted(got_pool.tolist()) == sorted(
             _brute_cohort_pool(idx, geom, cohort=40, cap=20)
         )
@@ -4230,8 +4279,8 @@ def test_wave_m23_empty_core_miri_and_strata() -> None:
     phot[:, -2:, 0] = [[0.0, 2.0], [1.0, 0.1]]
     phot[:, -2:, 1] = 0.1
     arch = replace(_blind_archive(2, seed=0), band_phot=phot)
-    assert np.isnan(vars(stage_e34)["_miri_colour"](arch)).all()
-    lim = vars(stage_e34)["_miri_colour"](arch, allow_f444w_limit=True)
+    assert np.isnan(vars(stage_e34)["_miri_pair_colour"](arch, -2, -1)).all()
+    lim = vars(stage_e34)["_miri_pair_colour"](arch, -2, -1, allow_f444w_limit=True)
     assert lim[0] == pytest.approx(math.log(2.0 / 0.3), rel=1e-4)
     assert np.isnan(lim[1])
     # 4-bit coverage strata distinguish medium-band and MIRI coverage.
@@ -4567,7 +4616,7 @@ def test_wave_m32_harvest_and_fwhm() -> None:
     assert set(parsed["f1"].bands) == {"f162m", "f444w"}
     assert "f444w-clear" in parsed["f1"].bands["f444w"].sci_url
 
-    assert stage_e34.CACHE_VERSION == 19
+    assert stage_e34.CACHE_VERSION == 20
     m_f115w = band_optical_meta("f115w", pix_arcsec=0.03, sigma_med=0.5, is_wide=False)
     sample_eff = {
         "m_opt": torch.tensor([m_f115w], dtype=torch.float32),
@@ -5048,3 +5097,1142 @@ def test_wave_m40_burst_quarantine() -> None:
     q_art = burst_fn(arch, fids=fids, combined=comb, rho_art=rho, quarantine=q0)
     assert int(np.sum(q_art[:15])) == 15
     assert not np.any(q_art[15:])
+
+
+def test_v7_bunit_electrons_and_fresh_lockouts(tmp_path: Path) -> None:
+    """Verify ELECTRONS/S conversion, fresh lockouts, and stripe quality gating."""
+    sci, wht = _write_synth_fits_pair(tmp_path, "f115w", ra0=60.0, dec0=10.0)
+    with fits.open(sci, mode="update") as hdul:
+        h_any: Any = hdul
+        h = h_any[0].header
+        h["BUNIT"] = "ELECTRONS/S"
+        # COSMOS-Web ACS F814W photflam/photplam give 151.492 nJy per (e-/s).
+        h["PHOTFLAM"] = 7.02741e-20
+        h["PHOTPLAM"] = 8039.1
+    scale = to_mjy_sr(fits.getheader(sci))
+    assert scale is not None
+    assert scale * 23504.4305391 * (0.03**2) == pytest.approx(151.492, rel=1e-4)
+
+    guard = vars(harvest_mod)["_BLIND_GUARD"]
+    locked = guard.is_blind_locked(
+        np.array([34.35, 215.949, 3.59, 60.0]),
+        np.array([-5.18, 24.078, -30.20, 10.0]),
+    )
+    assert locked.tolist() == [True, True, True, False]
+
+    mos_ok = harvest_mod.load_fits_pair(sci, wht)
+    assert harvest_mod.check_mosaic_band_quality(mos_ok)[0] is True
+    stripe = (np.arange(mos_ok.flux.shape[0]) % 2 * 2 - 1)[:, None].astype(np.float32)
+    striped = replace(
+        mos_ok,
+        flux=(
+            mos_ok.flux + stripe * 5.0 / np.sqrt(np.maximum(mos_ok.wht, 1e-12))
+        ).astype(np.float32),
+    )
+    ok_bad, metrics = harvest_mod.check_mosaic_band_quality(striped)
+    assert ok_bad is False
+    assert metrics["stripe_z"] > 6.0
+
+
+def test_stripe_gate_ignores_smooth_icl_gradient(tmp_path: Path) -> None:
+    """Verify smooth cluster ICL gradients pass while multi-row 1/f stripes fail."""
+    sci, wht = _write_synth_fits_pair(tmp_path, "f277w", ra0=60.0, dec0=10.0)
+    mos = harvest_mod.load_fits_pair(sci, wht)
+    inv_sig = 1.0 / np.sqrt(np.maximum(mos.wht, 1e-12))
+    y_grad = np.linspace(-1.0, 1.0, mos.flux.shape[0], dtype=np.float32)[:, None]
+    icl = replace(
+        mos,
+        flux=(mos.flux + 2.0 * np.exp(-2.0 * y_grad**2) * inv_sig).astype(np.float32),
+    )
+    ok_icl, m_icl = harvest_mod.check_mosaic_band_quality(icl)
+    assert ok_icl is True, m_icl
+    stripe8 = ((np.arange(mos.flux.shape[0]) // 8) % 2 * 2 - 1)[:, None].astype(
+        np.float32
+    )
+    striped8 = replace(
+        mos, flux=(mos.flux + stripe8 * 3.0 * inv_sig).astype(np.float32)
+    )
+    ok_bad, m_bad = harvest_mod.check_mosaic_band_quality(striped8)
+    assert ok_bad is False
+    assert m_bad["stripe_z"] > 6.0
+
+
+def test_read_first_image_skips_trailing_hdrtab(tmp_path: Path) -> None:
+    """Ensure PrimaryHDU 2D images are read even when HDU[1] is a BinTableHDU."""
+    sci, wht = _write_synth_fits_pair(tmp_path, "f814w", ra0=150.1, dec0=2.2)
+    tab = fits.BinTableHDU.from_columns([
+        fits.Column(name="ROOTNAME", format="9A", array=np.array(["j8pu01010"]))
+    ])
+    tab.name = "HDRTAB"
+    with fits.open(sci, mode="update") as hdul:
+        hdul.append(tab)
+    mos = harvest_mod.load_fits_pair(sci, wht)
+    assert mos.flux.ndim == 2
+    assert mos.flux.dtype == np.float32
+
+
+def test_v7_canucs_sky_wht_discovery_and_prefetch(tmp_path: Path) -> None:
+    """Verify CANUCS sky-wht repair, derivative filtering, _i2d, and prefetch."""
+    rng = np.random.default_rng(7)
+    flux = rng.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+    rms = np.ones((128, 128), dtype=np.float32)
+    flux[60:68, 60:68] = 40.0
+    rms[60:68, 60:68] = 4.0
+    w_sky = harvest_mod.reconstruct_sky_wht(flux, rms, is_rms=True)
+    assert float(np.median(w_sky[60:68, 60:68])) == pytest.approx(1.0, rel=1e-3)
+
+    cdir = tmp_path / "canucs"
+    cdir.mkdir()
+    for name in (
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_v1_sci.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_v1_rms.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_bgsub_sci.fits",
+        "hlsp_canucs_jwst_nircam_macs1423-clu_f090w_bgsub_rms.fits",
+        "hlsp_canucs_jwst_niriss_macs1423-clu_f090w_v1_sci.fits",
+        "hlsp_canucs_jwst_niriss_macs1423-clu_f090w_v1_rms.fits",
+        "mosaic_nircam_f444w_COSMOS-Web_30mas_A10_i2d.fits",
+    ):
+        (cdir / name).write_bytes(b"")
+    pairs = harvest_mod.discover_local_band_pairs(cdir)
+    assert set(pairs) == {"f090w", "f444w"}
+    assert pairs["f090w"][1].name.endswith("_rms.fits")
+    assert pairs["f444w"][0] == pairs["f444w"][1]
+
+    urls = _write_tar_shards(
+        [(f"p{i:02d}", _packed_sample(i, size=8)) for i in range(16)],
+        out_dir=tmp_path / "pf",
+        prefix="pf",
+        samples_per_shard=8,
+    )
+    man_p = write_shard_manifest(tmp_path / "pf", {"train": urls, "val": []})
+    it = iter_packed_shard_batches(
+        man_p,
+        fifo_dir=tmp_path / "pf_fifo",
+        batch_size=4,
+        shuffle=False,
+        num_workers=2,
+        pin_memory=False,
+    )
+    got = list(itertools.islice(it, 4))
+    close_fn = getattr(it, "close", None)
+    if callable(close_fn):
+        close_fn()
+    assert len(got) == 4
+    assert all(b.batch_size == 4 for b in got)
+
+
+def test_v7_engine3_variance_offset_and_cbpa() -> None:
+    """Verify v7 variance parity, 4-px grid offset, and CBPA stream guard."""
+    assert residuals_mod.E3C_NUM_COLS == 5
+    sc, _ = make_guarded_checkerboard_masks(64, 64, offset_y=4, offset_x=4)
+    assert int(np.max(sc[:, 28:36, 28:36].sum(axis=(1, 2)))) == 64
+
+    f, w = torch.tensor([100.0]), torch.tensor([4.0])
+    va = residuals_mod.asinh_aleatoric_variance(f, w)
+    want_va = total_pixel_variance(f.numpy(), w.numpy()) / (100.0 + 100.0**2)
+    assert np.allclose(va.numpy(), want_va, rtol=1e-5)
+
+    cfg_cb = residuals_mod.ResidualUNetConfig(
+        base_ch=8,
+        in_ch=5,
+        meta_dim=8,
+        ch_mults=(1, 2, 4, 8),
+        blocks_per_stage=1,
+        mode="xband_cbpa",
+        cbpa_scales=(16, 8),
+        fused_rmsnorm=True,
+    )
+    net = HeteroscedasticResidualUNet(cfg_cb)
+    x5, m8 = torch.zeros((2, 5, 64, 64)), torch.zeros((2, 8))
+    mu, lv = net(x5, m8, batch_idx=torch.tensor([0, 0]), stream_id=torch.tensor([0, 1]))
+    assert mu.shape == (2, 64, 64)
+    assert lv.dtype == torch.float32
+    with pytest.raises(ValueError, match="stream_id < 2"):
+        net(x5, m8, batch_idx=torch.tensor([0, 0]), stream_id=torch.tensor([0, 2]))
+
+
+def test_v7_engine3_cr_proof_5d_e3c() -> None:
+    """Verify 5-D E3C rejects 1-pixel CRs while detecting genuine PSF SNe."""
+    gy, gx = np.mgrid[:64, :64] - 31.5
+    rad = np.hypot(gx, gy)
+    psf = np.exp(-0.5 * ((gx - 4.0) ** 2 + (gy - 4.0) ** 2) / 0.85**2)
+    ctx = residuals_mod.LocalizationContext(
+        identity_autocorr(),
+        np.full(4, 2.0),
+        lam_um=np.array([1.15, 1.5, 2.77, 4.44]),
+        curved_arcs=True,
+    )
+    base = np.random.default_rng(0).normal(0.0, 1.0, (4, 64, 64)).astype(np.float32)
+    cr = base.copy()
+    cr[0, 33, 33] += 50.0
+    sn = base.copy()
+    sn[0] += (10.0 * psf).astype(np.float32)
+    sn[1] += (10.0 * psf).astype(np.float32)
+    cr_sc = residuals_mod.summarize_e3c_v7(
+        whitened_localization_maps(cr, np.zeros_like(cr), np.ones_like(cr), ctx=ctx),
+        near_mask=rad <= 14.0,
+        chrom_inner_mask=rad >= 2.5,
+    )
+    sn_sc = residuals_mod.summarize_e3c_v7(
+        whitened_localization_maps(sn, np.zeros_like(sn), np.ones_like(sn), ctx=ctx),
+        near_mask=rad <= 14.0,
+        chrom_inner_mask=rad >= 2.5,
+    )
+    assert cr_sc.shape == (5,)
+    assert float(np.max(cr_sc)) < 3.5
+    assert sn_sc[0] > 7.0
+    assert sn_sc[1] > 10.0
+
+
+def test_v7_engine1_p8_p4_two_moment_and_vjepa_dense(tmp_path: Path) -> None:
+    """Verify v7 T%16 presets, 2-moment stem, dense arm, betas, and head strip."""
+    assert BACKBONE_PRESETS["vit_l_p8_36"].seq_len == 240
+    assert BACKBONE_PRESETS["vit_l_p4_36"].seq_len == 624
+    dev = torch.device("cpu")
+    packed = vars(cloud_mod)["_make_dummy_packed"](dev, batch_size=2)
+    for preset in ("tiny_v7_p8", "tiny_v7_p4"):
+        st = JWSTFoundationBackbone(BACKBONE_PRESETS[preset])
+        te = JWSTFoundationBackbone(BACKBONE_PRESETS[preset])
+        loss, stats = vars(cloud_mod)["_forward_engine1_loss"](
+            st,
+            te,
+            packed,
+            device=dev,
+            record_health=True,
+            vjepa_dense_weight=0.25,
+        )
+        assert torch.isfinite(loss)
+        assert {"jepa", "jepa_band", "sigreg", "wht_ph", "vjepa_dense"} <= set(stats)
+        loss.backward()
+    m_p8 = JWSTFoundationBackbone(BACKBONE_PRESETS["tiny_v7_p8"])
+    opt = vars(cloud_mod)["_build_optimizer"](m_p8, lr=3e-4, device=dev)
+    assert opt.param_groups[0]["betas"] == (0.9, 0.95)
+    out_p = export_inference_safetensors(
+        m_p8, tmp_path / "v7_p8.safetensors", preset="tiny_v7_p8"
+    )
+    assert read_safetensors_metadata(out_p)["stem_version"] == "v7"
+    load_backbone_checkpoint(m_p8, out_p, preset="tiny_v7_p8")
+
+
+def test_v7_lrd_grid_and_hst_white_dwarf_sidecar(tmp_path: Path) -> None:
+    """Verify spectral LRD z=6 grid fix, WD optical gate, and HST sidecar alignment."""
+    lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44], dtype=np.float64)
+    dlam = np.array([0.20, 0.22, 0.31, 0.45, 0.67, 0.78, 1.02], dtype=np.float64)
+    lrd = np.where(
+        lam / 7.0 < 0.3645, (lam / 7.0 / 0.3645) ** (-0.3), (lam / 7.0 / 0.3645) ** 2.2
+    )
+    bf_jw = spectral_mod.analytical_sed_bayes_factors(
+        (20.0 * lrd / float(np.max(lrd)))[None, :],
+        np.full((1, len(lam)), 0.25, dtype=np.float64),
+        lam_um=lam,
+        dlam_um=dlam,
+    )
+    assert float(bf_jw["lrd"][0]) > 25.0
+    assert np.isnan(bf_jw["white_dwarf"][0])
+
+    wd_sed = 20.0 * vars(spectral_mod)["_white_dwarf_template"](
+        np.concatenate([hst_mod.HST_LAM_UM, lam]), 4000.0
+    )
+    side_p = _write_test_hst_npz(
+        tmp_path / "hst.npz", sid="s0", flux3=wd_sed[:3], err_val=0.25
+    )
+    loaded = hst_mod.load_hst_sidecar(side_p, ["s0", "s1"])
+    assert loaded[2].tolist() == [True, False]
+    merged = hst_mod.merge_hst_with_jwst_sed(
+        wd_sed[3:][None, :],
+        np.full((1, len(lam)), 0.25, dtype=np.float64),
+        jwst_lam=lam,
+        jwst_dlam=dlam,
+        hst_flux=loaded[0][:1],
+        hst_err=loaded[1][:1],
+    )
+    assert (
+        float(
+            spectral_mod.analytical_sed_bayes_factors(
+                merged[0], merged[1], lam_um=merged[2], dlam_um=merged[3]
+            )["white_dwarf"][0]
+        )
+        > 5.0
+    )
+
+
+def test_v7_paired_injection_head_roundtrip(tmp_path: Path) -> None:
+    """Verify PairedInjectionHead forward, ranking loss, and safetensors round-trip."""
+    head = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=32, hidden_dim=16, num_heads=2)
+    )
+    tok = torch.randn(4, 10, 32)
+    val = torch.ones(4, 10, dtype=torch.bool)
+    loss = ph_mod.paired_ranking_loss(
+        head(tok + 1.0, val), head(tok, val), head(tok - 0.5, val)
+    )
+    assert torch.isfinite(loss)
+    grads = torch.autograd.grad(loss, list(head.parameters()))
+    assert all(torch.isfinite(g).all() for g in grads)
+    head.eval()
+    hp = ph_mod.save_paired_head(
+        head,
+        tmp_path / "paired.safetensors",
+        backbone_sha256="abc123",
+        preset="tiny_v7_p8",
+    )
+    reloaded = ph_mod.load_paired_head(hp, expected_backbone_sha256="abc123")
+    assert torch.allclose(reloaded(tok, val), head(tok, val), atol=1e-6)
+    head4 = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=16, hidden_dim=8, num_heads=2, num_outputs=4)
+    )
+    hp4 = ph_mod.save_paired_head(
+        head4, tmp_path / "h4.safetensors", backbone_sha256="sha1", preset="p"
+    )
+    assert ph_mod.load_paired_head(hp4, expected_backbone_sha256="sha1")(
+        torch.randn(3, 5, 16)
+    ).shape == (3, 4)
+
+
+def test_v7_manifold_ridge_oas_and_lso_veto() -> None:
+    """Verify centred Ridge, OAS Mahalanobis, and leave-survey-out veto exclusion."""
+    rng = np.random.default_rng(7)
+    u_ref = rng.normal(size=(64, manifold_mod.NUISANCE_DIM))
+    u_bl = rng.normal(size=(20, manifold_mod.NUISANCE_DIM))
+    z_ref = rng.normal(size=(64, 12)).astype(np.float32)
+    z_bl = rng.normal(size=(20, 12)).astype(np.float32)
+    z_bl[0] += 8.0
+    ridge = manifold_mod.NuisanceRidgeResidualizer().fit(z_ref, u_ref)
+    sc = (
+        manifold_mod
+        .OASMahalanobisModel(unit_norm=True)
+        .fit(ridge.transform(z_ref, u_ref))
+        .score(ridge.transform(z_bl, u_bl))
+    )
+    assert float(sc[0]) > float(np.median(sc[1:]))
+
+    x_phys = rng.normal(size=(50, 4))
+    y_art = np.arange(50) % 2 == 0
+    x_phys[y_art, 0] += 3.0
+    veto, excl = manifold_mod.PhysicalArtifactVeto().fit_leave_survey_out(
+        x_phys,
+        y_art,
+        label_sky=(np.linspace(10.0, 15.0, 50), np.zeros(50)),
+        survey_sky=(np.array([10.0]), np.array([0.0])),
+        radius_arcsec=60.0,
+        pi_tail=0.1,
+    )
+    assert excl >= 1
+    assert veto.predict_proba(x_phys).shape == (50,)
+
+
+def test_v7_photometric_lobo_scores_band_outlier() -> None:
+    """Verify PhotometricLOBOModel masks same-wavelength bands and flags outliers."""
+    rng = np.random.default_rng(9)
+    lam = np.array([1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
+    base_f = np.exp(rng.normal(2.0, 0.3, size=(60, 1))) * np.linspace(1.0, 2.0, 6)
+    err = np.full_like(base_f, 0.2)
+    q_f = base_f[:4].copy()
+    q_f[0, 3] *= 12.0
+    l_sc = (
+        manifold_mod
+        .PhotometricLOBOModel()
+        .fit(base_f, err, lam_um=lam)
+        .score(q_f, err[:4])
+    )
+    assert float(l_sc[0]) > float(np.nanmax(l_sc[1:])) + 3.0
+
+
+def test_v7_run_engine4_v7_sae_free_and_audit_lane(tmp_path: Path) -> None:
+    """Verify SAE-free run_engine4_v7 writes v7 fields, 34 phot bands, and audit."""
+    rng = np.random.default_rng(13)
+    assert len(stage_e34.PHOT_BANDS) == 34
+    ref_a = _blind_archive(64, seed=11)
+    bl_a = _blind_archive(40, seed=12)
+    bl_a = replace(
+        bl_a,
+        ra_deg=bl_a.ra_deg + 40.0,
+        e3c_scores=rng.uniform(0.0, 2.0, size=(40, 5)).astype(np.float32),
+        spike=np.where(np.arange(40) < 3, 0.9, 0.05).astype(np.float32),
+        compact_ratio=np.full(40, 0.65, dtype=np.float32),
+    )
+    rep = stage_e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=stage_e34.Engine4V7Options(
+            work_dir=tmp_path / "e4v7", band_match_ref=True
+        ),
+    )
+    assert rep["engine4_version"] == "v7"
+    assert not (tmp_path / "e4v7" / "sae_16k.pt").exists()
+    assert any(r["lane"] == "quarantined_audit" for r in rep["top200_shortlist"])
+    with np.load(tmp_path / "e4v7" / "blind_scores.npz", allow_pickle=False) as z:
+        assert "u_cohort_dist" in z.files
+        assert "veto_proba" in z.files
+        assert list(z["e3c_cols"]) == list(residuals_mod.E3C_COLS)
+
+
+def test_v7_laptop_worker_named_shards_and_band_budget(tmp_path: Path) -> None:
+    """Verify v7 SEED_AXES, MIN_BACKBONES=1, named shards, and <=96 band budget."""
+    assert lw_mod.SEED_AXES == [0, 1, 2]
+    assert lw_mod.MIN_BACKBONES == 1
+    assert lw_mod.MAX_INFER_BANDS == 96
+
+    u_dir = tmp_path / "unet_v7"
+    u_dir.mkdir()
+    np.savez(
+        u_dir / "00000.npz",
+        ids=np.array(["f_0", "f_1"]),
+        e3c_scores=np.arange(10, dtype=np.float32).reshape(2, 5),
+        u_unet_mi=np.array([0.25, 0.75], dtype=np.float32),
+        e3c_cols=np.array(residuals_mod.E3C_COLS),
+    )
+    ids, e3c, mi = vars(lw_mod)["_load_unet_named_shards"](u_dir, 2)
+    assert ids == ["f_0", "f_1"]
+    assert e3c.shape == (2, 5)
+    assert mi.tolist() == pytest.approx([0.25, 0.75])
+
+    samples_18 = [{"stream_id": torch.zeros(18, dtype=torch.long)} for _ in range(12)]
+    chunks = vars(lw_mod)["_band_budget_chunks"](samples_18, e3c_v7=True)
+    assert len(chunks) == 3
+    assert all((c.stop - c.start) * 18 <= lw_mod.MAX_INFER_BANDS for c in chunks)
+
+
+def test_v7_selective_bf16_and_deploy_v2_run_key(tmp_path: Path) -> None:
+    """Verify selective BF16 keeps net.head FP32 and deploy_laptop hashes v2 files."""
+    net = residuals_mod.HeteroscedasticResidualUNet(
+        residuals_mod.RESIDUAL_PRESETS["het_35m_v7"]
+    )
+    vars(lw_mod)["_cast_selective_bf16"](net)
+    assert net.head.weight.dtype == torch.float32
+    assert net.stem.weight.dtype == torch.bfloat16
+
+    ens_d = tmp_path / "run_v2"
+    ens_d.mkdir()
+    f_ref, f_bl, f_hst, f_phys = (
+        ens_d / k for k in ("r.json", "b.json", "hst.npz", "phys.json")
+    )
+    f_ref.write_text("{}", encoding="utf-8")
+    f_bl.write_text("{}", encoding="utf-8")
+    f_hst.write_bytes(b"v1")
+    f_phys.write_text('{"train":[]}', encoding="utf-8")
+    spec = {
+        "ref": str(f_ref),
+        "blind": str(f_bl),
+        "hst_sidecar_blind": str(f_hst),
+        "phys_null_ref": str(f_phys),
+    }
+    (ens_d / "ensemble.json").write_text(json.dumps(spec), encoding="utf-8")
+    cfg = deploy_mod.LaptopDeployConfig(work_dir=ens_d, n_objects=4)
+    k1 = vars(deploy_mod)["_run_key_payload"](cfg)
+    f_hst.write_bytes(b"v2-updated")
+    k2 = vars(deploy_mod)["_run_key_payload"](cfg)
+    assert k2 != k1
+    f_phys.write_text('{"train":["a.tar"]}', encoding="utf-8")
+    assert vars(deploy_mod)["_run_key_payload"](cfg) != k2
+
+
+def test_v7_discovery_triage_matching_gaia_epoch_and_pm(tmp_path: Path) -> None:
+    """Verify 0.35/0.50 match, Gaia epoch shift, no-match label, and PM gate."""
+    gaia = tri_mod.CatalogSpec(
+        name="gaia_dr3",
+        ra_deg=np.array([150.0]),
+        dec_deg=np.array([2.0]),
+        labels=["G1"],
+        radius_arcsec=tri_mod.GAIA_MATCH_ARCSEC,
+        pm_ra_mas_yr=np.array([100.0]),
+        pm_dec_mas_yr=np.array([0.0]),
+        ref_epoch=2016.0,
+    )
+    simbad = tri_mod.CatalogSpec(
+        name="simbad",
+        ra_deg=np.array([151.0]),
+        dec_deg=np.array([2.0]),
+        labels=["S1"],
+        radius_arcsec=tri_mod.EXT_MATCH_ARCSEC,
+    )
+    ra_prop, dec_prop = tri_mod.propagate_gaia_epoch(
+        gaia.ra_deg,
+        gaia.dec_deg,
+        pm_ra_mas_yr=np.array([100.0]),
+        pm_dec_mas_yr=np.array([0.0]),
+        obs_epoch=2024.0,
+    )
+    rows = tri_mod.triage_candidates(
+        ["gaia_hit", "simbad_hit", "unmatched"],
+        np.array([float(ra_prop[0]), 151.0 + 0.45 / 3600.0, 152.0]),
+        np.array([float(dec_prop[0]), 2.0, 2.0]),
+        catalogs=[gaia, simbad],
+        obs_epoch=2024.0,
+    )
+    assert rows[0]["triage_status"] == "matched:gaia_dr3"
+    assert rows[1]["triage_status"] == "matched:simbad"
+    assert rows[2]["triage_status"] == tri_mod.NO_MATCH_LABEL
+    csv_p, _ = tri_mod.write_triage_outputs(rows, tmp_path / "tri")
+    merged = vars(view_run)["_merge_triage"](
+        pd.DataFrame({"id": ["gaia_hit", "unmatched"]}), csv_p
+    )
+    assert merged["triage_status"].tolist() == ["matched:gaia_dr3", "no match found"]
+
+    rng = np.random.default_rng(5)
+    pm_ok = tri_mod.evaluate_targeted_pm(
+        tri_mod.TargetedPMInput(
+            sample_id="wd_pm",
+            hst_epoch_yr=2009.0,
+            jwst_epoch_yr=2024.0,
+            hst_coadd_span_yr=0.5,
+            compact_both_epochs=True,
+            opposite_epoch_snr=1.2,
+            raw_offset_mas=(300.0, 0.0),
+            stat_sig_mas=(2.0, 1.5),
+            anchor_offsets_mas=rng.normal(0.0, 2.0, size=(16, 2)),
+            anchor_xy_arcsec=rng.uniform(-20.0, 20.0, size=(16, 2)),
+        )
+    )
+    assert pm_ok["passed"] is True
+    assert pm_ok["snr_floor"] > 30.0
+    pm_dirty = tri_mod.evaluate_targeted_pm(
+        tri_mod.TargetedPMInput(
+            sample_id="dirty",
+            hst_epoch_yr=2009.0,
+            jwst_epoch_yr=2024.0,
+            hst_coadd_span_yr=4.5,
+            compact_both_epochs=True,
+            opposite_epoch_snr=6.0,
+            raw_offset_mas=(300.0, 0.0),
+            stat_sig_mas=(2.0, 1.5),
+            anchor_offsets_mas=rng.normal(0.0, 2.0, size=(16, 2)),
+            anchor_xy_arcsec=rng.uniform(-20.0, 20.0, size=(16, 2)),
+        )
+    )
+    assert pm_dirty["passed"] is False
+    assert "dirty_opposite_epoch_blink" in pm_dirty["reasons"]
+    assert "hst_coadd_span_exceeds_3yr" in pm_dirty["reasons"]
+
+
+def test_l2_reasons_and_grism_ids_reach_the_viewer(tmp_path: Path) -> None:
+    """Lists from the L2 vetter and MAST show up as text on the card."""
+    l2 = tmp_path / "l2_dither_forensics.json"
+    rec = {"sample_id": "a", "status": "reject", "reasons": ["x", "y"], "n_exp": 4}
+    l2.write_text(json.dumps([rec]), encoding="utf-8")
+    t = pd.DataFrame({"id": ["a"], "description": ["base"]})
+    out = vars(view_run)["_merge_triage"](t, None, l2_path=l2)
+    assert out.loc[0, "l2_n_dithers"] == 4
+    assert out.loc[0, "description"] == "base L2: reject (x,y)"
+    desc = vars(view_run)["_format_triage_desc"]
+    assert desc({"has_wfss_coverage": True, "wfss_obs_ids": ["x", "y"]}) == "WFSS: x,y"
+
+
+def test_v7_eval_gate_hex_psf_injections_and_bootstrap() -> None:
+    """Verify 18-hex pupil FFT PSF, area scaling, dev/final split, and bootstrap CI."""
+    assert len(vg_mod.V7_ASTRO_CLASSES) == 10
+    assert vg_mod.area_scale_for_pixel(0.09) == pytest.approx(1.0 / 9.0, rel=1e-6)
+    fwhms = vg_mod.verify_hex_psf_fwhm_table(("f150w", "f200w", "f444w"))
+    assert fwhms["f444w"]["fwhm_got_arcsec"] > fwhms["f150w"]["fwhm_got_arcsec"]
+
+    rng = np.random.default_rng(42)
+    base_f = np.zeros((3, 64, 64), dtype=np.float32)
+    base_f[:, 30:34, 30:34] = 8.0
+    base_w = np.ones_like(base_f)
+    assert vg_mod.clean_isolated_core(
+        base_f.astype(np.float64), base_w.astype(np.float64)
+    )
+    lam = np.array([1.50, 2.77, 7.70], dtype=np.float64)
+    pix = np.array([0.03, 0.03, 0.09], dtype=np.float64)
+    for cls in (
+        "nuclear_sn_chromatic",
+        "compact_lens_ring",
+        "miri_only_obscured",
+        "null_ordinary",
+    ):
+        inj_f, inj_w = vg_mod.inject_v7_object(
+            base_f,
+            base_w,
+            lam_um=lam,
+            pix_arcsec=pix,
+            cls_name=cls,
+            target_snr=20.0,
+            rng=rng,
+        )
+        assert np.all(np.isfinite(inj_f))
+        assert np.all(inj_w >= 0.0)
+
+    assert len(vg_mod.V7_EXTENDED_ASTRO_CLASSES) == 13
+    for cls in ("quad_lens", "curved_giant_arc", "dual_offset_agn"):
+        inj_f, _ = vg_mod.inject_v7_object(
+            base_f,
+            base_w,
+            lam_um=lam,
+            pix_arcsec=pix,
+            cls_name=cls,
+            target_snr=20.0,
+            rng=rng,
+            add_shot_noise=True,
+        )
+        assert np.all(np.isfinite(inj_f))
+
+    dev_i, fin_i = vg_mod.split_dev_final_hosts([f"f0_{i}" for i in range(40)])
+    assert set(dev_i).isdisjoint(fin_i)
+    assert len(dev_i) + len(fin_i) == 40
+    m = vg_mod.evaluate_class_gate(
+        "compact_lens_ring",
+        np.concatenate([np.full(20, 9.0), np.full(20, 1.0)]),
+        [f"f{i % 4}" for i in range(40)],
+        pos_quarantine=np.zeros(40, dtype=np.bool_),
+        clean_bg_scores=rng.normal(0.0, 1.0, size=400),
+        n_boot=200,
+    )
+    assert m.recall_1pct == pytest.approx(0.5, abs=0.05)
+    assert m.ci_lo <= m.recall_1pct <= m.ci_hi
+
+
+def _write_synthetic_hst_pair(
+    tmp_path: Path, *, ra0: float, dec0: float, total_flux_njy: float
+) -> tuple[Path, Path]:
+    n_pix, pix_as = 96, 0.04
+    pix_deg = pix_as / 3600.0
+    hdr = fits.Header({
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRPIX1": n_pix / 2.0 + 0.5,
+        "CRPIX2": n_pix / 2.0 + 0.5,
+        "CRVAL1": ra0,
+        "CRVAL2": dec0,
+        "CD1_1": -pix_deg,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": pix_deg,
+        "BUNIT": "MJy/sr",
+    })
+    gy, gx = np.mgrid[:n_pix, :n_pix] - (n_pix - 1) / 2.0
+    sig_px = (0.105 / 2.354820045) / pix_as
+    psf = np.exp(-0.5 * (gx**2 + gy**2) / (sig_px**2))
+    psf /= float(np.sum(psf))
+    # Convert total point-source flux (nJy) to MJy/sr on 0.04"/px grid.
+    njy_per_mjy_sr = harmonize_mod.MJY_SR_TO_NJY_ARCSEC2 * (pix_as**2)
+    sci = (
+        (total_flux_njy / njy_per_mjy_sr) * psf
+        + np.random.default_rng(123).normal(0.0, 1e-4, psf.shape)
+    ).astype(np.float32)
+    sci_p, wht_p = tmp_path / "hst_f814w_sci.fits", tmp_path / "hst_f814w_wht.fits"
+    fits.PrimaryHDU(sci, header=hdr).writeto(sci_p)
+    fits.PrimaryHDU(np.full_like(sci, 1e8), header=hdr).writeto(wht_p)
+    return sci_p, wht_p
+
+
+def _jwst_f090w_point_flux(total_flux_njy: float) -> float:
+    jw_g = np.mgrid[:64, :64] - 31.5
+    fwhm = harmonize_mod.effective_mosaic_fwhm_arcsec(
+        harmonize_mod.BAND_REGISTRY["f090w"], 0.03
+    )
+    sig = (fwhm / 2.354820045) / 0.03
+    psf = np.exp(-0.5 * (jw_g[0] ** 2 + jw_g[1] ** 2) / (sig**2))
+    jw_njy = (total_flux_njy * (psf / float(np.sum(psf)))).astype(np.float32)
+    f090_idx = next(i for i, b in enumerate(stage_e34.SED_BANDS) if b.name == "f090w")
+    samp = {
+        "flux": torch.from_numpy(jw_njy[None, :, :]),
+        "wht": torch.full((1, 64, 64), 1e4, dtype=torch.float32),
+        "stream_id": torch.tensor([0], dtype=torch.long),
+        "band_slot": torch.tensor(
+            [harvest_mod.BAND_SLOT_MAP["f090w"]], dtype=torch.long
+        ),
+        "m_opt": torch.from_numpy(
+            harmonize_mod.band_optical_meta(
+                "f090w", pix_arcsec=0.03, sigma_med=0.01, is_wide=False
+            )[None, :]
+        ),
+        "src_pix_arcsec": torch.tensor([0.03], dtype=torch.float32),
+    }
+    return float(vars(stage_e34)["_band_photometry"](samp)[f090_idx, 0])
+
+
+def test_v7_hst_sidecar_unit_parity_end_to_end(tmp_path: Path) -> None:
+    """Verify HST sidecar extract/load matches JWST band_phot within [0.95, 1.05]."""
+    ra0, dec0, total_flux_njy = 150.0, 2.0, 5000.0
+    side_p = hst_mod.extract_hst_sidecar(
+        ["obj_0"],
+        np.array([ra0], dtype=np.float64),
+        np.array([dec0], dtype=np.float64),
+        band_files={
+            "f814w": _write_synthetic_hst_pair(
+                tmp_path, ra0=ra0, dec0=dec0, total_flux_njy=total_flux_njy
+            )
+        },
+        out_path=tmp_path / "hst_parity.npz",
+    )
+    h_flx, _, h_ok = hst_mod.load_hst_sidecar(side_p, ["obj_0"])
+    assert bool(h_ok[0]) is True
+    ratio = float(h_flx[0, 2]) / _jwst_f090w_point_flux(total_flux_njy)
+    assert 0.95 <= ratio <= 1.05
+
+
+def test_v7_veto_prior_shift_json_and_miri_bypass(tmp_path: Path) -> None:
+    """Verify single prior-shift calibration, JSON veto round-trip, and MIRI bypass."""
+    rng = np.random.default_rng(77)
+    x = rng.normal(size=(400, 4))
+    veto = manifold_mod.PhysicalArtifactVeto(c_reg=1.0).fit(
+        x, rng.random(400) < 0.15, pi_tail=0.10
+    )
+    assert 0.06 <= float(np.mean(veto.predict_proba(x))) <= 0.15
+    reloaded = manifold_mod.PhysicalArtifactVeto.load(veto.save(tmp_path / "veto.json"))
+    assert np.allclose(veto.predict_proba(x), reloaded.predict_proba(x), atol=1e-12)
+
+    ref_a = _blind_archive(48, seed=21)
+    bl_a = _blind_archive(24, seed=22)
+    bp = np.full((24, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp[0, -1, :] = [50.0, 5.0]
+    bp[2, -1, :] = [50.0, 5.0]
+    bp[3, -1, :] = [50.0, 5.0]
+    bp[3, 0, :] = [50.0, 5.0]
+    bp[3, 1, :] = [50.0, 5.0]
+    u_obs = bl_a.u_obs.copy()
+    u_obs[:, stage_e34.U_VALID_FRAC] = 1.0
+    u_obs[2, stage_e34.U_VALID_FRAC] = 0.70
+    bl_a = replace(
+        bl_a,
+        ra_deg=bl_a.ra_deg + 40.0,
+        band_phot=bp,
+        u_obs=u_obs,
+        spike=np.zeros(24, np.float32),
+    )
+    always = manifold_mod.PhysicalArtifactVeto(tau_quar=0.01)
+    always.x_med, always.x_scale = np.zeros(14), np.ones(14)
+    always.coef, always.intercept, always.prior_shift = np.zeros(14), 2.0, 0.0
+    stage_e34.run_engine4_v7(
+        ref_a,
+        bl_a,
+        opts=stage_e34.Engine4V7Options(work_dir=tmp_path / "mb", veto_model=always),
+    )
+    with np.load(tmp_path / "mb" / "blind_scores.npz", allow_pickle=False) as z:
+        assert bool(z["quarantine"][0]) is False
+        assert bool(z["quarantine"][1]) is True
+        assert bool(z["quarantine"][2]) is True
+        assert bool(z["quarantine"][3]) is True
+        assert {"miri_tension", "lobo_ood", "opt_tension"} <= set(z.files)
+
+
+def test_v7_phenomenon_subqueues_and_triage_spec_priority() -> None:
+    """Verify Q6-first sub-queues, Q4 redistribution, and spec-over-phot triage."""
+    rng = np.random.default_rng(79)
+    n_q = 60
+    q_df = build_phenomenon_subqueues(
+        {
+            "Q6_unimagined_ood": np.linspace(1.0, 10.0, n_q),
+            "Q1_lens_arc": np.linspace(10.0, 1.0, n_q),
+            "Q2_transient_point": rng.uniform(0.0, 5.0, n_q),
+            "Q3_lrd_highz": rng.uniform(0.0, 5.0, n_q),
+            "Q4_miri_obscured": np.full(n_q, -np.inf),
+            "Q5_compact_wdbd": rng.uniform(0.0, 5.0, n_q),
+        },
+        rng.normal(size=(n_q, 8)),
+        total=20,
+        audit_scores=np.linspace(0.0, 10.0, n_q),
+        quarantine=np.arange(n_q) < 4,
+    )
+    lanes = set(q_df["lane"].tolist())
+    assert {"Q6_unimagined_ood", "Q0_quarantined_audit"} <= lanes
+    assert "Q4_miri_obscured" not in lanes
+    assert lanes <= set(view_run.ENSEMBLE_LANES)
+
+    t_rows = tri_mod.triage_candidates(
+        ["src0"],
+        np.array([150.0]),
+        np.array([2.0]),
+        catalogs=[
+            tri_mod.CatalogSpec(
+                "phot_cat",
+                np.array([150.0 + 0.04 / 3600.0]),
+                np.array([2.0]),
+                ["PHOT1"],
+                radius_arcsec=0.35,
+                is_spectroscopic=False,
+            ),
+            tri_mod.CatalogSpec(
+                "dja_v46_spec",
+                np.array([150.0 + 0.25 / 3600.0]),
+                np.array([2.0]),
+                ["SPEC1"],
+                radius_arcsec=0.35,
+                is_spectroscopic=True,
+            ),
+        ],
+    )
+    assert t_rows[0]["triage_catalog"] == "dja_v46_spec"
+    assert t_rows[0]["triage_is_spec"] is True
+
+
+def _write_test_hst_npz(
+    path: Path, *, sid: str, flux3: np.ndarray, err_val: float
+) -> Path:
+    np.savez(
+        path,
+        sample_id=np.array([sid]),
+        hst_bands=np.array(hst_mod.HST_BANDS),
+        hst_flux=flux3[None, :].astype(np.float32),
+        hst_err=np.full((1, 3), err_val, dtype=np.float32),
+        has_hst=np.array([True]),
+        unit_pix_arcsec=np.float32(hst_mod.JWST_REF_PIX_ARCSEC),
+    )
+    return path
+
+
+def _make_v7_channel_payload(
+    rng: np.random.Generator,
+    sed_lnb: np.ndarray,
+    *,
+    e3c: np.ndarray | None = None,
+    **extra: object,
+) -> dict[str, Any]:
+    n = len(sed_lnb)
+    return {
+        "sample_id": np.array([f"s{i}" for i in range(n)]),
+        "z": rng.normal(size=(2, 7, n)).astype(np.float32),
+        "e3c_scores": (
+            rng.normal(size=(n, 5)).astype(np.float32) if e3c is None else e3c
+        ),
+        "u_unet": rng.uniform(0.0, 2.0, size=n).astype(np.float32),
+        "sed_lnb": sed_lnb,
+        **extra,
+    }
+
+
+def test_r4_t01_miri_signed_clamp_and_field_gate() -> None:
+    """Verify 2-field MIRI clamp/signed scoring and NIRCam-dark y_med immunity."""
+    rng = np.random.default_rng(101)
+    n_ref = 120
+    bp_r = np.full((n_ref, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp_r[:, -2, :] = np.column_stack([rng.uniform(40, 80, n_ref), np.full(n_ref, 2.0)])
+    bp_r[:, -1, :] = np.column_stack([rng.uniform(40, 80, n_ref), np.full(n_ref, 2.0)])
+    f1130_col = stage_e34.PHOT_TIER2_MIRI_COLS[1]
+    bp_r[:, stage_e34.PHOT_TIER2_REF_COL, :] = bp_r[:, -2, :]
+    bp_r[:70, f1130_col, :] = bp_r[:70, -1, :]
+    ref_a = replace(
+        _blind_archive(n_ref, seed=31),
+        field_names=["f_a" if i < 70 else "f_b" for i in range(n_ref)],
+        band_phot=bp_r,
+        achrom_morph=rng.normal(0.0, 1.0, size=(n_ref, 6)).astype(np.float32),
+    )
+    bp_b = np.full((16, len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float32)
+    bp_b[:, -2, :], bp_b[:, -1, :] = [50.0, 2.0], [50.0, 2.0]
+    bp_b[0, -2, :], bp_b[0, -1, :] = [0.0, 2.0], [400.0, 2.0]
+    bp_b[1, -1, :] = [10.0, 2.0]
+    m_bl = rng.normal(0.0, 1.0, size=(16, 6)).astype(np.float32)
+    m_bl[0] = 50.0
+    bl_a = replace(
+        _blind_archive(16, seed=32),
+        ra_deg=_blind_archive(16, seed=32).ra_deg + 40.0,
+        band_phot=bp_b,
+        achrom_morph=m_bl,
+    )
+    assert np.all(
+        np.isnan(
+            vars(stage_e34)["_miri_pair_tension"](
+                ref_a, bl_a, ref_col=stage_e34.PHOT_TIER2_REF_COL, target_col=f1130_col
+            )
+        )
+    )
+    f770_sc = vars(stage_e34)["_miri_pair_tension"](
+        ref_a, bl_a, ref_col=-2, target_col=-1
+    )
+    assert np.isfinite(f770_sc[0])
+    assert float(f770_sc[0]) > 2.0
+    assert float(f770_sc[1]) < 0.0
+
+
+def test_r4_t01_phys_ref_hst_alignment_guard(tmp_path: Path) -> None:
+    """Verify dual-ref Engine 4 fails fast if hst_sidecar_ref matches 0 phys rows."""
+    bad_hst = _write_test_hst_npz(
+        tmp_path / "wrong_ids_hst.npz",
+        sid="nonexistent_0",
+        flux3=np.ones(3, dtype=np.float32),
+        err_val=1.0,
+    )
+    bl_a = _blind_archive(16, seed=32)
+    bl_a = replace(bl_a, ra_deg=bl_a.ra_deg + 40.0)
+    with pytest.raises(ValueError, match="matched 0/"):
+        stage_e34.run_engine4_v7(
+            _blind_archive(20, seed=33),
+            bl_a,
+            opts=stage_e34.Engine4V7Options(
+                work_dir=tmp_path / "dual_fail",
+                phys_ref_arch=_blind_archive(24, seed=31),
+                hst_sidecar_ref=bad_hst,
+            ),
+        )
+
+
+def test_r4_t02_fisher_exp_neg1_and_quota() -> None:
+    """Verify finite-span p=exp(-1) fusion, empty stratum safety, and quotas."""
+    allocate_quotas = vars(triage_mod)["_allocate_subqueue_quotas"]
+
+    rng = np.random.default_rng(102)
+    n = 400
+    fids = np.zeros(n, dtype=np.intp)
+    mat_nan = rng.normal(size=(4, n))
+    mat_nan[0, 0] = 20.0
+    mat_nan[1:, 0] = np.nan
+    fused_nan = vars(stage_e34)["_fuse_components_by_field"](mat_nan, fids)
+    assert int(np.sum(fused_nan > fused_nan[0])) + 1 <= 5
+
+    mat_empty = np.vstack([rng.normal(size=(1, n)), np.full((1, n), np.nan)])
+    mat_empty[1, :50] = rng.normal(size=50)
+    fids2 = np.where(np.arange(n) < 50, 0, 1)
+    assert np.all(
+        np.isfinite(vars(stage_e34)["_fuse_components_by_field"](mat_empty, fids2))
+    )
+    for tot in (1, 2, 3, 4, 5, 6, 10, 300):
+        qs = allocate_quotas(
+            {k: np.ones(10) for k, _ in PHENOMENON_QUEUE_SHARES},
+            tot,
+            PHENOMENON_QUEUE_SHARES,
+        )
+        assert sum(v for _, v in qs) == tot
+
+
+def test_r4_t02_clean_channels_and_miri_q6() -> None:
+    """Verify clean Q3/Q4/Q5 calibration and MIRI-exempt Q6 retention."""
+    rng = np.random.default_rng(103)
+    sed_lnb = np.full((60, len(spectral_mod.SED_CLASS_KEYS)), -2.0, dtype=np.float32)
+    lrd_c = spectral_mod.SED_CLASS_KEYS.index("lrd")
+    sed_lnb[:15, lrd_c] = np.linspace(2.5, 12.0, 15)
+    sed_lnb[59, lrd_c] = 1e6
+    quar = np.zeros(60, dtype=np.bool_)
+    quar[59] = True
+    payload = _make_v7_channel_payload(
+        rng,
+        sed_lnb,
+        miri_tension=np.where(np.arange(60) == 0, 8.0, -3.0).astype(np.float32),
+        veto_proba_seeds=np.full((2, 60), 0.70, dtype=np.float32),
+        rho_art=np.zeros(60, dtype=np.float32),
+    )
+    ch = vars(lw_mod)["_build_v7_channel_scores"](
+        payload,
+        fids=np.zeros(60, dtype=np.intp),
+        strata=np.zeros(60, dtype=np.intp),
+        quar=quar,
+    )
+    assert np.isfinite(ch["Q6_unimagined_ood"][0])
+    assert np.isfinite(ch["Q4_miri_obscured"][0])
+    assert np.isneginf(ch["Q4_miri_obscured"][1])
+    assert np.all(np.isneginf(ch["Q3_lrd_highz"][15:]))
+    assert np.all(np.isneginf(ch["Q5_compact_wdbd"]))
+
+
+def test_r4_t04_wide_snr_and_empty_sha_guard(tmp_path: Path) -> None:
+    """Verify T0-04 wide MIRI SNR parity, correlated sky, and empty SHA reject."""
+    rng = np.random.default_rng(104)
+    base_f = rng.normal(0.0, 1.0, size=(2, 64, 64)).astype(np.float32)
+    base_w = np.ones_like(base_f)
+    inj_f, _ = vg_mod.inject_v7_object(
+        base_f,
+        base_w,
+        lam_um=np.array([1.50, 7.70]),
+        pix_arcsec=np.array([0.03, 0.09]),
+        cls_name="miri_only_obscured",
+        target_snr=14.0,
+        rng=rng,
+        force_sky_host=True,
+    )
+    assert float(np.max(inj_f[1])) > 12.0
+
+    head = ph_mod.PairedInjectionHead(
+        ph_mod.PairedHeadConfig(embed_dim=8, hidden_dim=8, num_heads=2)
+    )
+    hp = ph_mod.save_paired_head(
+        head, tmp_path / "empty_sha.safetensors", backbone_sha256="", preset="p"
+    )
+    with pytest.raises(ValueError, match="was trained on backbone"):
+        ph_mod.load_paired_head(hp, expected_backbone_sha256="abc123")
+
+
+def test_r4_t06_hst_noise_and_nircam_dark_sed(tmp_path: Path) -> None:
+    """Verify HST single noise inflation and NIRCam-dark wide-beam MIRI SED."""
+    jw_lam = np.array([0.90, 1.15, 1.50, 2.00, 2.77, 3.56, 4.44])
+    wd_sed = 15.0 * vars(spectral_mod)["_white_dwarf_template"](
+        np.concatenate([hst_mod.HST_LAM_UM, jw_lam]), 4000.0
+    )
+    sp = _write_test_hst_npz(
+        tmp_path / "legacy_hst.npz", sid="w0", flux3=wd_sed[:3], err_val=0.4
+    )
+    _, e_leg, _ = hst_mod.load_hst_sidecar(sp, ["w0"])
+    assert float(e_leg[0, 0]) == pytest.approx(0.4 * 1.5, rel=1e-3)
+
+    phot_dark = np.full((len(stage_e34.PHOT_BANDS), 2), np.nan, dtype=np.float64)
+    phot_dark[-1] = [25.0, 2.0]
+    pts_dark, txt_dark = vars(view_run)["_sed"](phot_dark)
+    assert len(pts_dark) == 1
+    assert "NIRCam-dark" in txt_dark
+
+
+def test_r4_t06_t21_chromatic_companion_and_cluster(tmp_path: Path) -> None:
+    """Verify chromatic offset, cross-compression companion, and sky_cluster_ids."""
+    gy, gx = np.mgrid[:64, :64] - 31.5
+    psf_sw = np.exp(-0.5 * (gx**2 + gy**2) / 1.0)
+    psf_lw_shift = np.exp(-0.5 * ((gx - 2.7) ** 2 + gy**2) / 2.0)
+    samp_blend = {
+        "flux": torch.from_numpy(
+            np.stack([20.0 * psf_sw, 20.0 * psf_lw_shift]).astype(np.float32)
+        ),
+        "wht": torch.ones((2, 64, 64), dtype=torch.float32),
+        "stream_id": torch.tensor([0, 1], dtype=torch.long),
+        "m_opt": torch.tensor(
+            [[math.log(1.5 / 2.0)], [math.log(4.44 / 2.0)]], dtype=torch.float32
+        ),
+    }
+    dr_mas, is_blend = view_run.chromatic_offset_mas(samp_blend)
+    assert dr_mas > 50.0
+    assert is_blend is True
+
+    (tmp_path / "tile_f444w_sci.fits").write_bytes(b"")
+    (tmp_path / "tile_f444w_wht.fits.gz").write_bytes(b"")
+    assert vars(harvest_mod)["_match_weight_companion"](
+        tmp_path / "tile_f444w_sci.fits"
+    ) == (tmp_path / "tile_f444w_wht.fits.gz")
+    cl = harmonize_mod.sky_cluster_ids(
+        np.array([150.0, 150.01, 200.0]), np.array([2.0, 2.0, -5.0])
+    )
+    assert cl[0] == cl[1]
+    assert cl[0] != cl[2]
+
+
+def test_r5_wave0_e3c_and_veto_invariance() -> None:
+    """Verify sparse 2-of-16 xband, F070W 3x3 PSF support, hex spokes, and veto."""
+    rng = np.random.default_rng(7)
+    s_pt = rng.normal(0.0, 1.0, (16, 64, 64))
+    s_pt[0, 32, 32] = 20.0
+    s_pt[1, 32, 32] = 20.0
+    assert (
+        vars(residuals_mod)["_xband_coinc_score"](
+            s_pt, np.ones((64, 64), dtype=bool), 12.0
+        )
+        > 20.0
+    )
+    k = vg_mod.jwst_hex_psf_kernel(0.704, pix_arcsec=0.03)
+    z_pt = np.zeros((1, 64, 64), dtype=np.float64)
+    c0 = k.shape[0] // 2
+    z_pt[0, 32 - c0 : 32 + c0 + 1, 32 - c0 : 32 + c0 + 1] = (
+        25.0 * k / np.sqrt(np.sum(k**2))
+    )
+    assert bool(psf_support_mask(z_pt)[0, 32, 32]) is True
+    z_cr = np.zeros((1, 64, 64), dtype=np.float64)
+    z_cr[0, 32, 32] = 50.0
+    assert bool(psf_support_mask(z_cr)[0, 32, 32]) is False
+    arch = _blind_archive(8, seed=29)
+    m1 = np.ones((8, 6), dtype=np.float32)
+    x1 = stage_e34.build_physical_veto_features(replace(arch, achrom_morph=m1))
+    assert x1.shape == (8, 14)
+    assert np.allclose(
+        x1, stage_e34.build_physical_veto_features(replace(arch, achrom_morph=m1 + 5.0))
+    )
+
+
+def test_r5_wave0_hex_spokes() -> None:
+    """Verify multi-spoke hex guard keeps 4-spoke stars and rejects off-nuclear SNe."""
+    y, x = np.mgrid[:64, :64]
+    r, th = np.hypot(y - 31.5, x - 31.5), np.arctan2(y - 31.5, x - 31.5)
+    star4 = (
+        120.0 * np.exp(-0.5 * (r / 1.5) ** 2)
+        + 12.0 * np.maximum(np.cos(6.0 * th), 0.0) ** 8 * (r > 5.0)
+    ) * (x >= 20)
+    sn = 80.0 * np.exp(-0.5 * (r / 2.5) ** 2) + 30.0 * np.exp(
+        -0.5 * ((x - 40.5) ** 2 + (y - 31.5) ** 2)
+    )
+    for img, want_hi in ((star4, True), (sn, False)):
+        res_a = (
+            img
+            - residuals_mod.azimuthal_host_subtract(img[None], np.ones((1, 64, 64)))[0]
+        )
+        sc = vars(stage_e34)["_hex_star_score"](
+            img, res_a - float(np.median(res_a[r > 6.0])), r > 6.0
+        )
+        assert (sc > 0.8) if want_hi else (sc == 0.0)
+
+
+def test_r5_wave0_lobo_collision_and_ci() -> None:
+    """Verify Schur-LOBO same-wavelength exclusion and CI alignment."""
+    rng = np.random.default_rng(19)
+    lam_dup = np.array([0.810, 0.814, 1.50, 2.00, 3.56, 4.44])
+    bf = np.exp(rng.normal(2.0, 0.3, size=(80, 1))) * np.linspace(1.0, 2.0, 6)
+    err = np.full_like(bf, 0.2)
+    lobo = manifold_mod.PhotometricLOBOModel().fit(bf, err, lam_um=lam_dup)
+    # Colliding bands (0.810, 0.814) must mutually exclude each other when scoring:
+    # spiking both 0.810 and 0.814 together must still trigger a strong outlier.
+    q_both = bf[:2].copy()
+    q_both[0, 0] *= 10.0
+    q_both[0, 1] *= 10.0
+    sc_both = lobo.score(q_both, err[:2])
+    assert float(sc_both[0]) > float(sc_both[1]) + 3.0
+    pt, lo, hi = vg_mod.field_bootstrap_ci(
+        np.array([10.0, 10.0, -np.inf, -np.inf]),
+        ["a", "a", "b", "b"],
+        np.linspace(0.0, 1.0, 100),
+        n_boot=200,
+    )
+    assert lo <= pt <= hi
+    assert pt == pytest.approx(0.5)
+
+
+def test_r5_wave0_q3_clean_evt() -> None:
+    """Verify Q3 OIII routing and quarantined spike immunity on Q1/Q2/Q6."""
+    rng = np.random.default_rng(105)
+    sed_lnb = np.full((60, len(spectral_mod.SED_CLASS_KEYS)), -2.0, dtype=np.float32)
+    sed_lnb[:12, spectral_mod.SED_CLASS_KEYS.index("oiii")] = np.linspace(3.0, 12.0, 12)
+    e3c = rng.normal(1.0, 0.4, size=(60, 5)).astype(np.float32)
+    e3c[0, [0, 2]] = 10.0
+    quar = np.arange(60) >= 50
+    base = _make_v7_channel_payload(rng, sed_lnb, e3c=e3c)
+    f0 = np.zeros(60, dtype=np.intp)
+    ch_clean = vars(lw_mod)["_build_v7_channel_scores"](
+        base, fids=f0, strata=f0, quar=quar
+    )
+    poison = {**base, "e3c_scores": e3c.copy(), "u_unet": base["u_unet"].copy()}
+    poison["e3c_scores"][50:] = 999.0
+    poison["u_unet"][50:] = 999.0
+    ch_pois = vars(lw_mod)["_build_v7_channel_scores"](
+        poison, fids=f0, strata=f0, quar=quar
+    )
+    assert np.all(np.isfinite(ch_clean["Q3_lrd_highz"][:12]))
+    for key in ("Q1_lens_arc", "Q2_transient_point", "Q6_unimagined_ood"):
+        assert np.allclose(ch_clean[key][:50], ch_pois[key][:50], atol=1e-12)
+
+
+def test_download_session_strips_auth_on_cross_host_redirect() -> None:
+    """Verify _download_session strips Authorization on cross-host/scheme/port."""
+    sess = cloud_mod._download_session()
+    orig = requests.Request(
+        "GET", "https://huggingface.co/f.tar", headers={"Authorization": "Bearer s"}
+    ).prepare()
+    resp = requests.Response()
+    resp.request = orig
+    for url in (
+        "https://cdn-lfs.hf.co/b",
+        "http://huggingface.co/f.tar",
+        "https://huggingface.co:8443/f.tar",
+    ):
+        redir = requests.Request(
+            "GET", url, headers={"Authorization": "Bearer s"}
+        ).prepare()
+        sess.rebuild_auth(redir, resp)
+        assert "Authorization" not in redir.headers
+
+
+def test_r5_cr_cross_arm_echo_and_chrom_mask() -> None:
+    """Verify 1-px CR with opposite-sign cross-arm echo stays masked in E3C."""
+    z_res = np.zeros((4, 32, 32), dtype=np.float64)
+    z_res[0, 16, 16] = 25.0
+    z_res[1, 16, 16] = -5.0  # opposite-sign cross-arm echo must not exempt CR
+    psf_ok = psf_support_mask(z_res)
+    assert not bool(psf_ok[0, 16, 16])
+    maps = {
+        "s_pt": z_res.astype(np.float32),
+        "s_arc": np.zeros_like(z_res, dtype=np.float32),
+        "s_arc_iso": np.zeros_like(z_res, dtype=np.float32),
+        "z_chi2": np.zeros_like(z_res, dtype=np.float32),
+        "s_chrom": np.where(z_res[0] > 10.0, 20.0, 0.0).astype(np.float32),
+        "z_res": z_res.astype(np.float32),
+    }
+    mask_all = np.ones((32, 32), dtype=np.bool_)
+    row = residuals_mod.summarize_e3c_v7(
+        maps, near_mask=mask_all, chrom_inner_mask=mask_all
+    )
+    assert float(row[4]) == 0.0
+    # Same-sign 2-band compact source (e.g. sharp SW star) stays exempt.
+    z_star = np.zeros((4, 32, 32), dtype=np.float64)
+    z_star[0, 16, 16] = 20.0
+    z_star[1, 16, 16] = 18.0
+    assert bool(psf_support_mask(z_star)[0, 16, 16])

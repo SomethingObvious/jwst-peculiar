@@ -178,8 +178,13 @@ reportUnknownVariableType = false
 extend-ignore-re = ["\\b[0-9a-f]{7}\\b"]
 
 [tool.typos.default.extend-words]
-# FITS weight extension and suffix, row index, and NASA/IPAC Extragalactic Database.
+# FITS weight extension, row index, NED, false-positive rate, leave-survey-out, threshold.
 WHT = "WHT"
 wht = "wht"
 iy = "iy"
 NED = "NED"
+fpr = "fpr"
+lso = "lso"
+LSO = "LSO"
+thr = "thr"
+THR = "THR"

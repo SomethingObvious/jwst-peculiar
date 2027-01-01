@@ -15,6 +15,7 @@
     type Filters,
     type Theme,
     type Verdict,
+    type VerdictRecord,
   } from './lib/types';
   import { Verdicts } from './lib/verdicts.svelte';
   import { tanOf, type Tan } from './lib/wcs';
@@ -52,7 +53,10 @@
     text: '',
     verdict: 'all',
     mosaic: '',
+    lane: '',
   });
+  let lastUndo: { index: number; key: string; prev: VerdictRecord | null } | null =
+    null;
   let current = $state(0);
   const tile = $derived(bundle?.tiles[current]);
   let data = $state.raw<TileData | null>(null);
@@ -161,7 +165,11 @@
   });
 
   const lowered = $derived(
-    bundle ? bundle.tiles.map((t) => `${t.key} ${t.mosaic}`.toLowerCase()) : [],
+    bundle
+      ? bundle.tiles.map((t) =>
+          `${t.key} ${t.mosaic} ${t.lane ?? ''} ${t.triage ?? ''}`.toLowerCase(),
+        )
+      : [],
   );
 
   const order = $derived.by(() => {
@@ -175,6 +183,9 @@
     const map = verdicts.map;
     tiles.forEach((t, i) => {
       if (f.mosaic && t.mosaic !== f.mosaic) {
+        return;
+      }
+      if (f.lane && (t.lane ?? '') !== f.lane) {
         return;
       }
       // The verdict is only looked up when a filter needs it.
@@ -302,8 +313,16 @@
     if (!verdicts || !tile) {
       return;
     }
+    const prev = verdicts.get(tile.key);
     const next = neighbour();
-    verdicts.update(tile.key, { verdict: v });
+    if ((prev?.verdict ?? null) !== v) {
+      lastUndo = {
+        index: current,
+        key: tile.key,
+        prev: prev ? { ...prev } : null,
+      };
+      verdicts.update(tile.key, { verdict: v });
+    }
     if (advance && v && next !== null) {
       select(next);
     }
@@ -314,7 +333,26 @@
       return;
     }
     const key = tile.key;
-    verdicts.update(key, { star: !verdicts.get(key)?.star });
+    const prev = verdicts.get(key);
+    lastUndo = {
+      index: current,
+      key,
+      prev: prev ? { ...prev } : null,
+    };
+    verdicts.update(key, { star: !prev?.star });
+  }
+
+  function undoLast() {
+    if (!verdicts || !lastUndo) {
+      return;
+    }
+    const { index, key, prev } = lastUndo;
+    lastUndo = null;
+    verdicts.update(key, {
+      verdict: prev?.verdict ?? null,
+      star: prev?.star ?? false,
+    });
+    select(index);
   }
 
   function jump() {
@@ -393,6 +431,8 @@
       setVerdict(null);
     } else if (k === 's') {
       toggleStar();
+    } else if (k === 'z') {
+      undoLast();
     } else if (k === 'n') {
       if (narrow) {
         tab = 'readout';

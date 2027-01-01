@@ -15,6 +15,10 @@ from typing import Any
 import torch
 
 from jwst_peculiar.config import written
+from jwst_peculiar.tierb.cloud import (
+    configure_cuda_runtime as configure_cuda_runtime,  # noqa: PLC0414 Re-exported API.
+)
+from jwst_peculiar.tierb.cloud import file_sha256
 from jwst_peculiar.tierb.stage_e34 import CACHE_VERSION
 
 WDDM_VRAM_FRACTION = 0.88
@@ -37,27 +41,6 @@ class LaptopDeployConfig:
     n_objects: int
     chunk_size: int = 0
     vram_fraction: float = WDDM_VRAM_FRACTION
-
-
-def configure_cuda_runtime() -> None:
-    """Enable TF32 and SDPA kernels without ragged benchmark or sm_120 BF16 loss."""
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.set_float32_matmul_precision("high")
-    if torch.cuda.is_available():
-        # cuBLASLt 13 loses BF16 accuracy in biased layers (pytorch/pytorch#207005).
-        if torch.cuda.get_device_capability(0)[0] == 12:  # noqa: PLR2004 Blackwell sm_120.
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-        # Ragged band counts change the batch shape every step.
-        torch.backends.cudnn.benchmark = False
-        for fn_name in (
-            "enable_cudnn_sdp",
-            "enable_flash_sdp",
-            "enable_mem_efficient_sdp",
-        ):
-            fn = getattr(torch.backends.cuda, fn_name, None)
-            if callable(fn):
-                fn(True)  # noqa: FBT003 PyTorch SDP toggles take a positional bool.
 
 
 def configure_wddm_runtime(*, vram_fraction: float = WDDM_VRAM_FRACTION) -> str:
@@ -120,13 +103,40 @@ def pending_chunks(
     return out
 
 
+def _alloc_conf_env_var() -> str:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    try:
+        ver = (int(parts[0]), int(parts[1]))
+    except (IndexError, ValueError):
+        return "PYTORCH_ALLOC_CONF"
+    return "PYTORCH_ALLOC_CONF" if ver >= (2, 9) else "PYTORCH_CUDA_ALLOC_CONF"
+
+
 def run_isolated_pass(module_entry: str, args: list[str]) -> int:
     """Execute one deployment pass in an isolated child process to reset WDDM VRAM."""
     env = os.environ.copy()
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_ALLOC_CONF)
+    alloc_conf = (
+        "expandable_segments:True"
+        if sys.platform.startswith("linux")
+        else DEFAULT_ALLOC_CONF
+    )
+    env.setdefault(_alloc_conf_env_var(), alloc_conf)
     cmd = [sys.executable, "-m", module_entry, *args]
     res = subprocess.run(cmd, env=env, check=False)  # noqa: S603 Command runs the local interpreter.
     return int(res.returncode)
+
+
+_V2_FILE_KEYS = (
+    "ref",
+    "blind",
+    "veto_model",
+    "paired_head",
+    "hst_sidecar",
+    "hst_sidecar_ref",
+    "hst_sidecar_blind",
+    "holdout_null_ref",
+    "phys_null_ref",
+)
 
 
 def _run_key_payload(cfg: LaptopDeployConfig) -> str:
@@ -136,11 +146,14 @@ def _run_key_payload(cfg: LaptopDeployConfig) -> str:
         raw = ens.read_bytes()
         spec = json.loads(raw)
         digest = hashlib.sha256(raw + str(CACHE_VERSION).encode())
-        paths = [*spec.get("backbones", []), *spec.get("unets", [])]
-        paths += [spec[k] for k in ("ref", "blind") if spec.get(k)]
+        paths = [
+            *spec.get("backbones", []),
+            *spec.get("unets", []),
+            *spec.get("paired_heads", []),
+        ]
+        paths += [spec[k] for k in _V2_FILE_KEYS if spec.get(k)]
         for p in paths:
-            with Path(p).open("rb") as fh:
-                digest.update(hashlib.file_digest(fh, "sha256").digest())
+            digest.update(bytes.fromhex(file_sha256(Path(p))))
         key.append(digest.hexdigest()[:16])
     return json.dumps(key)
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { devicePixelRatio } from 'svelte/reactivity/window';
   import type { TileData } from '../lib/tiles';
   import { edgeTicks, scaleBar, type TileFrame } from '../lib/frame';
   import type { TileInfo } from '../lib/types';
@@ -71,7 +72,7 @@
       return;
     }
     // The backing store follows the device's pixels, so a stamp stays sharp at 1:1.
-    const dpr = devicePixelRatio || 1;
+    const dpr = devicePixelRatio.current ?? 1;
     const bw = Math.round(cw * dpr);
     const bh = Math.round(ch * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
